@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "project": "WireTest",
+  "requires": [
+    "setup",
+    "motion"
+  ],
+  "steps": [
+    "setup call test.motion_fixture",
+    {
+      "frames": "shot idle --width 800"
+    },
+    "motion arm r --tag MotionFixture --component FlightPoint",
+    "key J --ticks 14",
+    "await motion @r --event launch",
+    {
+      "frames": "shot launch --width 800"
+    },
+    "motion report @r",
+    {
+      "frames": "shot end --width 800"
+    }
+  ],
+  "motion_index": 0,
+  "checks": [
+    [
+      "motion.path_cm",
+      ">",
+      2990
+    ],
+    [
+      "motion.ended",
+      "==",
+      true
+    ],
+    [
+      "motion.drops",
+      "==",
+      0
+    ]
+  ],
+  "variants": {
+    "main": {},
+    "frames": {}
+  }
+}

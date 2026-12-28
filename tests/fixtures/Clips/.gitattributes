@@ -1,0 +1,2 @@
+# Block CRCs cover exact bytes, including line endings.
+*.json text eol=lf

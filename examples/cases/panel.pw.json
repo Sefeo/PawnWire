@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "project": "WireTest",
+  "requires": [
+    "setup"
+  ],
+  "steps": [
+    "setup save home",
+    "setup face yaw=10 pitch=-5",
+    "setup restore home",
+    "setup call test.gesture_fixture",
+    "track WireGesturePanel",
+    "traverse @watch",
+    {
+      "frames": "shot aim --width 800"
+    },
+    "shape --mark A",
+    {
+      "frames": "shot baseline --width 800"
+    },
+    "stroke 0,0,4/10,0,4 --hold LeftMouseButton --overlay 0:LeftShift:3 --overlay 4:MouseScrollUp:1 --overlay 5:IA_Move:2:0:0",
+    "shape --compare A --check world_change>30",
+    {
+      "frames": "shot moved --width 800"
+    },
+    "key Z",
+    "shape --compare A --check change<4",
+    {
+      "frames": "shot restored --width 800"
+    }
+  ],
+  "variants": {
+    "main": {},
+    "frames": {}
+  }
+}

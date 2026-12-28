@@ -1,0 +1,6 @@
+PawnWire/
+cli/
+skills/
+install/
+pw.cmd
+LICENSE

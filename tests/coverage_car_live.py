@@ -1,0 +1,41 @@
+# Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
+"""A car that nobody prepared for PawnWire. Run on the Vehicle template level:
+
+py -3 -m tests.warm --map VehicleTemplate/Maps/Lvl_VehicleBasic coverage_car_live
+"""
+import math
+from pathlib import Path
+import sys
+
+from tests.live import check, command, session
+
+
+def verify(pid):
+    with session(pid) as call:
+        state = check(call("describe"), "ok")
+        assert state["benchmark_remaining_s"] > 20
+        try:
+            assert "Vehicle" in state["map"], state["map"]
+            assert state["subject"]["kind"] == "pawn" and "grounded" not in state, state["subject"]
+            assert not state["capabilities"]["movement"] and state["capabilities"]["frame_capture"]
+            command(call, "read", "p1", "grounded", expected="unsupported_field")
+            command(call, "until", "speed<20", "--timeout", "6s")
+            start = check(call("read", fields="pos,speed"), "ok")
+            run = command(call, "plan", "key W --seconds 2; read p1 speed,pos; shot car --width 640", expected="completed")
+            pressed, moving, shot = run["rows"]
+            assert pressed["viewport_down"] and pressed["viewport_up"], pressed
+            assert any(d.startswith("move_cm ") for d in pressed["delta"]), pressed
+            moved = math.dist(start["pos"], moving["pos"])
+            path = Path(shot["path"])
+            assert moving["speed"] > 100 and moved > 100, (moving, moved)
+            assert path.read_bytes().startswith(b"\x89PNG")
+            nearby = command(call, "nearby", "--cm", "3000", expected="ok")
+            assert state["pawn"] not in [a["name"] for a in nearby["actors"]] and "origin" not in nearby, nearby
+            print(f"car {state['subject']['class']}: {start['speed']:.0f} to {moving['speed']:.0f} cm/s, "
+                  f"moved {moved:.0f} cm in one plan with a shot at {path}")
+        finally:
+            check(call("finish_benchmark", expected_world=check(call("describe"), "ok")["world"]), "ok")
+
+
+if __name__ == "__main__":
+    verify(int(sys.argv[1]))

@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "map": "Lvl_ThirdPerson",
+  "requires": ["workshop.resource", "workshop.selection", "workshop.event"],
+  "timeout": 15,
+  "steps": [
+    "bind idle workshop.selection",
+    "bind before workshop.resource name=steam",
+    "key One",
+    "key T",
+    "key E",
+    "bind picked workshop.selection",
+    "key F",
+    "adapter wait workshop.event kind=crushed",
+    "bind after workshop.resource name=steam"
+  ],
+  "checks": [
+    ["idle.selected", "==", ""],
+    ["picked.selected", "==", "crate-1"],
+    ["picked.kind", "==", "crate"],
+    ["before.value", "==", 100],
+    ["after.value", "==", 90],
+    ["workshop.event.target", "==", "$picked.selected"],
+    ["workshop.event.tool", "==", "press"],
+    ["workshop.event.amount", "==", 25]
+  ]
+}

@@ -1,0 +1,770 @@
+// Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
+#include "WireToolbar.h"
+#include "WireInspection.h"
+#include "GameFramework/InputSettings.h"
+#include "Widgets/Images/SImage.h"
+#include "Styling/AppStyle.h"
+#include "Widgets/Input/SCheckBox.h"
+#include "Misc/MessageDialog.h"
+#include "Widgets/Layout/SBorder.h"
+#include "WireRecorder.h"
+#include "ToolMenus.h"
+#include "Framework/Commands/InputBindingManager.h"
+#include "Framework/Commands/UICommandInfo.h"
+#include "Framework/Notifications/NotificationManager.h"
+#include "Widgets/Notifications/SNotificationList.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SComboButton.h"
+#include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Layout/SScrollBox.h"
+#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SExpandableArea.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
+#include "HAL/FileManager.h"
+#endif
+#include "Widgets/Text/STextBlock.h"
+#include "HAL/PlatformApplicationMisc.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Editor.h"
+
+namespace PawnWire
+{
+static FText Label(const FString& Text) { return FText::FromString(Text); }
+
+static const TCHAR* const ShortcutNames[] = { TEXT("Shortcut"), TEXT("StartRecording"), TEXT("StopRecording"), TEXT("Bookmark") };
+
+static FInputChord KeyboardChord(const FKeyEvent& Event)
+{
+    return FInputChord(Event.GetKey(), Event.IsShiftDown(), Event.IsControlDown(), Event.IsAltDown(), Event.IsCommandDown());
+}
+
+// Keep the original key name setting readable by older installations.
+static void StoreShortcut(const TCHAR* Name, const FInputChord& Chord)
+{
+    GConfig->SetString(TEXT("PawnWire"), Name, *Chord.Key.ToString(), GEditorPerProjectIni);
+    const int32 Mask = Chord.bShift | (Chord.bCtrl << 1) | (Chord.bAlt << 2) | (Chord.bCmd << 3);
+    GConfig->SetInt(TEXT("PawnWire"), *(FString(Name) + TEXT("Modifiers")), Mask, GEditorPerProjectIni);
+}
+
+static FInputChord LoadShortcut(const TCHAR* Name, FKey DefaultKey)
+{
+    FString Value;
+    int32 Mask = 0;
+    if (!GConfig->GetString(TEXT("PawnWire"), Name, Value, GEditorPerProjectIni)) return FInputChord(DefaultKey);
+    GConfig->GetInt(TEXT("PawnWire"), *(FString(Name) + TEXT("Modifiers")), Mask, GEditorPerProjectIni);
+    FKey Key{FName(*Value)};
+    if (!Key.IsValid() || Key.IsModifierKey()) return {};
+    return FInputChord(Key, Mask & 1, Mask & 2, Mask & 4, Mask & 8);
+}
+
+void FToolbar::Start()
+{
+    EndPlayHandle=FEditorDelegates::EndPIE.AddLambda([this](bool){ Recorder.ResetReportSession(); });
+    FString Value;
+    GConfig->GetBool(TEXT("PawnWire"),TEXT("CaptureKeys"),Recorder.bKeys,GEditorPerProjectIni);
+    for (int32 I=0; I<ActionCount; ++I)
+        Shortcuts[I] = LoadShortcut(ShortcutNames[I], I == SaveLast ? EKeys::F9 : EKeys::Invalid);
+    if (!FParse::Param(FCommandLine::Get(),TEXT("PawnWireTestHost")) &&
+        !FParse::Value(FCommandLine::Get(),TEXT("PawnWireHistory="),Value))
+    {
+        GConfig->GetString(TEXT("PawnWire"),TEXT("History"),Value,GEditorPerProjectIni);
+        if (Value == TEXT("Full")) Recorder.SetMode(EHistory::Full);
+        if (Value == TEXT("Lite")) Recorder.SetMode(EHistory::Lite);
+    }
+    Registration = UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this,&FToolbar::Register));
+}
+
+void FToolbar::Stop()
+{
+    FEditorDelegates::EndPIE.Remove(EndPlayHandle);
+    UToolMenus::UnRegisterStartupCallback(Registration);
+    UToolMenus::UnregisterOwner(this);
+}
+
+FString FToolbar::Conflicts(const FInputChord& Chord, bool& bBlocked, bool* bOverlap) const
+{
+    bBlocked = false;
+    if (bOverlap) *bOverlap = false;
+    if (!Chord.IsValidChord()) return {};
+    TArray<FString> Lines;
+    if (Recorder.Mapped) Recorder.Mapped(Chord.Key, Lines);
+    const auto* Settings = GetDefault<UInputSettings>();
+    for (const auto& Action : Settings->GetActionMappings())
+        if (Action.Key == Chord.Key && (!Action.bShift || Chord.bShift) && (!Action.bCtrl || Chord.bCtrl) &&
+            (!Action.bAlt || Chord.bAlt) && (!Action.bCmd || Chord.bCmd))
+            Lines.AddUnique(TEXT("Legacy action: ") + Action.ActionName.ToString());
+    for (const auto& Axis : Settings->GetAxisMappings())
+        if (Axis.Key == Chord.Key) Lines.AddUnique(TEXT("Legacy axis: ") + Axis.AxisName.ToString());
+    bBlocked = !Lines.IsEmpty();
+    TArray<TSharedPtr<FBindingContext>> Contexts;
+    auto& Manager = FInputBindingManager::Get();
+    Manager.GetKnownInputContexts(Contexts);
+    for (const auto& C : Contexts)
+    {
+        auto Command=Manager.GetCommandInfoFromInputChord(C->GetContextName(),Chord,false);
+        if(!Command) continue;
+        // Evaluate bindings for gameplay even when the picker owns focus.
+        // HandleKeyDownEvent requires actual viewport focus before using these exceptions.
+        Lines.AddUnique(C->GetContextDesc().ToString() + TEXT(": ") + Command->GetLabel().ToString() +
+            TEXT(" (") + Command->GetCommandName().ToString() + TEXT(")"));
+        if(Chord==FInputChord(EKeys::F9) &&
+            (Command->GetCommandName()==TEXT("ToggleBreakpoint") || Command->GetCommandName()==TEXT("ScreenCapture") ||
+             Command->GetCommandName()==TEXT("ToggleEarlyExitInstruction") || Command->GetCommandName()==TEXT("TogglePreviewHere") ||
+             Command->GetCommandName()==TEXT("EnableOnEnterStateBreakpoint") || Command->GetCommandName()==TEXT("ToggleFilter_ControlRigControls"))) continue;
+        bBlocked = true;
+    }
+    if (bOverlap) *bOverlap = !Lines.IsEmpty();
+    if (!Lines.IsEmpty()) Lines.Insert(bBlocked ? TEXT("PawnWire yields to these bindings:") :
+        TEXT("Also bound outside gameplay. Available in the PIE viewport:"), 0);
+    if (Chord.bShift || Chord.bCtrl || Chord.bAlt || Chord.bCmd)
+        Lines.Add(TEXT("Modifiers can trigger game actions like sprint before the final key arrives."));
+    return FString::Join(Lines, TEXT("\n"));
+}
+
+// Only listen while this field has focus.
+class SShortcutField final : public SBorder
+{
+    bool bListening = false;
+    TFunction<void(FInputChord)> Update;
+public:
+    SLATE_BEGIN_ARGS(SShortcutField) {}
+    SLATE_END_ARGS()
+
+    void Construct(const FArguments&, TFunction<FInputChord()> Read, TFunction<void(FInputChord)> Write)
+    {
+        Update = MoveTemp(Write);
+        SBorder::Construct(SBorder::FArguments().Padding(0)[
+            SNew(SButton).HAlign(HAlign_Center)
+            .Text_Lambda([this, Read]{
+                if (bListening) return Label(TEXT("Press shortcut..."));
+                const auto Chord = Read();
+                return Chord.IsValidChord() ? Chord.GetInputText(false) : Label(TEXT("Unbound"));
+            })
+            .OnClicked_Lambda([this]{ return Listen(); })]);
+    }
+    FReply Listen()
+    {
+        bListening = true;
+        return FReply::Handled().SetUserFocus(AsShared());
+    }
+    bool IsListening() const { return bListening && HasKeyboardFocus(); }
+    bool SupportsKeyboardFocus() const override { return true; }
+    void OnFocusLost(const FFocusEvent& Event) override
+    {
+        bListening = false;
+        SBorder::OnFocusLost(Event);
+    }
+    FReply OnPreviewKeyDown(const FGeometry&, const FKeyEvent& Event) override
+    {
+        if (!bListening) return FReply::Unhandled();
+        const auto Chord = KeyboardChord(Event);
+        if (Event.IsRepeat() || !Chord.IsValidChord() || Chord.Key.IsGamepadKey()) return FReply::Handled();
+        bListening = false;
+        if (Chord.Key != EKeys::Escape) Update(Chord);
+        return FReply::Handled();
+    }
+};
+
+static void NotifyRecorder(const FString& Text)
+{
+    FNotificationInfo Info(Label(TEXT("PawnWire  ") + Text));
+    Info.bAllowThrottleWhenFrameRateIsLow = false;
+    Info.bFireAndForget = true;
+    Info.ExpireDuration = 3;
+    FSlateNotificationManager::Get().AddNotification(Info);
+}
+
+void FToolbar::AddBookmark()
+{
+    // Each press gets its own acknowledgement, independent of pending save receipts.
+    if (!Recorder.Bookmark())
+        NotifyRecorder(TEXT("Bookmark failed. No active capture or marker capacity."));
+    else if (Recorder.Recording())
+        NotifyRecorder(TEXT("Bookmark added to recording"));
+    else
+        NotifyRecorder(TEXT("Bookmark added to history. Save last 30s to keep it."));
+}
+
+bool FToolbar::HandleKeyDownEvent(FSlateApplication&, const FKeyEvent& K)
+{
+    if (K.IsRepeat() || !GEditor || !GEditor->PlayWorld) return false;
+    const FInputChord Chord = KeyboardChord(K);
+    if (!Chord.IsValidChord()) return false;
+    const bool bSave = Chord == Shortcuts[SaveLast];
+    const bool bBookmark = Chord == Shortcuts[Bookmark];
+    if (bSave && !Recorder.CanSave()) return false;
+    if (bBookmark && !Recorder.Enabled()) return false;
+    if (!bSave && !bBookmark && Chord != Shortcuts[Recorder.Recording() ? StopRecord : StartRecord]) return false;
+    for (const auto& Weak : Fields)
+        if (auto Field = Weak.Pin(); Field && Field->IsListening()) return false;
+
+    // Manual recording can start with history off, just like the toolbar button.
+    if (!bSave && !bBookmark && !Recorder.InPlay() && Begin) Begin();
+    if (!Recorder.InPlay() || !GameFocused || !GameFocused()) return false;
+    bool bBlocked;
+    const FString Warning = Conflicts(Chord, bBlocked);
+    if (bBlocked)
+    {
+        if (bBookmark) NotifyRecorder(TEXT("Bookmark blocked. ") + Warning);
+        return false;
+    }
+    if (bSave) Recorder.Save();
+    else if (bBookmark) AddBookmark();
+    else Recorder.Toggle();
+    return true;
+}
+
+TSharedRef<SWidget> FToolbar::ShortcutSettings()
+{
+    struct FDraft
+    {
+        FInputChord Keys[ActionCount];
+        FString Warnings[ActionCount];
+        bool Overlap[ActionCount]{};
+        int32 Rejected = INDEX_NONE;
+        bool Duplicate() const
+        {
+            for (int32 I = 0; I < ActionCount; ++I)
+                for (int32 J = I + 1; J < ActionCount; ++J)
+                    if (!(I == StartRecord && J == StopRecord) && Keys[I].IsValidChord() && Keys[I] == Keys[J])
+                        return true;
+            return false;
+        }
+        bool Toggle() const { return Keys[StartRecord].IsValidChord() && Keys[StartRecord] == Keys[StopRecord]; }
+    };
+    auto Draft = MakeShared<FDraft>();
+    auto Refresh = [this, Draft](int32 I){
+        Draft->Keys[I] = Shortcuts[I];
+        bool bBlocked;
+        Draft->Warnings[I] = Conflicts(Shortcuts[I], bBlocked, &Draft->Overlap[I]);
+    };
+    auto Rows = SNew(SVerticalBox);
+    const TCHAR* Titles[] = { TEXT("Save last 30s"), TEXT("Start recording"), TEXT("Stop recording"), TEXT("Bookmark") };
+    for (int32 Index = 0; Index < ActionCount; ++Index)
+    {
+        Refresh(Index);
+        auto Set = [this, Draft, Index, Refresh](FInputChord Chord){
+            Draft->Keys[Index] = Chord;
+            if (Draft->Duplicate())
+            {
+                Draft->Rejected = Index;
+                Draft->Keys[Index] = Shortcuts[Index];
+                return;
+            }
+            Draft->Rejected = INDEX_NONE;
+            Shortcuts[Index] = Chord;
+            StoreShortcut(ShortcutNames[Index], Chord);
+            GConfig->Flush(false, GEditorPerProjectIni);
+            Refresh(Index);
+        };
+        auto Field = SNew(SShortcutField, [Draft, Index]{ return Draft->Keys[Index]; }, Set);
+        Fields[Index] = Field;
+        Rows->AddSlot().AutoHeight().Padding(0,2)[SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[SNew(SBox).WidthOverride(130)[
+                SNew(STextBlock).Text_Lambda([Draft, Index, Title=Titles[Index]]{
+                    if (Draft->Toggle() && Index == StartRecord) return Label(TEXT("Start (Toggle)"));
+                    if (Draft->Toggle() && Index == StopRecord) return Label(TEXT("Stop (Toggle)"));
+                    return Label(Title);
+                })]]
+            + SHorizontalBox::Slot().FillWidth(1)[Field]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[SNew(SBox).WidthOverride(26).HAlign(HAlign_Center)[
+                SNew(SImage).Image(FAppStyle::GetBrush("Icons.Warning")).ColorAndOpacity_Lambda([Draft, Index]{
+                    return FSlateColor(Draft->Rejected == Index || Draft->Overlap[Index] ?
+                        FLinearColor(1,.06f,.04f) : FLinearColor(1,.75f,.04f));})
+                .Visibility_Lambda([Draft, Index]{return Draft->Rejected != Index && Draft->Warnings[Index].IsEmpty() ? EVisibility::Hidden : EVisibility::Visible;})
+                .ToolTipText_Lambda([Draft, Index]{return Label(Draft->Rejected == Index ? TEXT("Shortcut already used. Previous binding kept.") : Draft->Warnings[Index]);})]]
+            + SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(Label(TEXT("Change")))
+                .OnClicked_Lambda([Field]{return Field->Listen();})]
+            + SHorizontalBox::Slot().AutoWidth().Padding(4,0)[SNew(SButton).Text(Label(TEXT("Clear")))
+                .OnClicked_Lambda([Set]{Set(FInputChord()); return FReply::Handled();})]];
+    }
+    Rows->AddSlot().AutoHeight().Padding(0,4)[SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)[SNew(STextBlock)
+            .Text_Lambda([Draft]{return Label(Draft->Rejected != INDEX_NONE ?
+                TEXT("Already used. Kept previous binding.\nOnly Start and Stop can share a shortcut.") :
+                TEXT("Changes save automatically. Esc cancels capture.\nMatch Start and Stop to toggle."));})]
+        + SHorizontalBox::Slot().AutoWidth().Padding(4,0)[SNew(SButton).Text(Label(TEXT("Reset defaults")))
+            .OnClicked_Lambda([this, Draft, Refresh]{
+                if (FMessageDialog::Open(EAppMsgType::YesNo, EAppReturnType::No,
+                    Label(TEXT("Restore F9 for Save last 30s and clear Start, Stop and Bookmark?"))) != EAppReturnType::Yes)
+                    return FReply::Handled();
+                Draft->Rejected = INDEX_NONE;
+                for (int32 I=0; I<ActionCount; ++I)
+                {
+                    Shortcuts[I] = FInputChord(I == SaveLast ? EKeys::F9 : EKeys::Invalid);
+                    StoreShortcut(ShortcutNames[I], Shortcuts[I]);
+                    Refresh(I);
+                }
+                GConfig->Flush(false, GEditorPerProjectIni);
+                return FReply::Handled();
+            })]];
+    return Rows;
+}
+
+void FToolbar::Tick(float, FSlateApplication&, TSharedRef<ICursor>)
+{
+    const double Now = FPlatformTime::Seconds();
+    if (Now < Next) return;
+    Next = Now + .25;
+    Display = Recorder.Summary();
+    if(Recorder.Network && Recorder.Network()) Display=TEXT("All PIE peers | ")+Display;
+    if (!Recorder.Message.IsEmpty() && Previous != Recorder.Message)
+    {
+        Previous = Recorder.Message;
+        NotifyRecorder(Previous);
+    }
+}
+
+void FToolbar::Register()
+{
+    FToolMenuOwnerScoped Owner(this);
+    auto* MenuBar = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.LevelEditorToolBar.PlayToolBar"));
+    auto Content = SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().AutoWidth()[
+            SNew(SComboButton)
+            .OnGetMenuContent_Raw(this,&FToolbar::Menu)
+            .ToolTipText_Lambda([this]{return Label(Display + TEXT("\nEstimated memory and mean sampling time. Click for clips and settings."));})
+            .ButtonContent()[SNew(STextBlock).Text_Lambda([this]{
+                return Label(TEXT("PawnWire  ") + Display.Left(16) + Recorder.ReportLabel() + (Recorder.bKeys && Recorder.Enabled() ? TEXT(" [Keys]") : TEXT("")));})]]
+        + SHorizontalBox::Slot().AutoWidth()[
+            SNew(SButton).Text(Label(TEXT("Save last 30s"))).IsFocusable(false)
+            .IsEnabled_Lambda([this]{return Recorder.CanSave();})
+            .OnClicked_Lambda([this]{Recorder.Save(); return FReply::Handled();})]
+        + SHorizontalBox::Slot().AutoWidth()[
+            SNew(SButton).IsFocusable(false)
+            .Text_Lambda([this]{return Label(Recorder.Recording()?TEXT("Stop"):TEXT("Record"));})
+            .IsEnabled_Lambda([]{return GEditor && GEditor->PlayWorld != nullptr;})
+            .OnClicked_Lambda([this]{Begin(); Recorder.Toggle(); return FReply::Handled();})];
+    MenuBar->FindOrAddSection(TEXT("PawnWire")).AddEntry(FToolMenuEntry::InitWidget(TEXT("PawnWire.Controls"),Content,FText::GetEmpty()));
+}
+
+// One captured pointer covers every row, including rows skipped by fast mouse moves.
+class SClipRows final : public SBorder
+{
+    friend class FClipPanelTest;
+    TArray<FString> Ids;
+    TSet<FString> BeforeDrag;
+    int32 Anchor = INDEX_NONE;
+    bool bSelect = true;
+    static constexpr float Height = 30.f;
+
+    int32 Index(const FGeometry& G,const FPointerEvent& E) const
+    {
+        return FMath::Clamp(FMath::FloorToInt(G.AbsoluteToLocal(E.GetScreenSpacePosition()).Y / Height),0,Ids.Num()-1);
+    }
+
+    void Range(int32 End)
+    {
+        const auto Old=Selected;
+        Selected = BeforeDrag;
+        for (int32 I=FMath::Min(Anchor,End); I<=FMath::Max(Anchor,End); ++I)
+        {
+            if (bSelect) Selected.Add(Ids[I]);
+            else Selected.Remove(Ids[I]);
+        }
+        if (Changed && (Old.Num()!=Selected.Num() || !Old.Includes(Selected))) Changed();
+    }
+
+public:
+    SLATE_BEGIN_ARGS(SClipRows) {}
+    SLATE_END_ARGS()
+    TSet<FString> Selected;
+    TFunction<void()> Changed;
+    TFunction<FReply()> CopyCommand, RemoveSelected;
+    TFunction<EClipAccess(const FString&)> Access;
+
+    bool SupportsKeyboardFocus() const override { return true; }
+    FReply OnKeyDown(const FGeometry&, const FKeyEvent& E) override
+    {
+        if (Selected.IsEmpty() || E.IsShiftDown() || E.IsAltDown() || E.IsCommandDown()) return FReply::Unhandled();
+        if (E.IsControlDown() && E.GetKey()==EKeys::C)
+            return !E.IsRepeat() && Selected.Num()==1 && CopyCommand ? CopyCommand() : FReply::Handled();
+        if (!E.IsControlDown() && E.GetKey()==EKeys::Delete)
+            return !E.IsRepeat() && RemoveSelected ? RemoveSelected() : FReply::Handled();
+        return FReply::Unhandled();
+    }
+
+    void Construct(const FArguments&,const TArray<FReceipt>& Items)
+    {
+        auto Rows=SNew(SVerticalBox);
+        SBorder::Construct(SBorder::FArguments().Padding(0)[Rows]);
+        for (const auto& Item : Items)
+        {
+            const auto Id=Item.Id;
+            const FString Summary=Item.bMultiplayer ? TEXT("[Multiplayer]  ")+Item.Summary : Item.Summary;
+            Ids.Add(Id);
+            const FString Stamp=FText::AsDateTime(Item.SavedUtc,TEXT("yyyy-MM-dd HH:mm:ss")).ToString();
+            Rows->AddSlot().AutoHeight()[SNew(SBox).HeightOverride(Height)[
+                SNew(SBorder).Padding(4,2).VAlign(VAlign_Center)
+                .ToolTipText(Label(Summary+TEXT("\nID  ")+Id))
+                .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+                .BorderBackgroundColor_Lambda([this,Id]{
+                    return Selected.Contains(Id) ? FLinearColor(.02f,.15f,.32f) : FLinearColor(.04f,.04f,.04f);})
+                [SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth()[SNew(STextBlock).Text_Lambda([this,Id,Stamp]{
+                        return Label((Selected.Contains(Id)?TEXT("[x]  "):TEXT("[ ]  "))+Stamp+TEXT("    "));})]
+                    + SHorizontalBox::Slot().AutoWidth()[SNew(STextBlock).Text_Lambda([this,Id]{
+                        const auto State=Access ? Access(Id) : EClipAccess::Private;
+                        return Label(State==EClipAccess::Withdrawn ? TEXT("[Withdrawn]  ") :
+                            State==EClipAccess::Shared ? TEXT("[Shared]  ") : TEXT("[Private]  "));
+                    })]
+                    + SHorizontalBox::Slot().FillWidth(1)[SNew(STextBlock).Text(Label(Summary))
+                        .OverflowPolicy(ETextOverflowPolicy::Ellipsis)]]]];
+        }
+    }
+
+    void All(bool Enable)
+    {
+        Anchor=INDEX_NONE;
+        Selected.Reset();
+        if (Enable) for (const auto& Id : Ids) Selected.Add(Id);
+        if (Changed) Changed();
+    }
+
+    virtual FReply OnMouseButtonDown(const FGeometry& G,const FPointerEvent& E) override
+    {
+        if (Ids.IsEmpty() || E.GetEffectingButton()!=EKeys::LeftMouseButton) return FReply::Unhandled();
+        int32 I=Index(G,E);
+        BeforeDrag=Selected;
+        if (E.IsShiftDown() && Anchor!=INDEX_NONE) bSelect=true;
+        else { Anchor=I; bSelect=!Selected.Contains(Ids[I]); }
+        Range(I);
+        return FReply::Handled().SetUserFocus(AsShared()).CaptureMouse(SharedThis(this));
+    }
+
+    FReply OnMouseButtonDoubleClick(const FGeometry& G,const FPointerEvent& E) override
+    {
+        // Slate sends this instead of the second button-down on rapid clicks.
+        return OnMouseButtonDown(G,E);
+    }
+
+    virtual FReply OnMouseMove(const FGeometry& G,const FPointerEvent& E) override
+    {
+        if (!HasMouseCapture() || Anchor==INDEX_NONE) return FReply::Unhandled();
+        Range(Index(G,E));
+        return FReply::Handled();
+    }
+
+    virtual FReply OnMouseButtonUp(const FGeometry&,const FPointerEvent& E) override
+    {
+        if (HasMouseCapture() && E.GetEffectingButton()==EKeys::LeftMouseButton)
+            return FReply::Handled().ReleaseMouseCapture();
+        return FReply::Unhandled();
+    }
+};
+
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FClipPanelTest,"PawnWire.TestHost.ClipPanel",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+// The editor was started with a clip folder of its own, so nothing here can reach the user's clips.
+static bool OwnClips()
+{
+    return FParse::Param(FCommandLine::Get(),TEXT("PawnWirePanelCheck")) &&
+        FPaths::GetCleanFilename(FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA"))).StartsWith(TEXT("PWPanelCheck-"));
+}
+
+bool FClipPanelTest::RunTest(const FString&)
+{
+    const bool Isolated = OwnClips();
+    if (!FApp::IsUnattended() || (!Isolated && !(PW_TEST_HOST && FParse::Param(FCommandLine::Get(),TEXT("PawnWireTestHost"))))) return true;
+    auto R=MakeUnique<FRecorder>();
+    R->EveryTick(true);
+    R->SelectReport(TEXT("example"),false,false);
+    R->ResetReportSession();
+    TestTrue(TEXT("PIE end retains every-tick preference and exclusions"),
+        R->EveryTick() && !R->Selected(TEXT("example"),false));
+    R->EveryTick(false);
+    R->ResetReportSession();
+    TestFalse(TEXT("PIE end retains opt-out"),R->EveryTick());
+    R->SetMode(EHistory::Lite);
+    R->Enter(GEditor->GetEditorWorldContext().World(),TEXT("test"),nullptr,0);
+    R->SetKeys(true);
+    R->Button(EKeys::Z,true,TEXT("test"));
+    R->SetKeys(false);
+    R->Button(EKeys::X,true,TEXT("test"));
+    TestTrue(TEXT("still saving history"),R->CanSave());
+    for (int I=0;I<3;++I) R->Save();
+    R->Shutdown();
+    R->Update();
+    if (!TestEqual(TEXT("saved clips"),R->Library.Num(),3)) return false;
+
+    // Only the three fresh receipts are eligible for this test. Never load the user's library.
+    auto Rows=SNew(SClipRows,R->Library);
+    const FGeometry Geometry=FGeometry::MakeRoot(FVector2f(500,90),FSlateLayoutTransform());
+    const TSet<FKey> Buttons{EKeys::LeftMouseButton};
+    const FPointerEvent Click(0,FVector2f(10,12),FVector2f(10,12),Buttons,EKeys::LeftMouseButton,0,FModifierKeysState());
+    Rows->OnMouseButtonDown(Geometry,Click);
+    TestTrue(TEXT("First click selects immediately"),Rows->Selected.Contains(R->Library[0].Id));
+    Rows->OnMouseButtonDoubleClick(Geometry,Click);
+    TestTrue(TEXT("Rapid second click deselects immediately"),Rows->Selected.IsEmpty());
+    Rows->OnMouseButtonDown(Geometry,Click);
+    Rows->OnMouseButtonDoubleClick(Geometry,Click);
+    TestTrue(TEXT("Repeated rapid clicks remain balanced"),Rows->Selected.IsEmpty());
+    Rows->BeforeDrag.Reset();
+    Rows->Anchor=2;
+    Rows->bSelect=true;
+    Rows->Range(1);
+    TestEqual(TEXT("reverse drag"),Rows->Selected.Num(),2);
+    int32 Copies=0, Deletes=0;
+    Rows->CopyCommand=[&]{++Copies; return FReply::Handled();};
+    Rows->RemoveSelected=[&]{++Deletes; return FReply::Handled();};
+    FModifierKeysState Ctrl(false,false,true,false,false,false,false,false,false);
+    auto Key=[&](FKey Button,bool Repeat=false){
+        Rows->OnKeyDown(FGeometry(), FKeyEvent(Button,Button==EKeys::C ? Ctrl : FModifierKeysState(),0,Repeat,0,0));
+    };
+    Key(EKeys::C);
+    Key(EKeys::Delete);
+    Key(EKeys::Delete,true);
+    TestEqual(TEXT("No multi-copy"),Copies,0);
+    TestEqual(TEXT("One delete request"),Deletes,1);
+    const FString Keep=R->Library[0].Id;
+    const FString Dir=FClipWriter::Directory()/Keep;
+    FString Manifest;
+    FFileHelper::LoadFileToString(Manifest,*(Dir/TEXT("manifest.json")));
+    TestTrue(TEXT("keys retained after disabling"),Manifest.Contains(TEXT("\"viewport_keys\":true")));
+    TestTrue(TEXT("only resume, Z down and reset captured"),Manifest.Contains(TEXT("\"keys\":3")));
+    R->RemoveClips(Rows->Selected);
+    R->Shutdown();
+    R->Update();
+    if (!TestEqual(TEXT("one remaining"),R->Library.Num(),1)) return false;
+    const FString Extra=Dir/TEXT("test-unrelated.txt");
+    if (!FFileHelper::SaveStringToFile(TEXT("test"),*Extra)) return false;
+    R->RemoveClips({Keep});
+    R->Shutdown();
+    R->Update();
+    TestTrue(TEXT("unexpected file protected"),IFileManager::Get().FileExists(*Extra));
+    IFileManager::Get().Delete(*Extra);
+    TestTrue(TEXT("shared clip"),R->Share(Keep,true,TEXT("test"),TEXT("diagnostics")));
+    Rows->All(false);
+    Rows->Selected.Add(Keep);
+    Key(EKeys::C);
+    Key(EKeys::C,true);
+    TestEqual(TEXT("Single copy"),Copies,1);
+    TestTrue(TEXT("Withdraw"),R->Share(Keep,false,TEXT(""),TEXT("")));
+    TestFalse(TEXT("No live grant"),IFileManager::Get().FileExists(*(Dir/TEXT("shared.json"))));
+    if (Isolated) R->LoadLibrary();
+    if (!TestEqual(TEXT("Clip retained"),R->Library.Num(),1)) return false;
+    const auto Item=R->Library[0];
+    TestTrue(TEXT("Withdrawn status"),Item.Access==EClipAccess::Withdrawn);
+    TestTrue(TEXT("Saved mode and settings"),Item.Summary.Contains(TEXT("Save / Lite")) && Item.Details.Contains(TEXT("Every-tick")));
+    TestTrue(TEXT("Settings retained"),Item.Note==TEXT("test") && Item.Exclusions==TEXT("diagnostics"));
+    TestTrue(TEXT("Restore"),R->Share(Keep,true,Item.Note,Item.Exclusions));
+    TestTrue(TEXT("Grant restored"),IFileManager::Get().FileExists(*(Dir/TEXT("shared.json"))));
+    TestTrue(TEXT("Withdraw before removal"),R->Share(Keep,false,TEXT(""),TEXT("")));
+    R->RemoveClips({Keep});
+    R->Shutdown();
+    R->Update();
+    TestFalse(TEXT("single clip removed"),IFileManager::Get().DirectoryExists(*Dir));
+    return true;
+}
+
+// A clip from someone else whose manifest nests -PawnWireNesting=N levels. Opening the panel reads it on the main
+// thread, and Delete reads it on another one. See WireJson.h.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FForeignClipTest,"PawnWire.TestHost.ForeignClips",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FForeignClipTest::RunTest(const FString&)
+{
+    int32 Levels = 0;
+    if (!OwnClips() || !FParse::Value(FCommandLine::Get(),TEXT("PawnWireNesting="),Levels)) return true;
+    const FString Plain=TEXT("00000000000000a1"), Foreign=TEXT("00000000000000b1");
+    auto Plant=[](const FString& Id,const FString& Extra) {
+        const FString Text=TEXT("{\"schema\":1,\"id\":\"")+Id+TEXT("\",\"project\":\"")+FApp::GetProjectName()+
+            TEXT("\",\"duration\":2,\"drops\":0,\"blocks\":[{\"file\":\"00001.json\",\"n\":1}],\"x\":")+Extra+TEXT("}");
+        return FFileHelper::SaveStringToFile(Text,*(FClipWriter::Directory()/Id/TEXT("manifest.json")));
+    };
+    // Brackets inside a text are not nesting, also after an escaped quote.
+    if (!Plant(Plain,TEXT("\"\\\"")+FString::ChrN(5000,TEXT('['))+TEXT("\\\\\"")) ||
+        !Plant(Foreign,FString::ChrN(Levels,TEXT('['))+FString::ChrN(Levels,TEXT(']')))) return false;
+    auto R=MakeUnique<FRecorder>();
+    UE_LOG(LogTemp,Display,TEXT("PW_FOREIGN open %d"),Levels);
+    FToolbar(*R).Menu();
+    auto Listed=[&](const FString& Id){ return R->Library.ContainsByPredicate([&](const FReceipt& C){return C.Id==Id;}); };
+    UE_LOG(LogTemp,Display,TEXT("PW_FOREIGN opened plain=%d foreign=%d"),Listed(Plain),Listed(Foreign));
+    TestTrue(TEXT("a clip with brackets in a text is listed"),Listed(Plain));
+    TestFalse(TEXT("a manifest that nests too deep is not listed"),Listed(Foreign));
+    R->RemoveClips({Plain,Foreign});
+    R->Shutdown();
+    R->Update();
+    auto Left=[](const FString& Id){ return IFileManager::Get().DirectoryExists(*(FClipWriter::Directory()/Id)); };
+    UE_LOG(LogTemp,Display,TEXT("PW_FOREIGN deleted plain=%d foreign=%d"),!Left(Plain),!Left(Foreign));
+    TestFalse(TEXT("the plain clip is deleted"),Left(Plain));
+    TestTrue(TEXT("a manifest that cannot be read is left alone"),Left(Foreign));
+    return true;
+}
+#endif
+
+TSharedRef<SWidget> FToolbar::Menu()
+{
+    Recorder.LoadLibrary();
+    auto List = SNew(SVerticalBox);
+    auto Buttons = SNew(SHorizontalBox);
+    List->AddSlot().AutoHeight()[SNew(STextBlock).Text_Lambda([this]{return Label(Display);})];
+    List->AddSlot().AutoHeight().Padding(0,5)[Buttons];
+    for (auto M : {EHistory::Off,EHistory::Lite,EHistory::Full})
+    {
+        FString Name = M == EHistory::Off ? TEXT("Off") : M == EHistory::Lite ? TEXT("Lite") : TEXT("Full");
+        const TCHAR* Tip = M == EHistory::Off ?
+            TEXT("Stop rolling history and clear the buffer. Saved clips stay on disk.") :
+            M == EHistory::Lite ?
+            TEXT("Keep 30 seconds of gameplay, input actions and diagnostics as text.\nSample movement on changes and periodically. Skip detailed visuals and overlaps.\nMultiplayer records peer movement and actions. Physical keys are optional.") :
+            TEXT("Keep Lite history plus per-tick movement, more state and actor samples,\noverlaps, follow-up aim and visual changes in single-player. No video.\nMultiplayer uses the same peer sampling as Lite. Physical keys are optional.");
+        Buttons->AddSlot().AutoWidth()[SNew(SButton).Text(Label(Name)).ToolTipText(Label(Tip))
+            .IsEnabled_Lambda([this]{return !Recorder.Recording();})
+            .OnClicked_Lambda([this,M,Name]{
+                Recorder.SetMode(M);
+                GConfig->SetString(TEXT("PawnWire"),TEXT("History"),*Name,GEditorPerProjectIni);
+                return FReply::Handled();})];
+    }
+    Buttons->AddSlot().AutoWidth()[SNew(SButton).Text_Lambda([this]{return Label(Recorder.bTail?TEXT("Tail +3s"):TEXT("Tail off"));})
+        .ToolTipText(Label(TEXT("Tail +3s continues recording for up to 3 seconds after a rolling save.\nTail off ends the clip when you save. Stopping play ends the tail early.")))
+        .OnClicked_Lambda([this]{Recorder.bTail=!Recorder.bTail;return FReply::Handled();})];
+    Buttons->AddSlot().AutoWidth()[SNew(SButton).Text(Label(TEXT("Bookmark")))
+        .ToolTipText(Label(TEXT("Mark this moment in the recording without saving a separate clip.")))
+        .IsEnabled_Lambda([this]{return Recorder.Enabled() && Recorder.InPlay();})
+        .OnClicked_Lambda([this]{AddBookmark();return FReply::Handled();})];
+    Buttons->AddSlot().AutoWidth()[SNew(SButton)
+        .Text_Lambda([this]{return Label(Recorder.bKeys?TEXT("Keys on"):TEXT("Keys off"));})
+        .ToolTipText(Label(TEXT("Toggle plaintext capture of viewport keys and axes now. Custom text fields may be missed.\nEarlier inputs remain in history. Mapped actions are recorded separately.")))
+        .OnClicked_Lambda([this]{
+            Recorder.SetKeys(!Recorder.bKeys);
+            GConfig->SetBool(TEXT("PawnWire"),TEXT("CaptureKeys"),Recorder.bKeys,GEditorPerProjectIni);
+            return FReply::Handled();})];
+    List->AddSlot().AutoHeight().Padding(0,4)[SNew(SCheckBox)
+        .IsChecked_Lambda([this]{return Recorder.EveryTick()?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+        .OnCheckStateChanged_Lambda([this](ECheckBoxState V){Recorder.EveryTick(V==ECheckBoxState::Checked);})
+        .ToolTipText(Label(TEXT("Checks selected adapter reports every gameplay tick in Full or manual Record.\nCan increase CPU use, shorten rolling history and cause drops. Intra-tick changes can be missed.")))
+        [SNew(STextBlock).Text_Lambda([this]{return Label(TEXT("Every-tick state")+Recorder.ReportLabel());})]];
+    auto Options=SNew(SVerticalBox);
+    List->AddSlot().AutoHeight()[SNew(SExpandableArea)
+        .InitiallyCollapsed(true).HeaderContent()[SNew(STextBlock).Text(Label(TEXT("Tick sources and seats (unchecked stays sparse)")))]
+        .BodyContent()[SNew(SBox).MaxDesiredHeight(180)[SNew(SScrollBox)+SScrollBox::Slot()[Options]]]];
+    auto Choice=[this,Options](FString Key,bool Seat){
+        Options->AddSlot().AutoHeight()[SNew(SCheckBox)
+            .IsEnabled_Lambda([this]{return Recorder.EveryTick();})
+            .IsChecked_Lambda([this,Key,Seat]{return Recorder.Selected(Key,Seat)?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
+            .OnCheckStateChanged_Lambda([this,Key,Seat](ECheckBoxState V){Recorder.SelectReport(Key,Seat,V==ECheckBoxState::Checked);})
+            [SNew(STextBlock).Text(Label(Key))]];
+    };
+    for (const auto& Source:CaptureReports()) Choice(Source.Name,false);
+    if (CaptureReports().IsEmpty()) Options->AddSlot().AutoHeight()[SNew(STextBlock).Text(Label(TEXT("No capture reports registered")))];
+    if (Recorder.Network)
+        if (auto Net=Recorder.Network())
+            for (const auto& Pair:Net->Values)
+            {
+                FString Seat=Field(Pair.Value->AsObject(),TEXT("seat"));
+                if (!Seat.IsEmpty()) Choice(Seat,true);
+            }
+    List->AddSlot().AutoHeight().Padding(0,8,0,2)[SNew(STextBlock).Text(Label(TEXT("PIE viewport shortcuts")))];
+    List->AddSlot().AutoHeight()[ShortcutSettings()];
+    auto Clips = SNew(SVerticalBox);
+    List->AddSlot().AutoHeight().Padding(0,8)[SNew(SExpandableArea)
+        .InitiallyCollapsed(!bClipsExpanded)
+        .OnAreaExpansionChanged_Lambda([this](bool bOpen){bClipsExpanded = bOpen;})
+        .HeaderContent()[SNew(STextBlock).Text(Label(FString::Printf(
+            TEXT("Saved clips (%d)  -  newest first, local time"),Recorder.Library.Num())))]
+        .BodyContent()[Clips]];
+    Notice.Reset();
+    if (!Recorder.Removing.IsEmpty() || Recorder.Library.IsEmpty())
+        Clips->AddSlot().AutoHeight()[SNew(STextBlock).Text(Label(Recorder.Removing.IsEmpty() ?
+            TEXT("No clips saved for this project.") : TEXT("Removing clips. Reopen after the notification.")))];
+    else
+    {
+        auto Rows=SNew(SClipRows,Recorder.Library);
+        Rows->Access=[this](const FString& Id){
+            const auto* Item=Recorder.Library.FindByPredicate([&](const FReceipt& R){return R.Id==Id;});
+            return Item ? Item->Access : EClipAccess::Private;
+        };
+        Rows->RemoveSelected=[this,View=&Rows.Get()]{
+            const auto Ids=View->Selected;
+            if (Ids.IsEmpty()) return FReply::Handled();
+            FString What=Ids.Num()==1 ? TEXT("clip ")+*Ids.CreateConstIterator() :
+                FString::Printf(TEXT("all %d selected clips"),Ids.Num());
+            auto Prompt=Label(TEXT("Permanently remove ")+What+
+                TEXT(" from disk?\n\nThis deletes recorded data, notes and sharing permissions.\nThis cannot be undone."));
+            if (FMessageDialog::Open(EAppMsgType::YesNo,EAppReturnType::No,Prompt,Label(TEXT("Remove saved clips")))==EAppReturnType::Yes)
+            {
+                Previous.Reset();
+                Recorder.RemoveClips(Ids);
+                FSlateApplication::Get().DismissAllMenus();
+            }
+            return FReply::Handled();
+        };
+        Clips->AddSlot().AutoHeight().Padding(0,4)[SNew(STextBlock).Text(Label(
+            TEXT("Click or drag to select. Shift-click extends. Ctrl+C shares and copies. Del removes.")))];
+        Clips->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(Label(TEXT("Select all")))
+                .OnClicked_Lambda([Rows]{Rows->All(true);return FReply::Handled().SetUserFocus(Rows);})]
+            + SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(Label(TEXT("Clear")))
+                .OnClicked_Lambda([Rows]{Rows->All(false);return FReply::Handled();})]
+            + SHorizontalBox::Slot().FillWidth(1).HAlign(HAlign_Right)[SNew(SButton)
+                .Text_Lambda([Rows]{return Label(FString::Printf(TEXT("Remove (%d)"),Rows->Selected.Num()));})
+                .IsEnabled_Lambda([Rows]{return !Rows->Selected.IsEmpty();})
+                .OnClicked_Lambda([Rows]{return Rows->RemoveSelected();})]];
+        Clips->AddSlot().AutoHeight().Padding(0,4)[SNew(SBox).MaxDesiredHeight(180)[
+            SNew(SScrollBox)+SScrollBox::Slot()[Rows]]];
+        const TWeakPtr<SClipRows> WeakRows = Rows;
+        auto SelectedClip = [this,WeakRows]() -> const FReceipt* {
+            auto ListRows = WeakRows.Pin();
+            if (!ListRows || ListRows->Selected.Num()!=1) return nullptr;
+            const auto& Id = *ListRows->Selected.CreateConstIterator();
+            return Recorder.Library.FindByPredicate([&](const FReceipt& R){return R.Id==Id;});
+        };
+        auto Single=[SelectedClip]{return SelectedClip()!=nullptr;};
+        auto Note=SNew(SEditableTextBox).IsEnabled_Lambda(Single).HintText(Label(TEXT("Optional note")));
+        auto Exclude=SNew(SEditableTextBox).IsEnabled_Lambda(Single).HintText(Label(TEXT("Exclude tracks")));
+        Rows->Changed=[this,Note,Exclude,SelectedClip]{
+            Notice.Reset();
+            const auto* Item=SelectedClip();
+            Note->SetText(Label(Item && Item->bPolicyReadable ? Item->Note : FString()));
+            Exclude->SetText(Label(Item && Item->bPolicyReadable ? Item->Exclusions : FString(TEXT("diagnostics"))));
+            if (Item && !Item->bPolicyReadable) Notice=TEXT("Sharing settings unreadable. Check exclusions before sharing again.");
+        };
+        Clips->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([SelectedClip]{
+            const auto* Item=SelectedClip();
+            return Label(Item ? TEXT("ID  ")+Item->Id+TEXT("\n")+Item->Details : TEXT("Select one clip for details and sharing."));})];
+        Clips->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text(Label(
+            TEXT("Copy command grants local CLI access. Withdraw keeps the clip and settings. Restore grants access again with the displayed exclusions.")))];
+        Clips->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1)[Note]
+            + SHorizontalBox::Slot().FillWidth(1)[Exclude]];
+        auto Grant=[this,SelectedClip,Note,Exclude](bool bCopy){
+            const auto* Item=SelectedClip();
+            if (!Item) return FReply::Handled();
+            if (Recorder.Share(Item->Id,true,Note->GetText().ToString(),Exclude->GetText().ToString()))
+            {
+                Notice = bCopy ? Item->ShowCommand() : FString(TEXT("Access restored"));
+                if (bCopy) FPlatformApplicationMisc::ClipboardCopy(*Notice);
+            }
+            else Notice = TEXT("Share failed. Check exclusions and note length (512 max). A previous grant may still be active.");
+            return FReply::Handled();
+        };
+        Rows->CopyCommand=[Grant]{return Grant(true);};
+        Clips->AddSlot().AutoHeight()[SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().AutoWidth()[SNew(SButton).Text(Label(TEXT("Copy command"))).IsEnabled_Lambda(Single)
+                .OnClicked_Lambda([Rows]{return Rows->CopyCommand();})]
+            + SHorizontalBox::Slot().AutoWidth()[SNew(SButton)
+                .Text_Lambda([SelectedClip]{
+                    const auto* Item=SelectedClip();
+                    return Label(Item && Item->Access==EClipAccess::Withdrawn ? TEXT("Restore access") : TEXT("Withdraw"));
+                })
+                .IsEnabled_Lambda([SelectedClip]{
+                    const auto* Item=SelectedClip();
+                    return Item && (Item->Access==EClipAccess::Shared ||
+                        (Item->Access==EClipAccess::Withdrawn && Item->bPolicyReadable));
+                })
+                .OnClicked_Lambda([this,SelectedClip,Grant]{
+                    const auto* Item=SelectedClip();
+                    if (!Item) return FReply::Handled();
+                    if (Item->Access==EClipAccess::Withdrawn) return Grant(false);
+                    Notice = Recorder.Share(Item->Id,false,TEXT(""),TEXT("")) ?
+                        TEXT("Access withdrawn") : TEXT("Withdrawal failed");
+                    return FReply::Handled();})]];
+        Clips->AddSlot().AutoHeight()[SNew(STextBlock).AutoWrapText(true).Text_Lambda([this]{return Label(Notice);})];
+    }
+    return SNew(SBox).WidthOverride(640).MaxDesiredHeight(620)[SNew(SScrollBox)+SScrollBox::Slot().Padding(12)[List]];
+}
+}

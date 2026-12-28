@@ -1,0 +1,63 @@
+name: checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+env:
+  PY_PYTHON3: "3.14"   # makes `py -3` use the Python that setup-python installs
+
+jobs:
+  tests:
+    name: Offline tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PY_PYTHON3 }}
+      # The wheel tests need uv and are skipped without it. A fixed version from PyPI, with no action to trust.
+      - run: py -3 -m pip install uv==0.14.0
+      - run: py -3 -m tests.offline
+
+  docs:
+    name: Links and commands
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PY_PYTHON3 }}
+      - run: py -3 tools/check_docs.py
+
+  export-scan:
+    name: Export scan
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The private word list never reaches a runner, so the pass here is exit code 2:
+      # clean, but no private names checked. Every other code fails, 0 included.
+      - shell: powershell
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+        run: |
+          if ($env:PRIVATE_REPO -eq 'true') {
+            # The development repository also holds internal records. Check exactly what would ship.
+            powershell -NoProfile -ExecutionPolicy Bypass -File tools/Export-Public.ps1 -Destination "$env:RUNNER_TEMP/PawnWire-export"
+          } else {
+            # Every tracked file in a public checkout must be approved.
+            powershell -NoProfile -ExecutionPolicy Bypass -File tools/Export-Public.ps1 -Scan .
+          }
+          if ($LASTEXITCODE -eq 2) { exit 0 }
+          Write-Output "Expected exit code 2 (clean, private names not checked), got $LASTEXITCODE."
+          exit 1

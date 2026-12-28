@@ -1,0 +1,39 @@
+{
+  "version": 2,
+  "mode": "verify",
+  "timeout_ms": 5000,
+  "topology": { "server": "dedicated", "players": 2 },
+  "setup": [
+    { "peer": "@c1", "outbound": { "NetPktLag": 80, "NetPktLoss": 0, "NetPktDup": 0, "NetPktOrder": false } }
+  ],
+  "require": [
+    { "peer": "@c1", "subject": "p1", "owned": true, "NetRole": "AutonomousProxy" },
+    { "peer": "@c2", "subject": "p1", "owned": true, "NetRole": "AutonomousProxy" }
+  ],
+  "observe": [
+    { "id": "start", "peer": "@c1", "event": "demo.throw_started", "actor": "@c1" },
+    { "id": "guard", "peer": "@s", "event": "demo.guard_active", "actor": "@c2" },
+    { "id": "hit", "peer": "@s", "event": "demo.resolved", "actor": "@c1", "target": "@c2" },
+    { "id": "seen", "peer": "@c2", "event": "demo.result_applied", "actor": "@c1", "target": "@c2" }
+  ],
+  "phases": [
+    {
+      "id": "duel",
+      "ready_ms": 1500,
+      "max_skew_ms": 20,
+      "max_late_ms": 40,
+      "parallel": [
+        { "peer": "@c1", "offset_ms": 0, "steps": ["do IA_Throw --tap"] },
+        { "peer": "@c2", "offset_ms": 0, "steps": ["do IA_Block --ticks 24"] }
+      ],
+      "join": "all"
+    }
+  ],
+  "checks": [
+    { "id": "attempt", "event": "start", "after_input": "@c1", "within_ms": 100, "count": 1 },
+    { "id": "defense", "event": "guard", "after_input": "@c2", "within_ms": 200, "count": 1 },
+    { "id": "decision", "event": "hit", "after": "start", "match": ["attempt_id"], "within_ms": 700, "where": { "result": "blocked" }, "count": 1 },
+    { "id": "order", "before": "guard", "then": "hit" },
+    { "id": "receipt", "event": "seen", "after": "hit", "match": ["attempt_id", "result"], "within_ms": 250, "count": 1 }
+  ]
+}

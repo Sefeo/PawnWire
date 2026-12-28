@@ -1,0 +1,196 @@
+# What PawnWire supports, and what it does not
+
+Read the part for what you want to do before you rely on a result. The words used here:
+
+- **Supported:** tested as described.
+- **Preview:** it works, but was tested less.
+- **Refused:** PawnWire says no.
+- **Never tried:** it may work or not.
+
+Everything was tested on one Windows 11 computer with Unreal Engine 5.9.0, mostly on Epic's templates and test projects. The runs and their results are in [what was tested](validation.md).
+
+## Your project
+
+**Multiplayer evidence.** A dropped call can identify a client actor without establishing its server counterpart. This happened intermittently on a dedicated server with Push Model enabled. If `server_actor` is absent, server attribution remains unknown. A comparison can include earlier warnings. Use the run diagnostics to check the current action. Iris can leave drop reporting unavailable.
+
+**Visible editor startup.** On the test machine, Unreal reported graphics device loss shortly after Play began in 3 of 11 visible automated starts. Ten later starts at the original timing completed without device loss. The cause is unknown. If the editor crashes, keep its log and check the game state before repeating an action. See [the startup checks](validation.md#pre-freeze-verification-on-27-december-2026).
+
+**Supported:** Win64, Unreal Engine 5.9 Editor builds, Play in the editor, a possessed Character and Enhanced Input.
+
+**Refused:** packaged games. PawnWire's modules are excluded from Shipping builds, and that exclusion was checked at startup and registration, not by playing a packaged game.
+
+**Without Enhanced Input:** `key` and `mouse` work. `do`, `jump` and `traverse` are refused and say why.
+
+**Different versions:** the command line tool and the plugin must speak the same protocol, or nothing is sent. An adapter built with another version of `PawnWireAdapter.h` is refused until you rebuild.
+
+**Never tried:**
+
+- Other engine versions, such as 5.8 or 5.7.
+- A project built on the Mover system.
+- A real project without Enhanced Input. One test pawn with direct key bindings was tried.
+- A spectator, or a real title menu that never possesses a pawn.
+- A new user's first try on a game that someone else maintains.
+
+## Installing and updating
+
+See [install](install.md).
+
+**Know this:**
+
+- The installer asks for 4 GB free. A build used about 3 GB in a new Blueprint project.
+- A project whose path has letters outside A-Z, such as Cyrillic ones, did not build: Unreal's compiler could not open a file there. The install takes back what it wrote and answers `path_not_ascii`.
+- A PawnWire checkout in a folder with `[` or `]` in its path cannot install: it stops while copying the files. A project in such a folder passed a preview, reader-only installation and an installed command. No build was tried there.
+- A failed install is undone, but beside another plugin with built files, a DLL that the failed build made for your project stays in its `Binaries`.
+- When build files are deleted, Unreal can start without PawnWire and say nothing. See [teams and Git](install.md#teams-and-git).
+- An installer that is killed very early can leave an empty `Plugins` folder.
+
+## The command line
+
+- The installer refuses `%`, `!` and `^` in project paths.
+- From PowerShell or Git Bash, a word without a space that holds `&`, `|`, `^`, `<` or `>` cannot pass through `pw.cmd`, and cmd.exe replaces `%NAME%`. The installed `pw`, run from Git Bash, passes all of these.
+- In Git Bash, a checkout's `./pw.cmd` turns an argument such as `/Game/Maps/X` into a Windows path, and cannot take a quoted word when the checkout's path has a space. The installed `pw` keeps `/Game`, `/Engine` and `/Script`, but still rewrites a plugin's own content path.
+- The installed tool drives only its own project's game. To drive another open editor on purpose, add `--pid`. A checkout's tool takes whichever single session is open.
+
+## Playing
+
+**Slow startup.** After 20 seconds without a successful control reply, Play can report `editor_blocked` even with a longer startup timeout. This happened twice while opening a Lyra match. Check the editor for a dialog or loading work, then read `play status` and `describe` before repeating anything. The match may already have started.
+
+[Direct writes](playing.md#change-one-value-in-play) require one local standalone PIE world, one player and Lab mode. A readable field may still be protected. Choose a Blueprint-visible writable boolean or number on a game actor or its registered component. A Blueprint variable can have its instance-editable eye closed. Native fields need a public project runtime declaration. The only built-in engine exception is nonnegative `MaxWalkSpeed` on Character Movement.
+
+PawnWire refuses nested paths, arrays, tags, ability attributes, private or read-only fields, configuration, setter or notification hooks and editor objects. Multiplayer and RepNotify writes are refused. Replacing an actor or component with one of the same name cannot transfer a pending write.
+
+See [let an agent play](playing.md).
+
+**Preview:**
+
+- Play without a walking Character: tried on the template car, test pawns and a destroyed pawn.
+- Reading game state by path. Tried on test projects and template levels. Ability attributes and tags on the player state were read only on Lyra, in multiplayer.
+- Menus and other on-screen UI, turning live access on from the editor menu, and starting Play from a command.
+- OCR can lose decimal points in HUD text. One reading turned `22.4` into `224`. Verify numbers against game state. Geometry estimates and specialist probes also need checking.
+- `find` returns one handle for an instanced mesh. Inspect individual instances to distinguish their positions.
+
+**Refused:** walking to a target, jumping and movement tracking without a walking Character.
+
+**Never tried:**
+
+- A physical keyboard and a visible cursor, live ability system abilities, custom text widgets and scenes heavy with effects.
+- A real project's menu. Only test menus were used.
+- Menus that float in the 3D world, separate windows, Canvas drawing, open dropdown lists and drag and drop.
+- List views, multi-line or read-only fields and vertical sliders outside test menus. Slate widgets with no UMG class.
+- A minimized editor, a single-player Play mode other than the level viewport, or Play that fails to start.
+
+**Know this:**
+
+- Movement to a target walks straight. `--nav` asks for one NavMesh path, without replanning or special links. Routes with several corners on a busy NavMesh are unverified.
+- Following or timing a moving target does not prove a hit. No run confirmed that a game registered one. Aiming ahead assumes a constant speed in a straight line: no falling arcs, chasing or choosing between threats.
+- `--delta` on a plan without a pawn is not refused. The plan runs and says `delta_unavailable: requires_pawn`.
+- An agent with full control of the editor through another tool can click the access menu itself.
+- The same input can give a different result next time. Reproduction is not guaranteed.
+- Stopping or cancelling a run does not undo what it already did in the game.
+- `nearby --limit` takes 1 to 15.
+- Visibility flags, bounds and material names do not show that something can be seen. A ray or an animation alone does not show that a hit was accepted.
+- Shape measurements from vertices work only on Unreal's stock procedural meshes. Hidden weapon traces and reused objects cannot be reliably recovered.
+
+## Cases
+
+See [repeatable checks](cases.md).
+
+- **`already_true` proves nothing about the input.** A check that already held before the input still passes, and is only marked `already_true`. Read the mark.
+- `clean_pass` cannot tell that the game started from a fresh save, or that an adapter told the truth.
+- If your project's own automation test expects a message, PawnWire does not see it either.
+- Error text has drive paths shortened. A network path, or a person's name in a message, is kept.
+- A real fatal error was never run. After a hard crash there is no result to recover.
+
+## Recording
+
+See [record a bug](recording.md).
+
+**Refused:** packaged games, and recording without Editor Play.
+
+**A car or other pawn that is not a walking Character, in single-player:** the clip holds only keys, log warnings and what your [adapters](adapters.md#record-state-in-clips) record. Adapter data needs **Full** history or **Record**. The clip holds no movement, aim, state, animation, effects or action values. If you need its position or speed, report them in an adapter.
+
+**Never tried, or not finished:**
+
+- Exhaustive checks of privacy and focus, including what is recorded as the console opens and closes, and turning capture off during a recording.
+- A physical keyboard, beyond a few attended checks of the save shortcut.
+- Very large floods of spawns or logs, a full drive, and peak memory use.
+- Frame rates above 60: the test computer could not hold 120.
+
+**Know this:**
+
+- A crash or forced exit can leave a recording incomplete, and the unsaved history is lost. Session files can remain after a crash. Clips never expire automatically. The recorder stops writing at the 2 GiB storage quota.
+- There are no pictures in a clip.
+- A clip saved in a format this version does not read is missing from the **Saved clips** window, without a message. The command line says `clip_format`.
+- The recorder sees keys that reach the game's viewport and the events it watches. Input consumed before that is not seen, and a brief effect can leave no event.
+- A missing row proves nothing. Sampling misses brief changes.
+- Key filtering is best effort. Custom chat or login fields may be missed.
+- One clip from a private test game had missing ticks. The cause was never confirmed.
+- The only whole-frame cost measured is for [Lite history](recording.md#limits). Nothing is claimed for Full.
+
+## Visual checks
+
+See [visual checks](visuals.md). They need a walking Character in single-player Play.
+
+**Never tried:** multiplayer, packaged builds, another graphics card, memory use over a long session, and an effect that starts and ends inside one tick.
+
+**Known to be wrong:**
+
+- `--crop auto` can cut off part of an effect.
+- Without a renderer (`-nullrhi`) effects never start, so a healthy effect looks as if it never fired.
+
+## Multiplayer
+
+See [multiplayer](multiplayer.md).
+
+**Supported:** one editor process, a listen or dedicated server, up to three players with one local player each, the older replication system, version 2 cases, death, respawn, joining, leaving and added lag.
+
+**Preview:**
+
+- **A fourth player,** because it is not reliable on the test computer: two of six recorded runs passed, and one later run.
+- **Iris.** On Lyra a respawn case cannot pass with it, because Lyra's own script error is raised as the new pawn arrives. Iris also drops a server call without a line PawnWire can list (`dropped_calls_unavailable`).
+- **Duplication, reordering and loss above 1%.** They are set, read back and restored. No checked movement ran under them.
+
+**Refused:** separate processes, split screen, more than four players, and clicking, typing, aiming or walking to a target on a chosen player.
+
+**Tested less than it looks:**
+
+- With three players, movement, input, events, joining and leaving were tested. Death, respawn and comparing state were tested with two players, and once each with one and with four.
+- The only real game was Epic's Lyra, on a dedicated server. It crashed once in an engine assertion as a client left. No PawnWire code was on the call stack, but whether PawnWire plays a part was not tested.
+- Everything ran on one computer.
+
+**Know this:**
+
+- "Ready" means that a player can be driven, not that the game accepts movement yet. On Lyra a new pawn began to walk 0.6 to 1.5 s after held input started with Iris, and 0.1 to 0.2 s with the older system. In later runs the pawn started as its controller stopped ignoring move input. What sets that, and why the older system starts sooner, is not proven. Let a case wait before it judges a new pawn's walk.
+- One tick of old input may reach a new pawn that replaces another without a gap. This was not tried live.
+- A player who joins during a run is not recorded in it.
+- A value that a client is never sent can still fail a check if it is equal again at the end, and fail a wait.
+- A wait for a pawn to be gone, read on another client, can end before that client's copy disappears.
+- A wrong value type is noticed only once the object exists.
+- Texts are compared by their first 160 characters.
+- `#exists` looks for an actor every 200 ms, so an actor that lives for less can be missed.
+- Classes and most object references cannot be read. A very long series of values is cut, and then the result is INCONCLUSIVE.
+- The warning about dropped server calls does not say which client sent them.
+- In one private test game a remote character once appeared about 31 m below its place on the server. The cause is unknown.
+
+## Adapters
+
+See [adapters](adapters.md). JSON adapters, actor reports and facts that point to an object are single-player. Of an adapter [laid out in groups](adapters.md#group-by-kind-of-evidence), multiplayer therefore has only the facts and events that opt in, never its lists.
+
+**Tried, on Epic's templates:**
+
+- Fresh agents, using the adapter skills, wrote a combat adapter and repaired the car adapter.
+- The car and strategy [examples](../examples/README.md) are games without a walking Character.
+
+**Never tried:**
+
+- An adapter written or repaired by a person who did not write PawnWire.
+- A real game decision with overlapping attempts, reused objects, or reloading code while Play runs.
+- The cost of adapters for a whole frame.
+
+**Know this:**
+
+- A drift check compares names and types. It cannot notice that a value now means something else.
+- A report cuts a list after 8 rows, so a fact by name or ID is what a case checks.
+- A fact with arguments is not recorded in clips.
+- There is no Blueprint node for events.
+- With only the Recorder installed, a refused adapter is named only in the Output Log.

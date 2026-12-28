@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "map": "Lvl_VehicleBasic",
+  "steps": [
+    "expect car.drivetrain gear=0 wheels_grounded=4 within=2",
+    "key S --seconds 1.5",
+    "bind back car.drivetrain",
+    "key W --seconds 2.5",
+    "bind first car.drivetrain",
+    "key W --seconds 1.2",
+    "bind second car.drivetrain"
+  ],
+  "checks": [
+    ["back.gear", "==", -1],
+    ["first.gear", "==", 1],
+    ["first.engine_rpm", ">", 2000],
+    ["second.gear", "==", 2],
+    ["second.wheels_grounded", "==", 4],
+    ["second.pawn", "==", "$first.pawn"]
+  ]
+}

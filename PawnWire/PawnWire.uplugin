@@ -1,0 +1,64 @@
+{
+  "FileVersion": 3,
+  "Version": 10,
+  "VersionName": "1.0.0-rc.2",
+  "FriendlyName": "PawnWire",
+  "Description": "Local, opt-in gameplay observation and input tests.",
+  "Category": "Testing",
+  "EnabledByDefault": true,
+  "CanContainContent": false,
+  "IsExperimentalVersion": false,
+  "SupportedTargetPlatforms": [
+    "Win64"
+  ],
+  "Plugins": [
+    {
+      "Name": "EnhancedInput",
+      "Enabled": true
+    }
+  ],
+  "Modules": [
+    {
+      "Name": "PawnWire",
+      "Type": "Runtime",
+      "TargetAllowList": [
+        "Editor"
+      ],
+      "LoadingPhase": "PostEngineInit",
+      "PlatformAllowList": [
+        "Win64"
+      ],
+      "TargetConfigurationDenyList": [
+        "Shipping"
+      ]
+    },
+    {
+      "Name": "PawnWireRecorder",
+      "Type": "Runtime",
+      "TargetAllowList": [
+        "Editor"
+      ],
+      "LoadingPhase": "None",
+      "PlatformAllowList": [
+        "Win64"
+      ],
+      "TargetConfigurationDenyList": [
+        "Shipping"
+      ]
+    },
+    {
+      "Name": "PawnWireBridge",
+      "Type": "Runtime",
+      "TargetAllowList": [
+        "Editor"
+      ],
+      "LoadingPhase": "None",
+      "PlatformAllowList": [
+        "Win64"
+      ],
+      "TargetConfigurationDenyList": [
+        "Shipping"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "description": "Selected receipt fields from the WireTest panel control and corrected gesture. Machine paths, transient identities and unrelated steps omitted.",
+  "short_gesture": {
+    "status": "condition_failed",
+    "execution_status": "condition_failed",
+    "verdict": "FAIL",
+    "first_failure": "world_change>30",
+    "modified": true,
+    "clean_pass": false,
+    "cleanup": true,
+    "rows": [
+      {"step": 4, "cmd": "shape", "status": "condition_failed", "check": "world_change>30", "world_change": 4, "change": 8}
+    ]
+  },
+  "corrected_gesture": {
+    "status": "completed",
+    "execution_status": "completed",
+    "verdict": "PASS",
+    "modified": true,
+    "clean_pass": false,
+    "cleanup": true,
+    "rows": [
+      {"step": 9, "cmd": "shape", "status": "ok", "world_change": 40, "change": 80},
+      {"step": 11, "cmd": "shape", "status": "ok", "world_change": 0, "change": 0}
+    ]
+  }
+}

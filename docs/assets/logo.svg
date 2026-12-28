@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img">
+<title>PawnWire</title>
+<rect width="128" height="128" rx="26" fill="#351222"/>
+<path d="M47.6 107.5H103.3V93.6H91L74.6 70.6V58.3H88.6V50.1H74.6V46.9L82.8 39.5V26.4L73 17.3H55L45.1 26.4V39.5L53.3 46.9V50.1H39.4V58.3H53.3V70.6L36.9 93.6H24.6V107.5" fill="none" stroke="#FF4F5E" stroke-width="8.2" stroke-linecap="round" stroke-linejoin="miter"/>
+<circle cx="47.6" cy="107.5" r="6.6" fill="#FF4F5E"/>
+<circle cx="24.6" cy="107.5" r="6.6" fill="#FF4F5E"/>
+</svg>

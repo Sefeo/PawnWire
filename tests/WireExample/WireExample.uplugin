@@ -1,0 +1,7 @@
+{
+  "FileVersion": 3, "Version": 1, "VersionName": "1",
+  "FriendlyName": "PawnWire disposable example", "EnabledByDefault": true,
+  "Plugins": [{"Name":"PawnWire","Enabled":true}],
+  "Modules": [{"Name":"WireExample","Type":"Editor","LoadingPhase":"PostEngineInit",
+    "TargetAllowList":["Editor"],"PlatformAllowList":["Win64"],"TargetConfigurationDenyList":["Shipping"]}]
+}

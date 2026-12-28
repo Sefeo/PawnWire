@@ -1,0 +1,7 @@
+# Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
+param([Parameter(Mandatory)][string]$Destination)
+$ErrorActionPreference='Stop'
+if (Test-Path -LiteralPath $Destination) {throw 'Choose a new reader directory.'}
+New-Item -ItemType Directory "$Destination/cli" | Out-Null
+Copy-Item -LiteralPath "$PSScriptRoot/../pw.cmd" -Destination $Destination
+Copy-Item -LiteralPath "$PSScriptRoot/../cli/clips.py" -Destination "$Destination/cli/pw.py"

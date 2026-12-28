@@ -1,0 +1,35 @@
+{
+  "version": 2,
+  "mode": "verify",
+  "timeout_ms": 5000,
+  "topology": { "server": "dedicated", "players": 2 },
+  "require": [
+    { "peer": "@c1", "subject": "p1", "owned": true, "NetRole": "AutonomousProxy" },
+    { "peer": "@c2", "subject": "p1", "owned": true, "NetRole": "AutonomousProxy" }
+  ],
+  "observe": [
+    { "id": "a", "peer": "@s", "motion": "pawn(@c1)", "point": "root", "NetRole": "Authority" },
+    { "id": "b", "peer": "@s", "motion": "pawn(@c2)", "point": "root", "NetRole": "Authority" },
+    { "id": "remote_a", "peer": "@c2", "motion": "pawn(@c1)", "point": "root", "NetRole": "SimulatedProxy" },
+    { "id": "remote_b", "peer": "@c1", "motion": "pawn(@c2)", "point": "root", "NetRole": "SimulatedProxy" }
+  ],
+  "phases": [
+    {
+      "id": "move",
+      "ready_ms": 1500,
+      "max_skew_ms": 20,
+      "max_late_ms": 40,
+      "parallel": [
+        { "peer": "@c1", "offset_ms": 0, "steps": ["do IA_Move --value=0,1 --ticks 18"] },
+        { "peer": "@c2", "offset_ms": 0, "steps": ["do IA_Move --value=0,-1 --ticks 18"] }
+      ],
+      "join": "all"
+    }
+  ],
+  "checks": [
+    { "id": "moved_a", "track": "a", "displacement_cm_min": 30, "within_ms": 1000 },
+    { "id": "moved_b", "track": "b", "displacement_cm_min": 30, "within_ms": 1000 },
+    { "id": "sync_a", "converge": ["a", "remote_a"], "after_join": "move", "tolerance_cm": 10, "hold_ms": 200, "max_gap_ms": 60, "within_ms": 1500 },
+    { "id": "sync_b", "converge": ["b", "remote_b"], "after_join": "move", "tolerance_cm": 10, "hold_ms": 200, "max_gap_ms": 60, "within_ms": 1500 }
+  ]
+}

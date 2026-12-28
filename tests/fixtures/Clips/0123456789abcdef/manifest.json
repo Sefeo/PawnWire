@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "id": "0123456789abcdef",
+  "mode": "Lite",
+  "duration": 2,
+  "save": 2,
+  "map": "Gate",
+  "drops": 0,
+  "marker_seq": 2,
+  "counts": {
+    "contacts": 1
+  },
+  "events": {
+    "hit": 1
+  },
+  "blocks": [
+    {
+      "file": "00001.json",
+      "track": "contacts",
+      "crc": "dacfd467",
+      "n": 1,
+      "first": 1,
+      "last": 1,
+      "to": 2,
+      "from": 0
+    }
+  ]
+}

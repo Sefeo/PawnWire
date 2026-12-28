@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "map": "Lvl_Combat",
+  "requires": ["combat.hit", "combat.last_hit"],
+  "timeout": 15,
+  "allow_errors": [
+    {"category": "LogStateTree", "contains": "Could not find context actor of type BP_CombatEnemy_C. StateTree will not update."},
+    {"category": "LogStateTree", "contains": "Missing external data requirements. StateTree will not update."}
+  ],
+  "steps": [
+    "bind start combat.last_hit",
+    "setup place x=150 y=1750 z=443 yaw=0 pitch=0",
+    "wait 1",
+    "setup place x=2650 y=1800 z=310 yaw=0 pitch=0",
+    "do IA_ComboAttack --tap",
+    "adapter wait combat.hit by_player=true to_player=false",
+    "bind last combat.last_hit"
+  ],
+  "checks": [
+    ["start.hit", "==", 0],
+    ["start.exists", "==", false],
+    ["combat.hit.damage", "==", 1],
+    ["last.hit", "==", "$combat.hit.hit"],
+    ["last.enemy", "==", "$combat.hit.victim"],
+    ["last.exists", "==", true]
+  ]
+}

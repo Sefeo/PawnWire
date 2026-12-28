@@ -1,0 +1,254 @@
+# Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
+"""Run live tests one after another in a test editor that is already open. See docs/playtests.md.
+
+py -3 -m tests.warm art_live surface_live    each starts in a fresh Play session
+py -3 -m tests.warm --map Path/Level         change to /Game/Path/Level, then start Play
+py -3 -m tests.warm match_live:join_and_leave,causes   only these checks of a module that names its checks
+py -3 -m tests.warm --close                  close the editor, in any state
+py -3 -m tests.warm --open --build --engine E:/UE_5.9 --project PATH [modules...]
+                                             (--visible shows the editor window, for a check which needs one)
+                                             close the old editor, build, open a new one and return when it is
+                                             ready, then run the modules
+
+An editor belongs to the checkout that opened it, because it runs that checkout's plugin. Another checkout is refused.
+Add --take to --open or --close to replace or close an editor whose chat has stopped.
+"""
+import argparse
+import ctypes
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import importlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import traceback
+
+from cli import pw
+from tests import live
+
+connect = live.session
+SESSIONS = Path(os.environ["LOCALAPPDATA"]) / "PawnWire/Sessions"
+ROOT = Path(__file__).resolve().parents[1]
+FOLDER = Path("Saved/PawnWire/Warm")
+
+
+def editors(marker):
+    """Unreal editors whose command line holds the marker. It needs nothing from the editor itself."""
+    query = ("Get-CimInstance Win32_Process -Filter \"Name='UnrealEditor.exe'\" | "
+             "Where-Object CommandLine -like '*%s*' | ForEach-Object ProcessId" % marker.replace("'", "''"))
+    reply = subprocess.run(["powershell", "-NoProfile", "-Command", query],
+                           capture_output=True, text=True, timeout=60)
+    return [int(pid) for pid in reply.stdout.split()]
+
+
+def owner(pid):
+    """The checkout that opened this editor, or None. It is read from the process, so a dead editor owns nothing."""
+    query = ("[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; "
+             f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine")
+    reply = subprocess.run(["powershell", "-NoProfile", "-Command", query],
+                           capture_output=True, encoding="utf8", errors="replace", timeout=60)
+    found = re.search(r'-PawnWireCheckout="([^"]+)"', reply.stdout)
+    return found[1] if found else None
+
+
+def check_owner(pids):
+    for pid in pids:
+        other = owner(pid)
+        if other is None or os.path.normcase(other) != os.path.normcase(str(ROOT)):
+            raise SystemExit(f"editor {pid} was opened by {other or 'an unknown checkout'}, not by {ROOT}. It runs that "
+                             "checkout's plugin. Wait until its chat closes it. If that chat has stopped, use --take "
+                             "with --close or --open")
+
+
+def detached(command, **options):
+    """A process that stays when the command which started it ends."""
+    # A hidden console, not none at all: PowerShell ends at once without one.
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    options.setdefault("stdin", subprocess.DEVNULL)
+    try:
+        return subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **options)
+    except PermissionError:    # The caller's job does not let a child leave it.
+        return subprocess.Popen(command, creationflags=flags, **options)
+
+
+def editor(wait, take=False):
+    """The one open test editor, in any state: in a match, between Play sessions or in one player."""
+    deadline = time.monotonic() + wait
+    while True:
+        found = editors("-PawnWireBenchmark")
+        if not take:
+            check_owner(found)
+        # One that is still starting has no session yet, or no pipe.
+        found = [pid for pid in found if pw.local_health(pid)["pipe"] in ("available", "busy")]
+        if len(found) == 1:
+            return found[0]
+        if found:
+            raise SystemExit(f"several test editors are open: {found}. Pass --pid")
+        if time.monotonic() >= deadline:
+            raise SystemExit("no test editor is open. Use --open, or start tools/Start-WarmHost.ps1")
+        time.sleep(1)
+
+
+def close(pid):
+    """Only a benchmark in one-player Play can end itself, so Play is brought back to that first."""
+    with connect(pid) as call:
+        state = call("describe")
+    # A match reports no benchmark time, and a stopped Play has no world.
+    if "benchmark_remaining_s" not in state or not state.get("world"):
+        from tests.match_live import command
+        command(pid, "play", "restart", "--any", "--single")
+    windows = ctypes.windll.kernel32
+    process = windows.OpenProcess(0x100000, False, pid)    # SYNCHRONIZE
+    with connect(pid) as call:
+        print("close", call("finish_benchmark", expected_world=call("describe").get("world"))["status"])
+    # A build needs the files it holds, which are free only when the process is completely gone.
+    if not process or windows.WaitForSingleObject(process, 60000):
+        raise SystemExit(f"editor {pid} is still closing. Wait before you build")
+
+
+def launch(engine, project, build, take=False, visible=False, no_setup=False):
+    """Start tools/Start-WarmHost.ps1 on its own and return when it says the editor is ready."""
+    found = editors("-PawnWireBenchmark")
+    if not take:
+        check_owner(found)
+    for pid in found:
+        close(pid)
+    FOLDER.mkdir(parents=True, exist_ok=True)
+    log = FOLDER / "launcher.log"
+    command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+               str(ROOT / "tools/Start-WarmHost.ps1"), "-EngineRoot", engine, "-HostRoot", project,
+               "-Minutes", "720"] + (["-Build"] if build else []) + (["-Visible"] if visible else [])
+    if no_setup:
+        command.append("-NoSetup")
+    begin = time.monotonic()
+    with log.open("wb") as out:
+        launcher = detached(command, stdout=out, stderr=out, cwd=ROOT)
+    while True:
+        text = log.read_text(encoding="utf8", errors="replace")
+        ready = re.search(r"Ready PID=(\d+)", text)
+        if ready:
+            print(f"ready PID={ready[1]} after {time.monotonic() - begin:.0f} s", flush=True)
+            return int(ready[1])
+        if launcher.poll() is not None or time.monotonic() - begin > 900:
+            raise SystemExit(f"the editor did not open. End of {log}:\n" + text[-3000:])
+        time.sleep(1)
+
+
+def world(pid):
+    with connect(pid) as call:
+        return call("describe").get("world")
+
+
+def stop(level=None):
+    from tests.art_recheck_live import Stock
+    stock = Stock()
+    try:
+        stock.end_play()
+    except RuntimeError as error:    # A level change also works between Play sessions.
+        if "not currently running" not in str(error):
+            raise
+    if level:
+        done = stock.tool("editor_toolset.toolsets.python_scripting.PythonScriptingTools", "execute_python",
+                          script={"content": "import unreal\nunreal.get_editor_subsystem("
+                                             f"unreal.LevelEditorSubsystem).load_level({level!r})"})
+        if done not in (True, "true", "True"):
+            stock.begin_play()    # Leave a usable session behind.
+            raise SystemExit(f"level not loaded: {level}")
+    return stock
+
+
+def start(pid, stock, old):
+    stock.begin_play()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            if world(pid) not in (None, old):
+                return
+        except (OSError, pw.WireError):
+            pass
+        time.sleep(.1)
+    raise RuntimeError("Play did not restart within 60 s")
+
+
+@contextmanager
+def session(pid):
+    """A test that would close the editor ends Play instead. Play starts again once the pipe is free."""
+    ended = []
+    try:
+        with connect(pid) as call:
+            def keep(op, **kw):
+                if op == "finish_benchmark" or op == "fixture" and kw.get("command") == "done":
+                    old = call("describe").get("world")
+                    ended.append((stop(), old))
+                    return {"status": "ok"}
+                return call(op, **kw)
+            yield keep
+    finally:
+        if ended:
+            start(pid, *ended[-1])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("modules", nargs="*")
+    parser.add_argument("--pid", type=int)
+    parser.add_argument("--map")
+    parser.add_argument("--wait", type=float, default=150, help="seconds to wait for an editor that is still starting")
+    parser.add_argument("--close", action="store_true")
+    parser.add_argument("--open", action="store_true", help="close this checkout's test editor and open a new one")
+    parser.add_argument("--build", action="store_true", help="with --open, build the C++ first")
+    parser.add_argument("--no-setup", action="store_true", help="with --open, omit -PawnWireSetup")
+    parser.add_argument("--visible", action="store_true",
+                        help="with --open, show the editor window, for a check which needs one")
+    parser.add_argument("--engine", help="with --open, the engine root")
+    parser.add_argument("--project", help="with --open, the test project's folder")
+    parser.add_argument("--take", action="store_true",
+                        help="with --open or --close, also close an editor that another checkout opened")
+    args = parser.parse_args()
+    if args.no_setup and not args.open:
+        parser.error("--no-setup needs --open")
+    if args.take and (not (args.open or args.close) or args.modules and not args.open or args.map and not args.open):
+        parser.error("--take only closes or replaces an editor. Its plugin is not this checkout's, so test nothing in it")
+    if args.open:
+        if not args.engine or not args.project:
+            parser.error("--open needs --engine and --project")
+        pid = launch(args.engine, args.project, args.build, args.take, args.visible, args.no_setup)
+    else:
+        if args.pid and not args.take:
+            check_owner([args.pid])
+        pid = args.pid or editor(0 if args.close else args.wait, args.take)
+    folder = FOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    failed = []
+    live.session = session    # Before anything imports a test module.
+    if args.map:
+        # Without the leading slash, because Git Bash rewrites /Game into a Windows path.
+        level = args.map if args.map.startswith("/") else "/Game/" + args.map
+        begin = time.monotonic()
+        old = world(pid)
+        start(pid, stop(level), old)
+        print(f"level {level} {time.monotonic() - begin:.1f} s")
+    for index, module in enumerate(args.modules):
+        name, _, only = module.partition(":")
+        log, begin, error, old = folder / (name + ".log"), time.monotonic(), None, world(pid)
+        with log.open("w", encoding="utf8") as out, redirect_stdout(out), redirect_stderr(out):
+            try:
+                importlib.import_module("tests." + name).verify(pid, *([only.split(",")] if only else []))
+            except (Exception, SystemExit) as problem:    # Later tests still run, so one launch shows every failure.
+                traceback.print_exc()
+                error = f"{type(problem).__name__}: {problem}"
+        closing = args.close and index == len(args.modules) - 1
+        if not closing and world(pid) == old:    # It stopped early and may have left things in the level.
+            start(pid, stop(), old)
+        print(f"{'FAIL' if error else 'PASS'} {name} {time.monotonic() - begin:.1f} s", error[:600] if error else "",
+              f"log={log}" if error else "", flush=True)
+        failed += [name] if error else []
+    if args.close:
+        close(pid)
+    sys.exit(bool(failed))
+
+
+if __name__ == "__main__":
+    main()

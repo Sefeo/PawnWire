@@ -1,0 +1,97 @@
+# What tools/Export-Public.ps1 copies into the public repository. Anything not named here stays private.
+# A line ending in / takes the tracked code of that folder, without its documents
+# (.md .txt .html .pdf .docx). Every document is named on its own line.
+# A picture needs its own line with the SHA-256 of the approved bytes: PATH sha256=HEX
+PawnWire/Resources/Icon128.png sha256=35ea80428e1a72724e8b2a73da88c07309eef43a29f1e15d1d1dcb2d36bd1c1e
+docs/assets/banner.svg
+docs/assets/benchmarks.svg
+docs/assets/logo.svg
+docs/assets/logo-small.svg
+docs/assets/terminal.svg
+docs/assets/record.svg
+docs/assets/multiplayer.svg
+
+# Code
+PawnWire/PawnWire.uplugin
+PawnWire/Source/
+cli/
+install/
+tests/
+tools/
+examples/minimal/
+examples/car/
+examples/combat/
+examples/strategy/
+examples/groups/
+examples/New-Example.ps1
+examples/cases/
+pw.cmd
+pyproject.toml
+.gitignore
+.github/workflows/checks.yml
+.github/ISSUE_TEMPLATE/project.yml
+
+# The export lists themselves (.txt counts as a document)
+tools/export-allow.txt
+tools/export-patterns.txt
+# The installer refuses to run without this list
+install/product.txt
+
+# Documents
+README.md
+CHANGELOG.md
+LICENSE
+SECURITY.md
+AGENTS.md
+CONTRIBUTING.md
+Benchmarks.md
+tests/README.md
+
+# Skills
+skills/pawnwire/SKILL.md
+skills/pawnwire/agents/openai.yaml
+skills/pawnwire/references/aiming.md
+skills/pawnwire/references/art.md
+skills/pawnwire/references/cases.md
+skills/pawnwire/references/clips.md
+skills/pawnwire/references/commands.md
+skills/pawnwire/references/experiments.md
+skills/pawnwire/references/menus.md
+skills/pawnwire/references/motion.md
+skills/pawnwire/references/multiplayer-cases.md
+skills/pawnwire/references/multiplayer.md
+skills/pawnwire/references/playtest.md
+skills/pawnwire/references/state.md
+skills/pawnwire-adapter/SKILL.md
+skills/pawnwire-adapter/agents/openai.yaml
+skills/pawnwire-adapter/references/discovery.md
+skills/pawnwire-adapter/references/groups.md
+skills/pawnwire-adapter/references/providers.md
+skills/pawnwire-adapter/references/templates.md
+skills/pawnwire-adapter/references/verification.md
+skills/pawnwire-maintain/SKILL.md
+skills/pawnwire-maintain/agents/openai.yaml
+skills/pawnwire-maintain/references/repair.md
+skills/pawnwire-maintain/references/source-groups.md
+
+# Guides and reference
+docs/adapters.md
+docs/agent-setup.md
+docs/cases.md
+docs/dev/architecture.md
+docs/dev/benchmarking.md
+docs/dev/playtests.md
+docs/dev/versioning.md
+docs/install.md
+docs/limits.md
+docs/maintenance.md
+docs/multiplayer.md
+docs/playing.md
+docs/recording.md
+docs/roadmap.md
+examples/README.md
+docs/validation.md
+docs/visuals.md
+docs/examples/pvp.pw.json
+docs/examples/replica-motion.pw.json
+docs/examples/panel-receipts.json

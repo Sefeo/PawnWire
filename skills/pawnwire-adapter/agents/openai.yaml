@@ -1,0 +1,4 @@
+interface:
+  display_name: "PawnWire Adapter"
+  short_description: "Create, expand or audit gameplay evidence"
+  default_prompt: "Use $pawnwire-adapter to inspect this game's mechanics and build a verified PawnWire adapter."

@@ -1,0 +1,10 @@
+// Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
+using UnrealBuildTool;
+
+public class LabGame : ModuleRules
+{
+    public LabGame(ReadOnlyTargetRules target) : base(target)
+    {
+        PrivateDependencyModuleNames.AddRange(new[]{"Core", "CoreUObject", "Engine"});
+    }
+}

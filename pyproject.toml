@@ -1,0 +1,30 @@
+# Builds the one wheel that installs PawnWire: `uv build --wheel`.
+[build-system]
+requires = ["hatchling==1.28.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pawnwire"
+description = "Lets coding agents play and check a running Unreal Engine game."
+authors = [{ name = "Sefeo" }]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []       # the CLI uses only the standard library
+dynamic = ["version"]
+
+[project.scripts]
+pw = "pawnwire.cli.pw:main"
+pawnwire = "pawnwire.cli.pw:main"
+
+[tool.hatch.version]    # one version for the plugin and the wheel
+path = "PawnWire/PawnWire.uplugin"
+pattern = '"VersionName": "(?P<version>[^"]+)"'
+
+[tool.hatch.build.targets.wheel]
+# The entries of install/product.txt, and the adapters and cases of the four examples that --example copies into a project. A plain install holds only
+# the former. tests/test_install_wheel.py compares both lists and the built files.
+only-include = ["PawnWire", "cli", "skills", "install", "pw.cmd", "LICENSE", "examples/minimal/adapters", "examples/car/WireCar", "examples/combat/WireCombat", "examples/strategy/WireStrategy", "examples/minimal/jump.pw.json", "examples/car/drive.pw.json", "examples/combat/hit.pw.json", "examples/strategy/select.pw.json"]
+
+[tool.hatch.build.targets.wheel.sources]
+"" = "pawnwire"         # everything goes under one package, never a top-level `cli`

@@ -1,0 +1,76 @@
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/DerivedDataCache/
+**/Content/
+**/__pycache__/
+*.pyc
+*.uproject
+*.uasset
+*.umap
+*.pdb
+*.log
+*.utrace
+.vs/
+.idea/
+.pawnwire/
+dist/
+
+# Local playtest receipts, scratch scripts and disposable hosts
+# Keep the maintained tests/ suite visible. Use test/ or tests/local/ for experiments.
+/test/
+/tests/local/
+/tests/tmp/
+/tests/temp/
+/tests/output/
+/tests/results/
+/test-output/
+/playtest-output/
+# Reports, recordings and screenshots dropped in the repository root
+/*.png
+/*.jpg
+/*.html
+/*.jsonl
+/session-*/
+/cold[0-9]*/
+/pw-warm-*/
+/tests/rolling_live.py
+pw-live*.json
+/blind*.json
+/test-*.json
+/test_*.json
+/tmp*.json
+/temp*.json
+/scratch*.json
+/test-results/
+/htmlcov/
+.coverage.*
+*.tmp.*
+*.bak
+*~
+/*.py
+tmp_*.py
+temp_*.py
+scratch_*.py
+*.tmp
+# Machine-local files, including the private word list of tools/Export-Public.ps1
+*.local.*
+/.local/
+/scratch/
+/tmp/
+/temp/
+# Disposable Unreal projects placed in the repository root
+/*Sandbox*/
+/*Lab/
+/*Lab-*/
+/tests/performance.py
+/docs/legacy/stage-2b-performance.md
+/Artistic.md
+
+# Unreal BuildPlugin boilerplate and local Python tooling
+/PawnWire/Config/FilterPlugin.ini
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage

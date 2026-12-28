@@ -1,0 +1,35 @@
+# General rules for tools/Export-Public.ps1. This file is public, so it names nothing private.
+# Each line: TYPE KIND REGEX. Case is ignored.
+#   text   matched against every line of every exported file, and against file paths
+#   path   matched against the file path only
+#   allow  drops a text match of that KIND when the matched text matches REGEX
+
+# User folders: Windows (also with doubled backslashes), macOS and Linux.
+# A drive or an admin share, with either slash or their URL-encoded forms.
+text user-folder [A-Za-z](?::|%3A|\$)(?:\\|/|%5C|%2F)+Users(?:\\|/|%5C|%2F)+[^\\/"'`<>|*?:\r\n]+
+# The same with backslashes and no drive.
+text user-folder (?<![A-Za-z](?::|%3A|\$)(?:\\|%5C)*)(?:\\|%5C)+Users(?:\\|%5C)+[^\\/"'`<>|*?:\r\n]+
+text user-folder (?<![A-Za-z0-9_.])/(?:Users|home)/[^/\\\s"'`<>()]+
+# The same folders as Git Bash and WSL write them.
+text user-folder (?<![A-Za-z0-9_.])/(?:mnt/)?[a-z]/(?:Users)/[^/\\\s"'`<>()]+
+# Invented names used by tests and Windows' shared folder.
+allow user-folder [\\/](?:Jane Doe|Public)$
+allow user-folder [\\/](?:%\w+%|\$\w+)$
+
+text email [A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}
+# Reserved example domains and addresses that identify nobody.
+allow email @(?:[A-Za-z0-9-]+\.)*example\.(?:com|org|net)$
+allow email \.(?:invalid|test|localhost)$
+allow email ^(?:git@github\.com|noreply@anthropic\.com)$
+
+text codex-link codex:/{2}[^\s)\]"'<>]+
+
+text image data:image/[a-z+.-]+;base64,[A-Za-z0-9+/]{200,}
+
+path image \.(?:png|jpe?g|gif|bmp|webp|tiff?|ico|psd)$
+path binary \.(?:uasset|umap|uproject|dll|exe|pdb|zip|7z|log|utrace|mp4|webm)$
+path private-document ^docs/(?:legacy|plans|reviews|releases)/
+path private-document (?:^|/)\.claude/
+path private-document ^\.(?:codex|codex-attachments|agents)/
+path private-document ^docs/(?:release-execution|lab-mode|lab-mode-proposal|lab-validation|lab-review|benchmark-analysis|export-findings)\.md$
+path local-file \.local\.

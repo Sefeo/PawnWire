@@ -1,0 +1,4 @@
+interface:
+  display_name: "PawnWire Maintenance"
+  short_description: "Check impact and repair existing PawnWire integrations"
+  default_prompt: "Use $pawnwire-maintain to check the affected PawnWire contracts and verify any compatibility repairs."

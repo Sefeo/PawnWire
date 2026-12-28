@@ -1,0 +1,103 @@
+# Record a bug
+
+When something goes wrong while you play in the editor, save what just happened as a short clip and hand it to your agent. The agent reads the clip later, with Unreal closed. No agent has to be connected while you play.
+
+A clip is text: inputs, movement, warnings, nearby actors and more. It holds no video and no pictures.
+
+## Your first clip
+
+You need PawnWire [installed](install.md) with the recorder, in Unreal Engine 5.9 on Windows.
+
+1. In the editor toolbar next to Play, open **PawnWire** and choose **Full**. History is **Off** until you choose, and the editor remembers your choice.
+2. Start Play and reproduce the bug. Click in the game view, then press **F9**. This saves the last 30 seconds.
+3. Open **PawnWire → Saved clips**, select the clip and press **Copy command**. This gives your agent access to that one clip.
+4. Paste the command to your agent and say what you saw.
+
+The command looks like this, run from your project's folder. For a clip of a multiplayer match it ends with `--multiplayer`:
+
+```powershell
+./Plugins/PawnWire/CLI/pw clip show 12ab34cd56ef7890
+```
+
+The agent follows the [clip guide](../skills/pawnwire/references/clips.md), which lists every offline command.
+
+## Choose how much to keep
+
+| Setting | What it keeps | Use it when |
+|---|---|---|
+| **Off** | Nothing | You do not want any history |
+| **Lite** | The last 30 seconds: gameplay, input actions and diagnostics. Movement is sampled on changes and at intervals | You want history always on |
+| **Full** | Lite, plus movement every tick, more state and actor samples, overlaps, later aim samples and, in single-player, material and light changes | You are hunting a bug. In multiplayer, players are sampled as in Lite |
+
+Changing the setting clears history that is not saved yet. Under memory pressure the history can be shorter than 30 seconds. The toolbar shows the seconds kept, the memory used and how many rows were dropped.
+
+**Record** and **Stop** make a longer clip. A recording always uses Full detail, even with history Off, and writes to disk as it goes. Stopping Play ends it. A crash or forced exit can leave it incomplete, and PawnWire cannot recover it.
+
+Other controls in the same menu:
+
+- **Bookmark** marks a moment inside the history or the recording.
+- **Tail +3s** keeps recording for up to three seconds after you save. It is off by default.
+- **Keys on** also records physical keys, mouse and gamepad, including keys your game does not map. It is off by default. Custom text fields can escape filtering. Turn **Keys** off before typing secrets. Read [Privacy](#privacy-and-storage) first. A key that your game reads directly, without an input action, shows in a clip only with it on.
+- **PIE viewport shortcuts** sets the keys. Save is F9. Start, Stop and Bookmark have no key until you set one. Start and Stop may share a key, which then toggles. A key your game or the editor already uses can block a shortcut, and the menu says which.
+
+## What a clip can answer
+
+| Question | Tracks that help |
+|---|---|
+| What did the player press, and did the game react? | `keys`, `input`, `actions`, `motion` |
+| What did the character touch or stand on? | `contacts`, `objects`, `environment` |
+| What appeared, moved or was destroyed nearby? | `actors`, and the movement summaries from `clip motion` |
+| Were there warnings, errors or Blueprint exceptions? | `diagnostics` |
+| Did a montage or effect start and end? | `anim`, `fx`, `visuals` |
+| What was the player looking at? | `aim` |
+| What did the game's own systems report? | `adapters`, if the project has [adapters](adapters.md) |
+| What did each player see? | `peers`, `peer_input`, see [two or more players](multiplayer.md) |
+
+**A missing row proves nothing.** Sampling can miss brief changes, callbacks can be missed and rows can be dropped under load. `clip coverage ID` shows what was excluded, lost or never watched.
+
+The recorder reads a few common property names on things the player touches, such as `bOpen`, `bLocked` and `Health`. For anything else that matters, add an [adapter](adapters.md).
+
+## Catch a value that changes for one tick
+
+Some bugs show a wrong value for only a tick or two. Ordinary sampling can miss it.
+
+1. Give the value to PawnWire through a [capture report](adapters.md#record-state-in-clips).
+2. Tick **Every-tick state** in the PawnWire menu before you reproduce the bug.
+3. Choose **Full** history or press **Record**, then save as usual.
+
+The menu entry then shows `[Tick: armed]` while it waits and `[Tick: active]` once it samples. `[Tick: gaps]` means some ticks were missed. Open **Tick sources and seats** to check fewer things, which costs less.
+
+| You see | Every-tick state helps? |
+|---|---|
+| A value is wrong at the end of one or two ticks | Yes |
+| A value changes and changes back within one tick | No. Record an event from the system that changes it |
+| Only the picture is wrong | No. State and rendered frames can differ |
+
+It costs CPU time, can shorten the history and can cause drops. It stays on across Play runs until you restart the editor. In a clip, `tick` with `through_tick` shows an unbroken run of checks. Without that range, do not assume the value stayed the same in between.
+
+## Privacy and storage
+
+- **Where:** `%LOCALAPPDATA%\PawnWire\Clips`, outside your project. Removing the plugin does not delete clips.
+- **Plain text.** Any program running as your Windows user can read the files. Keep the folder private.
+- **Sharing:** PawnWire's `clip` commands open only clips you have shared. **Withdraw** ends access, but cannot take back what was already read. **Remove** deletes a clip for good.
+- **Removing is not taking back.** It does not erase what is already in your clipboard history, a terminal or an agent's conversation.
+- **Nothing is uploaded** by PawnWire. A cloud agent that reads a clip does send what it reads to its service.
+- **Exclude tracks** before sharing. The box starts with `diagnostics`, because logs can include unrelated text. Clear it to include warnings and errors. The note you type is shared whatever you exclude.
+- **Filtering is best effort.** Key capture pauses while the console is active or a [recognized text widget](../SECURITY.md) has focus, or while the editor is not the active application. Custom chat or login fields may be missed. Turn **Keys** off before typing anything secret.
+- **Turning Keys off** stops new keys only. Keys already in the history can still be saved.
+- Log messages longer than 256 characters are stored as `[redacted]`.
+- All clips together can take about 2 GiB.
+- Screenshots from live agent sessions are kept elsewhere, in the project's `Saved/PawnWire/Shots`. Removing a clip does not remove them.
+
+See the [security guidance](../SECURITY.md) before sharing a clip and the [license](../LICENSE) for the tool.
+
+If a save fails, the toolbar says why. In a checkout of this repository, [Inspect-ClipStore.ps1](../tools/Inspect-ClipStore.ps1) lists incomplete files to delete by hand.
+
+## Limits
+
+- Editor Play only, Unreal Engine 5.9 on Windows. Not packaged games.
+- In single-player, movement, state and aim are sampled only for a walking Character. Of a car or another pawn, a clip holds keys, log warnings and, with **Full** history or **Record**, what your [adapters](adapters.md#record-state-in-clips) record. See [limits](limits.md#recording).
+- Multiplayer is recorded only in the editor's own multiplayer Play. See [multiplayer](multiplayer.md).
+- A picture of the bug is not kept, and there are no rolling thumbnails. Send a screenshot yourself if the look matters.
+
+**Cost.** In one run with two clients on a dedicated server at a 30 fps cap, Lite history added 0.079 ms to the average game-thread frame, with a 95% range of 0.014 to 0.143. That is one test game and an average only. The cost of Full history over a whole frame was not measured. See the [test record](validation.md#recording-privacy-and-cost).

@@ -1,0 +1,38 @@
+name: PawnWire does not work in my project
+description: Report an installation, recording or live control problem
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. For a security issue, follow SECURITY.md instead.
+        Remove personal paths, account names and project details. Keep logs, clips,
+        screenshots and the complete doctor reply private.
+  - type: input
+    id: versions
+    attributes:
+      label: PawnWire version, engine version and operating system
+      placeholder: Include the Unreal build number if known
+    validations:
+      required: true
+  - type: dropdown
+    id: modules
+    attributes:
+      label: Installed modules
+      options:
+        - Both
+        - Bridge
+        - Recorder
+        - Reader
+        - Installation did not finish
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we reproduce it?
+      description: Include the smallest steps, expected result and actual result. Replace project and player names.
+    validations:
+      required: true
+  - type: input
+    id: status
+    attributes:
+      label: Status and reason only
+      description: Copy only the status and reason codes from the failing command or pw doctor. Leave blank if unavailable.

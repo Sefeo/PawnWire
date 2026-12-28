@@ -1,0 +1,7 @@
+{
+  "FileVersion": 3, "Version": 1, "VersionName": "1",
+  "FriendlyName": "PawnWire example: groups", "EnabledByDefault": true,
+  "Plugins": [{"Name":"PawnWire","Enabled":true,"TargetAllowList":["Editor"]},{"Name":"Workshop","Enabled":true,"TargetAllowList":["Editor"]}],
+  "Modules": [{"Name":"WireWorkshop","Type":"Runtime","LoadingPhase":"PostEngineInit",
+    "TargetAllowList":["Editor"],"PlatformAllowList":["Win64"],"TargetConfigurationDenyList":["Shipping"]}]
+}

@@ -1,0 +1,71 @@
+Setting up PawnWire in a game? Start with [agent setup](docs/agent-setup.md).
+
+# PawnWire case authoring
+
+To work on PawnWire itself, start with [CONTRIBUTING.md](CONTRIBUTING.md). It says which folders are the product and which are development tools. See [the roadmap](docs/roadmap.md) for planned features.
+
+For multi-step work, follow the checkout's planning instructions when present. Keep internal plans, independent reviews and release records out of public exports.
+
+Read [Versioning PawnWire](docs/dev/versioning.md) before changing a release number, supported engine versions, CLI compatibility, the live protocol, saved formats or adapter interfaces. Keep milestone targets separate from release metadata.
+
+For multiplayer PIE or `"version": 2` cases, read [the JSON syntax](skills/pawnwire/references/multiplayer-cases.md) before drafting. Start from [replicated motion](docs/examples/replica-motion.pw.json) or [correlated events](docs/examples/pvp.pw.json). Use the installed peer roster and action names.
+
+For single-player version 1 cases, use [the case guide](docs/cases.md) and [examples](examples/cases/).
+
+## Unreal Engine skills
+
+If the `unreal-engine-skills` MCP server is connected (`https://www.unrealengineskills.com/api/mcp`, read-only documentation), load the skill that matches the task before writing Unreal C++ or editor Python. Load only what the task needs:
+
+- PIE control and inspection: `ue-pie-python`
+- Input actions and mapping contexts: `ue-enhanced-input`
+- Multiplayer and replication: `ue-networking-and-replication`
+- Plugin and module changes: `ue-plugins-and-modules`
+- Materials and surface parameters: `ue-materials-and-shaders`
+- Pose and attachment work: `ue-meshes-static-and-skeletal`, `ue-animation-system`
+- HUD and widgets: `ue-umg-and-slate`
+- Native tests: `ue-automation-and-testing`
+
+For anything else, use the server's `search` action.
+
+## Public benchmarks
+
+[Benchmarks.md](Benchmarks.md) holds the results the README may quote. Read this before adding or changing one. It has two kinds, with separate result tables: **comparisons** with stock MCP, and **general benchmarks** of PawnWire on its own, such as cost, repeatability or reach.
+
+**Comparisons**
+
+- Admit a question only when PawnWire's evidence states the deciding fact and either costs at least 30% fewer tokens than the best stock MCP attempt, or answers what stock MCP cannot.
+- Run both routes in one session on one build. Give stock its cheapest working method, including one script and cheaper capture settings.
+- Each entry has the staged fault and pass rule, both routes' commands, replies and token counts, a comparison table, and its limits, including every tie or loss in another condition tried.
+
+**General benchmarks**
+
+- Admit a question when its answer helps someone decide whether to use PawnWire, and a pass rule could be fixed before the run.
+- Each entry has the question or staged fault, the workload, the pass rule, the command, the saved result, and its limits, including every failed, inconclusive or unmeasured part.
+- State that stock MCP was not run. Never word a general result as an advantage over it.
+- When the question is also asked of stock MCP, move the entry to the comparisons under their rules.
+
+**Both kinds**
+
+- List only final-code results. If a fix followed a run, rerun it (both routes in a comparison), say so in the entry, and keep the earlier run in the validation record.
+- Copy numbers from saved run data. Record date, build and file hashes in the validation record. Remove personal paths.
+- Never move a threshold to make a row pass. When a later change alters what an entry measured, rerun the entry or remove it.
+- Agent runs go in their own section: same model and effort, prompts and final answers verbatim, the call list, transcript token counts and every score. With one chat per route, give counts, never a percentage. If only one route ran, say so and leave the other blank.
+- README claims come only from this file and keep its conditions: comparison or general, scripted or agent, number of runs, and how tokens were counted.
+
+## Running playtests
+
+Read [Running playtests](docs/dev/playtests.md) before opening Unreal to test PawnWire. Open one editor in the background, keep it open, and run every single-player check in it with `py -3 -m tests.warm`. Put many checks in one Play session. Never start an editor for a single check.
+
+## Choosing Python tests
+
+Before running tests, identify which behaviors and callers the change could affect. For a focused feature or fix, run the relevant test methods, classes, or modules (for example, `py -3 -m unittest tests.test_motion`). Skip Python tests for prose-only edits.
+
+`py -3 -m tests.offline [module ...]` runs modules side by side and is the quicker way, for one or all. Run the full suite (`py -3 -m tests.offline`, or `py -3 -m unittest discover -s tests`) when a change affects several features, the impact is unclear, targeted failures suggest wider regressions, or the user requests it. During iteration, rerun focused tests and save any full run for when the changes are ready to verify.
+
+## Clean up after testing
+
+Track temporary paths created for tests and benchmarks, including those outside the repository. Before cleanup, save a detailed summary outside the temporary directories. Update the relevant validation document for project milestones. Include the date, revision or build, environment, commands and settings, outcomes, key measurements and units, failures, limitations and reproduction steps. Include failed, interrupted and inconclusive runs.
+
+Once the results are recorded and no running test needs the files, remove disposable test projects, build and packaging outputs, benchmark traces, logs, screenshots and test recordings created for the task. Verify each resolved path belongs to the run before deleting it. Protect active projects, source files, shared caches, backups, user recordings and requested deliverables.
+
+Verify cleanup before finishing. If raw evidence must be kept for an unresolved issue or cleanup is blocked, report the remaining paths, sizes, reasons and when they can be removed.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "UE-Bridge (PawnWire)"
+  short_description: "Batch Unreal playtests or investigate recorded bugs"
+  default_prompt: "Use $pawnwire to playtest the requested behavior in one guarded plan where possible and report the measured outcome."

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "map": "Lvl_ThirdPerson",
+  "steps": [
+    "until grounded=true --timeout 2s",
+    "bind clock demo.dilation",
+    "do @demo.jump --ticks 2",
+    "wait .1",
+    "bind rising pawn:CharacterMovement.Velocity.Z"
+  ],
+  "checks": [
+    ["clock.value", "==", 1],
+    ["rising", ">", 100]
+  ]
+}
