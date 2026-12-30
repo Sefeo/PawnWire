@@ -136,6 +136,7 @@ Exit 1 can carry a verdict on stdout. Command errors such as a disconnect use st
 | Find meshes by material or name, measure their shape | [Aiming](../skills/pawnwire/references/aiming.md), [mesh editing](../skills/pawnwire/references/experiments.md) |
 | Check animation, effects, materials and pose | [Check what you see](visuals.md) |
 | Drive several players | [Two or more players](multiplayer.md) |
+| Share a starting state across cases | [Lab mode and reusable tests](reusable-lab-tests.md) |
 | Keep a check and repeat it later | [Repeatable checks](cases.md) |
 | Ask a question only your game can answer | [Adapters](adapters.md) |
 

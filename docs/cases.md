@@ -94,6 +94,8 @@ For your own reset or spawn actions, register a fixture from your game's code wi
 
 ### Guard a starting state and remove temporary actors
 
+Start with [Lab mode and reusable tests](reusable-lab-tests.md) for a walkthrough of two variants, a changed starting state and a guard-only case.
+
 In standalone single-player PIE, pair a version 1 case with a separate reviewed setup file. Both Lab mode and Play and control must be on. The legacy launch grant alone cannot authorize this. The [Workshop setup](../examples/lab/crate.setup.json) and [case](../examples/lab/crate.pw.json) need the [Workshop test project](dev/playtests.md#managed-lab-actor-checks).
 
 ```powershell

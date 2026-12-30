@@ -14,7 +14,7 @@ PawnWire is an independent project. Epic Games does not make or endorse it.
 
 **PawnWire 1.3 RC1** targets Windows x64 and Unreal Engine 5.7, 5.8 and 5.9. One [source wheel](docs/install.md#choosing-an-engine) builds against the engine selected by your project. In single player, record pawn changes and [combine keyboard, mouse button and simulated gamepad inputs](docs/cases.md) on a tick schedule. Walking checks require Character Movement. Multiplayer supports up to three players in one editor. See [limits](docs/limits.md) for other pawn types and experimental features.
 
-In standalone Play, [reuse a Lab setup](docs/cases.md#guard-a-starting-state-and-remove-temporary-actors) across cases. Check the starting state before input and remove temporary actors afterward. Creating actors requires a project C++ editor module.
+In standalone Play, [reuse a Lab setup](docs/reusable-lab-tests.md) across cases. Check the starting state before input and remove temporary actors afterward. Creating actors requires a project C++ editor module.
 
 The default install copies PawnWire into `Plugins/PawnWire`, enables it in your `.uproject` and builds it. Both C++ and Blueprint-only projects need C++ build tools and the Windows SDK.
 

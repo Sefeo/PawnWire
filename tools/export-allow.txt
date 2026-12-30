@@ -90,6 +90,7 @@ docs/maintenance.md
 docs/multiplayer.md
 docs/playing.md
 docs/recording.md
+docs/reusable-lab-tests.md
 docs/roadmap.md
 examples/README.md
 docs/validation.md
