@@ -27,17 +27,39 @@ $arguments = @(
 )
 # The editor inherits this. Start-Process -Environment would need PowerShell 7.
 $oldStore = $env:LOCALAPPDATA
-$env:LOCALAPPDATA = $store.FullName
-try { $editor = Start-Process -WindowStyle Hidden -PassThru -FilePath "$EngineRoot/Engine/Binaries/Win64/UnrealEditor.exe" -ArgumentList $arguments } finally { $env:LOCALAPPDATA = $oldStore }
+$cachePaths = @{'UE-LocalDataCachePath'='DerivedDataCache'; 'UE-ZenDataPath'='Zen/Data'}
+$added = @()
+try {
+    foreach ($name in $cachePaths.Keys) {
+        $path = Join-Path $oldStore "UnrealEngine/Common/$($cachePaths[$name])"
+        if (![Environment]::GetEnvironmentVariable($name) -and (Test-Path -LiteralPath $path -PathType Container)) {
+            [Environment]::SetEnvironmentVariable($name, $path, 'Process')
+            $added += $name
+        }
+    }
+    $env:LOCALAPPDATA = $store.FullName
+    $editor = Start-Process -WindowStyle Hidden -PassThru -FilePath "$EngineRoot/Engine/Binaries/Win64/UnrealEditor.exe" -ArgumentList $arguments
+} finally {
+    $env:LOCALAPPDATA = $oldStore
+    foreach ($name in $added) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
+}
 Write-Output "Recorder-only test in $ProjectName process $($editor.Id)"
 $seen=$false
-while (!$editor.WaitForExit(300)) {
-    $editor.Refresh()
-    if ((Get-Date)-$editor.StartTime -gt [timespan]::FromSeconds(200)) {throw "Test host timeout, inspect $log"}
-    if (Test-Path "$store/PawnWire/Sessions/$($editor.Id).json") {throw 'Unexpected ticket'}
-    $modules=$editor.Modules.ModuleName
-    if ($modules -contains 'UnrealEditor-PawnWireBridge.dll') {throw 'Unexpected Bridge DLL'}
-    if ($modules -contains 'UnrealEditor-PawnWireRecorder.dll') {$seen=$true}
+try {
+    while (!$editor.WaitForExit(300)) {
+        $editor.Refresh()
+        if ((Get-Date)-$editor.StartTime -gt [timespan]::FromSeconds(200)) {throw "Test host timeout, inspect $log"}
+        if (Test-Path "$store/PawnWire/Sessions/$($editor.Id).json") {throw 'Unexpected ticket'}
+        $modules=$editor.Modules.ModuleName
+        if ($modules -contains 'UnrealEditor-PawnWireBridge.dll') {throw 'Unexpected Bridge DLL'}
+        if ($modules -contains 'UnrealEditor-PawnWireRecorder.dll') {$seen=$true}
+    }
+} finally {
+    # A failed isolation check must not leave this disposable game running.
+    if (!$editor.HasExited) {
+        $editor.Kill()
+        if (!$editor.WaitForExit(30000)) { throw "Recorder host $($editor.Id) did not exit. Inspect $log" }
+    }
 }
 if (!$seen) {throw 'Recorder did not load'}
 if ($editor.ExitCode) { throw "Editor exited with code $($editor.ExitCode)" }

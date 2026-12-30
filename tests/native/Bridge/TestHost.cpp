@@ -12,6 +12,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Editor.h"
+#include "LevelEditorSubsystem.h"
 #include "Editor/UnrealEdEngine.h"
 #include "Containers/Ticker.h"
 #include "Kismet2/BlueprintEditorUtils.h"
@@ -66,7 +67,7 @@
 #include "Components/DynamicMeshComponent.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Engine/StaticMesh.h"
-#include "FXSystemComponent.h"
+#include "WireFX.h"
 #include "Misc/AutomationTest.h"
 #include "Tests/AutomationCommon.h"
 #include "Tests/AutomationEditorCommon.h"
@@ -240,7 +241,7 @@ namespace
 
 namespace
 {
-    TOptional<FVector> NextStart;
+    TOptional<FVector> NextPlayLocation;
     FRotator NextView;
     int32 Clicks=0;
     bool bFixtureActive = false;
@@ -800,6 +801,7 @@ FString PawnWireFixture(UWorld* World, const FString& Command)
     auto* PC = World->GetFirstPlayerController();
     auto* View = World->GetGameViewport();
     if (Command == TEXT("done")) {bDone = true; Round=0; PeerErrors=0; RemoveErrorKey(); ClearBenchTimers(World); ClearBenchPrivate(World); RemoveBenchKey();}
+    else if (Command==TEXT("compare_mappings")) return CheckResolvedMappings(PC) ? TEXT("ok") : TEXT("failed");
     else if (Command==TEXT("private_off")) ClearBenchPrivate(World);
     else if (Command==TEXT("flag_probe") || Command==TEXT("flag_probe_faulty")) RegisterFlagProbe(Command==TEXT("flag_probe_faulty"));
     else if (Command==TEXT("flag_probe_off")) FlagProbe.Reset();
@@ -1145,20 +1147,21 @@ FString PawnWireFixture(UWorld* World, const FString& Command)
         Applied.Reset();
     }
     else if(FParse::Param(FCommandLine::Get(),TEXT("PawnWireFaultTests")) && PC && PC->GetPawn() && View &&
-            (Command==TEXT("script_error") || Command==TEXT("ensure_fault") ||
+            (Command==TEXT("script_error") || Command==TEXT("script_trace") || Command==TEXT("ensure_fault") ||
              Command==TEXT("replace") || Command==TEXT("remap")))
     {
         if(!FParse::Param(FCommandLine::Get(),TEXT("PawnWireSetup")) ||
            !FParse::Param(FCommandLine::Get(),TEXT("PawnWireDrive")) ||
            !FParse::Param(FCommandLine::Get(),TEXT("NoCrashReports"))) return TEXT("denied");
-        if(Command==TEXT("script_error"))
+        if(Command==TEXT("script_error") || Command==TEXT("script_trace"))
         {
             APawn* P=PC->GetPawn();
             auto* Fn=P->FindFunction(TEXT("ReceiveBeginPlay"));
             if(!Fn) return TEXT("no_script");
             FFrame Stack(P,Fn,nullptr);
             FBlueprintCoreDelegates::ThrowScriptException(P,Stack,FBlueprintExceptionInfo(
-                EBlueprintExceptionType::NonFatalError,FText::FromString(TEXT("PawnWire expected script fault"))));
+                Command==TEXT("script_trace") ? EBlueprintExceptionType::Tracepoint : EBlueprintExceptionType::NonFatalError,
+                FText::FromString(TEXT("PawnWire expected script fault"))));
         }
         else if(Command==TEXT("ensure_fault"))
         {
@@ -1481,7 +1484,7 @@ FString PawnWireFixture(UWorld* World, const FString& Command)
     {
         // A temporary Play From Here start for the next world only.
         NextView = FRotator(0, PC->GetControlRotation().Yaw + 12, 0);
-        NextStart = PC->GetPawn()->GetActorLocation() + NextView.RotateVector(FVector(0,120,20));
+        NextPlayLocation = PC->GetPawn()->GetActorLocation() + NextView.RotateVector(FVector(0,120,20));
     }
     else if ((Command==TEXT("hide_player") || Command==TEXT("show_player")) && PC && PC->GetCharacter())
     {
@@ -1646,11 +1649,11 @@ bool FNextPawnWireWorld::Update()
     FRequestPlaySessionParams Params;
     Params.EditorPlaySettings = Settings;
     Params.DestinationSlateViewport = Level.GetFirstActiveViewport();
-    if (NextStart.IsSet())
+    if (NextPlayLocation.IsSet())
     {
-        Params.StartLocation = NextStart;
+        Params.StartLocation = NextPlayLocation;
         Params.StartRotation = NextView;
-        NextStart.Reset();
+        NextPlayLocation.Reset();
     }
     else if (!GUnrealEd->CheckForPlayerStart())
     {
@@ -1688,10 +1691,59 @@ double PawnWireBenchmarkRemaining()
     return BenchmarkDeadline > 0 ? FMath::Max(0., BenchmarkDeadline-FPlatformTime::Seconds()) : -1.;
 }
 
+// A warm reset must leave bDone alone. The held-input test still needs the
+// original connection after EndPIE, and sends the start on a new connection.
+static TOptional<FString> WarmLevel;
+static FString WarmFailure;
+FString PawnWireWarmControl(const FString& Command)
+{
+    if (!bFixtureActive || bDone || PawnWireBenchmarkRemaining()<=0) return TEXT("denied");
+    if (Command==TEXT("access_warm_status"))
+    {
+        if (!WarmFailure.IsEmpty())
+        {
+            FString Failure=WarmFailure;
+            WarmFailure.Reset();
+            return Failure;
+        }
+        if (WarmLevel.IsSet() || GEditor->IsPlaySessionRequestQueued() || GEditor->ShouldEndPlayMap()) return TEXT("pending");
+        return GEditor->IsPlaySessionInProgress() ? TEXT("playing") : TEXT("stopped");
+    }
+    if (WarmLevel.IsSet() || GEditor->IsPlaySessionRequestQueued() || GEditor->ShouldEndPlayMap()) return TEXT("busy");
+    if (Command==TEXT("access_warm_stop"))
+    {
+        if (!GEditor->PlayWorld) return TEXT("not_playing");
+        GEditor->RequestEndPlayMap();
+        return TEXT("ok");
+    }
+    if (GEditor->IsPlaySessionInProgress()) return TEXT("already_playing");
+    if (Command==TEXT("access_warm_start")) WarmLevel=FString();
+    else if (Command==TEXT("access_warm_third")) WarmLevel=FString(TEXT("/Game/ThirdPerson/Lvl_ThirdPerson"));
+    else if (Command==TEXT("access_warm_vehicle")) WarmLevel=FString(TEXT("/Game/VehicleTemplate/Maps/Lvl_VehicleBasic"));
+    else if (Command==TEXT("access_warm_combat")) WarmLevel=FString(TEXT("/Game/Variant_Combat/Lvl_Combat"));
+    else return TEXT("unknown_fixture_command");
+    WarmFailure.Reset();
+    return TEXT("ok");
+}
+
 DEFINE_LATENT_AUTOMATION_COMMAND(FWaitBenchmark);
 bool FWaitBenchmark::Update()
 {
-    return bDone || PawnWireBenchmarkRemaining() <= 0;
+    if (bDone || PawnWireBenchmarkRemaining()<=0) return true;
+    if (!WarmLevel.IsSet()) return false;
+    const FString Level=WarmLevel.GetValue();
+    WarmLevel.Reset();
+    if (GEditor->IsPlaySessionInProgress()) WarmFailure=TEXT("already_playing");
+    else if (!Level.IsEmpty())
+    {
+        auto* Levels=GEditor->GetEditorSubsystem<ULevelEditorSubsystem>();
+        if (!Levels || !Levels->LoadLevel(Level)) WarmFailure=TEXT("load_failed");
+        UWorld* Loaded=GEditor->GetEditorWorldContext().World();
+        if (WarmFailure.IsEmpty() && (!Loaded || Loaded->GetOutermost()->GetName()!=Level))
+            WarmFailure=TEXT("wrong_level");
+    }
+    if (WarmFailure.IsEmpty()) FNextPawnWireWorld().Update();
+    return false;
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FPawnWireBenchmark, "PawnWire.TestHost.Benchmark",
@@ -1718,7 +1770,9 @@ bool FPawnWireBenchmark::RunTest(const FString&)
     }
     bDone = false;
     bFixtureActive = true;
-    NextStart.Reset();
+    WarmLevel.Reset();
+    WarmFailure.Reset();
+    NextPlayLocation.Reset();
     ADD_LATENT_AUTOMATION_COMMAND(FNextPawnWireWorld());
     ADD_LATENT_AUTOMATION_COMMAND(FWaitBenchmark());
     ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());
@@ -1744,7 +1798,7 @@ bool FPawnWireHost::RunTest(const FString&)
         SuppressedLogCategories.Add(TEXT("LogPawnWireFault"));
     }
     bDone = false;
-    NextStart.Reset();
+    NextPlayLocation.Reset();
     bFixtureActive = true;
     if(FParse::Param(FCommandLine::Get(),TEXT("PawnWireMultiplayer")) &&
        FParse::Param(FCommandLine::Get(),TEXT("PawnWireSetup")) &&

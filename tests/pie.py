@@ -101,6 +101,7 @@ def verify(pid):
         try:
             if not error:
                 with session(pid) as call:
+                    fixture(call, "compare_mappings")
                     if not state["pixels"]:
                         check(call("shot"), "capture_disabled")
                         assert not state["capabilities"]["frame_capture"]

@@ -222,10 +222,41 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CombatRecipe(unittest.TestCase):
+    def test_relative_placement_requires_stationary_enemy_and_same_identity(self):
+        from examples.combat import reproduce
+
+        actor = dict(name="BP_CombatEnemy_C_0", handle="t1", **{"class": "BP_CombatEnemy_C"})
+        obj = dict(world="W", object=actor["name"], uid=1, lifetime=2, pos=[2790, 1750, 300],
+                   velocity=[0, 0, 0], **{"class": actor["class"]})
+        first = dict(actors=[actor], truncated=False)
+        second = dict(actors=[dict(actor, handle="t2", cm=105, yaw=0)], truncated=False)
+        start = dict(rows=[{}, {}, dict(actual=[150, 1750, 443], target="P1"), {}, dict(target="P1")],
+                     inherited_modified=False)
+        place = dict(actual=[2685, 1750, 310], target="P2")
+        finish = dict(rows=[{}, {}, place, dict(place, look=[1, 0, 0])], inherited_modified=True)
+        with tempfile.TemporaryDirectory() as temp:
+            case = Mock(side_effect=[start, finish])
+            run = Mock(side_effect=[first, obj, second, obj])
+            pose, seen = reproduce.relative_setup(run, case, Path(temp), "W", "P0")
+            self.assertEqual((pose["target"], seen), ("P2", second))
+            self.assertEqual(case.call_args.args[1]["steps"][2], "setup place x=2685 y=1750 z=310 yaw=0 pitch=0")
+            self.assertEqual(case.call_args.args[2], "P1")
+            for bad in (dict(first, actors=[]), dict(first, truncated=True), dict(first, actors=[actor, actor])):
+                with self.assertRaises(ValueError):
+                    reproduce.relative_setup(Mock(return_value=bad), Mock(return_value=start), Path(temp), "W", "P0")
+            for change in (dict(pos=[float("nan"), 1750, 300]), dict(pos=[0, 0, 0]), dict(velocity=[1, 0, 0])):
+                with self.assertRaises(ValueError):
+                    reproduce.relative_setup(Mock(side_effect=[first, obj | change]), Mock(return_value=start),
+                                             Path(temp), "W", "P0")
+            for change in (dict(uid=3), dict(lifetime=4), dict(world="wrong")):
+                with self.assertRaises(ValueError):
+                    reproduce.relative_setup(Mock(side_effect=[first, obj, second, obj | change]),
+                                             Mock(side_effect=[start, finish]), Path(temp), "W", "P0")
+
     def test_installed_shell_timeout_reaps_actual_client_without_replay(self):
         from examples.combat import reproduce
 
-        def encounter(run, world):
+        def encounter(run, world, *, relative=False):
             run("describe")
             return dict(name="enemy", handle="t1"), dict(first_input={}, rows=[dict(adapter=dict(tick=7))] * 9)
 

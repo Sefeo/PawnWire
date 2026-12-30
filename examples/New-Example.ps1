@@ -6,10 +6,13 @@ param(
     [Parameter(Mandatory)][string]$EngineRoot,
     [Parameter(Mandatory)][string]$Destination,
     [Parameter(Mandatory)][ValidateSet('minimal','car','combat','strategy','groups')][string[]]$Genre,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$TemplateOnly,
+    [ValidatePattern('^14\.(?!51\.)[0-9]+\.[0-9]+$')][string]$CompilerVersion
 )
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $Destination) { throw 'Use a new destination path.' }
+$association = & "$PSScriptRoot/../tools/Get-EngineAssociation.ps1" -EngineRoot $EngineRoot
 $templates = Join-Path $EngineRoot 'Templates'
 $packs = Join-Path $templates 'TemplateResources'
 # Each level's own template, the shared content it uses, and the variant that holds the level.
@@ -33,6 +36,10 @@ $missing = foreach ($name in $Genre) {
     $needed = @("$template/$($recipe.Template).uproject", "$template/Config/DefaultEngine.ini", "$template/Content/*")
     $needed += foreach ($pack in $recipe.Packs) { "$packs/$pack/Content/*" }
     if ($recipe.Variant) { $needed += "$packs/Standard/$($recipe.Variant)/Content/*" }
+    $level = if ($recipe.Variant) {
+        "$packs/Standard/$($recipe.Variant)/Content/$(Split-Path -Leaf $recipe.Map).umap"
+    } else { "$template/Content/$($recipe.Map.Substring(6)).umap" }
+    if (!(Test-Path -LiteralPath $level -PathType Leaf)) { $level }
     $needed | Where-Object { !(Test-Path -Path $_) }
 }
 if ($missing) {
@@ -51,7 +58,7 @@ $first = $recipes[$Genre[0]]
 Copy-Item -Path "$templates/$($first.Template)/Config/Default*.ini" -Destination "$root/Config"
 $engineIni = "$root/Config/DefaultEngine.ini"
 $settings = (Get-Content -Raw -LiteralPath $engineIni) -replace '(?m)^((EditorStartupMap|GameDefaultMap)=).*$', "`${1}$($first.Map)"
-$project = [ordered]@{ FileVersion=3; EngineAssociation='5.9'; Plugins=@() }
+$project = [ordered]@{ FileVersion=3; EngineAssociation=$association; Plugins=@() }
 foreach ($name in $Genre) {
     $recipe = $recipes[$name]
     $template = "$templates/$($recipe.Template)"
@@ -74,18 +81,29 @@ foreach ($name in $Genre) {
     }
     # The adapter: a plugin, or JSON files for the project's .pawnwire folder. An example may bring its game too.
     foreach ($plugin in Get-ChildItem -Path "$PSScriptRoot/$name/*/*.uplugin") {
-        Copy-Item -Recurse -LiteralPath $plugin.Directory.FullName -Destination "$root/Plugins"
+        # Content-only Shipping stages default-enabled descriptors unless the project restricts them.
+        if ($name -in 'combat','car','strategy') {
+            $project.Plugins += [ordered]@{Name=$plugin.BaseName; Enabled=$true; Optional=$true; TargetAllowList=@('Editor')}
+        }
+        if (!$TemplateOnly) { Copy-Item -Recurse -LiteralPath $plugin.Directory.FullName -Destination "$root/Plugins" }
     }
+    if ($TemplateOnly) { continue }
     if (Test-Path -LiteralPath "$PSScriptRoot/$name/adapters") {
         Copy-Into "$PSScriptRoot/$name/adapters" "$root/.pawnwire/adapters"
     }
 }
 [IO.File]::WriteAllText($engineIni, $settings)
 [IO.File]::WriteAllText("$root/PawnWireExample.uproject", ($project | ConvertTo-Json -Depth 10))
+if ($TemplateOnly) {
+    Write-Output "Template project: $root\PawnWireExample.uproject"
+    return
+}
 & "$PSScriptRoot/../install/Stage-Profile.ps1" -Destination "$root/Plugins/PawnWire" -Profile Both
 
 if (!$NoBuild) {
-    & "$EngineRoot/Engine/Build/BatchFiles/Build.bat" UnrealEditor Win64 Development "-Project=$root/PawnWireExample.uproject" -WaitMutex -NoHotReloadFromIDE -MaxParallelActions=4
+    $compilerArgs = @()
+    if ($CompilerVersion) { $compilerArgs = @("-CompilerVersion=$CompilerVersion") }
+    & "$EngineRoot/Engine/Build/BatchFiles/Build.bat" UnrealEditor Win64 Development "-Project=$root/PawnWireExample.uproject" @compilerArgs -WaitMutex -NoHotReloadFromIDE -MaxParallelActions=4
     if ($LASTEXITCODE) { throw "UnrealBuildTool exited with code $LASTEXITCODE" }
 }
 Write-Output "Project: $root\PawnWireExample.uproject"

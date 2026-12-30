@@ -72,7 +72,9 @@ class Stock:
         self.tool("EditorToolset.EditorAppToolset", "StopPIE")
 
     def begin_play(self):
-        self.tool("EditorToolset.EditorAppToolset", "StartPIE")
+        # 5.8 requires all three fields. Supply the engine defaults explicitly.
+        self.tool("EditorToolset.EditorAppToolset", "StartPIE",
+                  options={"bSimulate": False, "playMode": "PlayMode_InViewPort", "warmupSeconds": 2.0})
 
 
 PAWN = """

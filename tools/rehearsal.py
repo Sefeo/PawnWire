@@ -1,6 +1,7 @@
 # Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 """Rehearse a release: install its wheel into new projects, in steps that can be run one at a time.
 
+    py -3 tools/rehearsal.py freeze --destination NEW --wheel W --earlier E --engine UE --source CLEAN
     py -3 tools/rehearsal.py run --destination NEW --wheel W --earlier E --engine UE [STEP ...]
     py -3 tools/rehearsal.py run --destination NEW STEP ...      later calls keep the first call's files
     py -3 tools/rehearsal.py list --destination NEW              which steps passed, failed or did not run
@@ -13,6 +14,7 @@ The other commands (inputs, project, shipping) are what Test-RehearsalInputs.ps1
 """
 import argparse
 import base64
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -22,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 
@@ -65,7 +68,7 @@ def need(problems):
 
 
 def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return checks.file_hash(path)
 
 
 def save(path, data):
@@ -108,6 +111,18 @@ def changed_wheel(wheel, target, name, change):
     return target
 
 
+def preserve_engine_caches(env):
+    """Keep the editor on its real cache paths while isolating a test's clip store."""
+    common = Path(os.environ.get("LOCALAPPDATA", "."), "UnrealEngine/Common")
+    for key, directory in (("UE-LocalDataCachePath", "DerivedDataCache"), ("UE-ZenDataPath", "Zen/Data")):
+        # Windows normalizes os.environ keys to uppercase. A plain copy is case-sensitive.
+        value = os.environ.get(key)
+        if value or (common / directory).is_dir():
+            if os.name == "nt":
+                env.pop(key.upper(), None)
+            env[key] = value or str(common / directory)
+
+
 def answered(text):
     """The last line that is a JSON object."""
     for line in reversed(text.splitlines()):
@@ -139,6 +154,7 @@ class Rehearsal:
         self.state = load(self.root / "state.json") if (self.root / "state.json").is_file() else None
         self.step = "setup"
         self.commands = 0
+        self.log_prefix = None
 
     # What talks to the machine. The offline tests replace these.
 
@@ -153,11 +169,12 @@ class Rehearsal:
     def run(self, argv, cwd, env, limit, label):
         """One program with a time limit. Its whole output is kept in logs/."""
         self.commands += 1
-        log = self.root / "logs" / f"{self.step}-{self.commands:02}-{label}.log"
+        log = self.root / "logs" / f"{self.log_prefix or self.step}-{self.commands:02}-{label}.log"
         errors = log.with_suffix(".errors.log")
         log.parent.mkdir(exist_ok=True)
         # Into files, not pipes: a program that Unreal leaves running, such as Zen, would hold a pipe open.
-        with open(log, "wb") as out, open(errors, "wb") as err, \
+        started = time.monotonic()
+        with open(log, "xb") as out, open(errors, "xb") as err, \
                 subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err) as child:
             try:
                 child.wait(limit)
@@ -167,7 +184,12 @@ class Rehearsal:
                 if isinstance(stopped, subprocess.TimeoutExpired):
                     raise Failed(f"{label} did not end within {limit} s and was stopped") from None
                 raise
-        return child.returncode, log.read_text(encoding="utf-8", errors="replace")
+        if self.log_prefix:
+            self.notes.append(f"{log.name} exit {child.returncode} in {time.monotonic()-started:.2f} s")
+        output = log.read_text(encoding="utf-8", errors="replace")
+        if label == "shipping":
+            output += "\n" + errors.read_text(encoding="utf-8", errors="replace")
+        return child.returncode, output
 
     def wheel_command(self, wheel):
         uv = find_uv()
@@ -192,10 +214,7 @@ class Rehearsal:
         """For a program that reads or writes clips: a LOCALAPPDATA of the rehearsal's own."""
         env = dict(os.environ)
         real = Path(env.get("LOCALAPPDATA", ""))
-        # Unreal would otherwise start with empty caches, and Zen would be asked to move.
-        for name, place in (("UE-LocalDataCachePath", "DerivedDataCache"), ("UE-ZenDataPath", "Zen/Data")):
-            if (real / "UnrealEngine/Common" / place).is_dir():
-                env.setdefault(name, str(real / "UnrealEngine/Common" / place))
+        preserve_engine_caches(env)
         env.setdefault("UV_CACHE_DIR", str(real / "uv/cache"))
         env["LOCALAPPDATA"] = str(self.root / "Local")
         return env
@@ -216,12 +235,38 @@ class Rehearsal:
         return self.root / FOLDERS[key]
 
     def write_state(self):
-        save(self.root / "state.json", self.state)
+        pending = self.root / "state.tmp"
+        if "freeze" in self.state:
+            self.state["checksum"] = self.checksum()
+        save(pending, self.state)
+        pending.replace(self.root / "state.json")
 
-    def configure(self, wheel=None, earlier=None, engine=None):
+    def checksum(self):
+        data = {k: v for k, v in self.state.items() if k != "checksum"}
+        return installer.digest(json.dumps(data, sort_keys=True).encode())
+
+    @contextmanager
+    def exclusive_run(self):
+        if not (self.root / "freeze.json").exists():
+            yield
+            return
+        lock = self.root / "run.lock"
+        try:
+            lock.touch(exist_ok=False)
+        except FileExistsError:
+            raise ValueError("active or interrupted rehearsal, inspect run.lock before continuing") from None
+        try:
+            self.state = load(self.root / "state.json")
+            yield
+        finally:
+            lock.unlink()
+
+    def configure(self, wheel=None, earlier=None, engine=None, *, freeze=None):
         """The first call makes the destination. Later calls may repeat its values, never change them."""
         given = {"wheel": wheel, "earlier": earlier, "engine": engine}
         given = {k: str(Path(v).resolve()) for k, v in given.items() if v}
+        if freeze and self.state is not None:
+            raise ValueError("freeze needs a new destination")
         if self.state is None:
             if "wheel" not in given or "engine" not in given:
                 raise ValueError("the first run of a destination needs --wheel and --engine")
@@ -241,10 +286,130 @@ class Rehearsal:
             raise ValueError(f"no Unreal Engine with its templates in {self.state['engine']}")
         if self.state.get("earlier_sha256") == self.state["wheel_sha256"]:
             raise ValueError("--earlier is the same file as --wheel, so an update would prove nothing")
+        if "freeze" in self.state or (self.root / "freeze.json").exists():
+            self.verify_checkpoint()
+            return
+        if freeze:
+            if "earlier" not in given:
+                raise ValueError("freeze needs a compatible --earlier wheel")
+            self.preflight()
+            self.state["source"] = str(Path(freeze).resolve())
+            identity = self.identity()
+            self.check_wheels()
+            if self.identity() != identity:
+                raise ValueError("inputs changed during admission")
         self.root.mkdir(parents=True, exist_ok=True)
         if not self.store().exists():
             shutil.copytree(ROOT / "tests/fixtures/Clips" / CLIP, self.store() / "Clips" / CLIP)
+        if freeze:
+            save(self.root / "freeze.json", identity)
+            self.state.update(freeze=sha(self.root / "freeze.json"), attempts=[], evidence=self.evidence())
         self.write_state()
+
+    def identity(self):
+        engine = Path(self.state["engine"])
+        version = self.association()
+        registered, _ = installer.registered_engine(version)
+        if not registered or registered.resolve() != engine:
+            raise ValueError(f"registered root for {version} does not match {engine}")
+        compiler = installer.find_compiler(engine)
+        if not compiler["ok"]:
+            raise ValueError("cannot verify an eligible local compiler and Windows SDK")
+        build = load(engine / "Engine/Binaries/Win64/UnrealEditor.modules").get("BuildId")
+        if not build:
+            raise ValueError("editor BuildId missing")
+        templates = engine / "Templates"
+        levels = ["TP_ThirdPersonBP/Content/ThirdPerson/Lvl_ThirdPerson.umap",
+                  "TP_VehicleAdvBP/Content/VehicleTemplate/Maps/Lvl_VehicleBasic.umap",
+                  "TemplateResources/Standard/Variant_Combat/Content/Lvl_Combat.umap",
+                  "TemplateResources/Standard/Variant_Strategy/Content/LVL_Strategy.umap"]
+        for name in ("TP_Blank", "TP_BlankBP", "TP_ThirdPersonBP", "TP_VehicleAdvBP", "TP_TopDownBP"):
+            desc = f"{name}/{name}.uproject"
+            modules = load(templates / desc).get("Modules")
+            if name == "TP_Blank":
+                if not modules or not (templates / name / "Source/TP_Blank/TP_Blank.Build.cs").is_file():
+                    raise ValueError("missing TP_Blank module")
+            elif modules:
+                raise ValueError(f"unexpected native template modules in {desc}")
+            levels.extend([desc, f"{name}/Config/DefaultEngine.ini"])
+        for name in ("TP_Blank", "TP_BlankBP"):
+            for pattern in ("Config/Default*.ini", "Source/**/*"):
+                levels.extend(p.relative_to(templates).as_posix()
+                              for p in (templates / name).glob(pattern) if p.is_file())
+        plugins = {p.stem for p in (engine / "Engine/Plugins").rglob("*.uplugin")}
+        required = {"ChaosVehiclesPlugin", "GameplayAbilities", "CommonUI"}
+        if missing := required - plugins:
+            raise ValueError(f"missing template plugins: {sorted(missing)}")
+        source = Path(self.state["source"])
+        files = digests(members(self.state["wheel"]))
+        if not files or files != product(source):
+            raise ValueError("wheel payload differs from the source snapshot")
+        if files == digests(members(self.state["earlier"])):
+            raise ValueError("the seed has the same payload as the candidate")
+        harness = [Path(__file__).resolve(), Path(checks.__file__), Path(installer.__file__),
+                   ROOT / "install/Stage-Prebuilt.ps1", ROOT / "tools/Test-Shipping.ps1",
+                   ROOT / "examples/New-Example.ps1", ROOT / "tools/New-TestHost.ps1"]
+        return {"steps": [*STEPS, *EXTRA], "root": str(engine), "build": build, "compiler": compiler, "sdk_root": os.getenv("UE_SDKS_ROOT"),
+                "engine_files": {n: sha(engine / "Engine" / n) for n in
+                                 ("Build/Build.version", "Build/BatchFiles/Build.bat",
+                                  "Config/Windows/Windows_SDK.json", "Binaries/Win64/UnrealEditor.exe")},
+                "templates": {n: sha(templates / n) for n in levels},
+                "stock": sorted(plugins.intersection((*NO_MCP, "PythonScriptPlugin"))),
+                "source": str(source), "members": files, "wheel": sha(self.state["wheel"]),
+                "seed": sha(self.state["earlier"]), "harness": {p.name: sha(p) for p in harness},
+                "fixture": checks.snapshot(ROOT / "tests/fixtures/Clips" / CLIP),
+                "adapters": {p.relative_to(self.examples).as_posix(): sha(p) for p in self.examples.rglob("*")
+                             if p.is_file() and not {"Binaries", "Intermediate", "__pycache__"}.intersection(p.parts)}}
+
+    def check_wheels(self):
+        # Exercise each actual installer without compiling or writing to a game.
+        with tempfile.TemporaryDirectory(prefix="pw-admit-") as tmp:
+            folder = Path(tmp)
+            save(folder / "Check.uproject", {"FileVersion": 3, "EngineAssociation": self.association()})
+            for key in ("earlier", "wheel"):
+                result = subprocess.run([*self.wheel_command(self.state[key]), "install", "--project", ".",
+                                         "--engine", self.state["engine"], "--modules", "both",
+                                         "--example", EXAMPLE, "--dry-run", "--json"],
+                                        cwd=folder, env=self.command_env(), capture_output=True, encoding="utf-8", errors="replace",
+                                        stdin=subprocess.DEVNULL, timeout=120)
+                reply = answered(result.stdout)
+                if (result.returncode or not reply or reply.get("status") != "planned" or
+                        Path(reply["engine"]["path"]).resolve() != Path(self.state["engine"])):
+                    raise ValueError(f"{key} admission failed: {result.stdout[-500:]} {result.stderr[-500:]}")
+
+    def evidence(self, touched=None):
+        previous = self.state.get("evidence", {})
+        result = {}
+        for name in (*FOLDERS.values(), "Local/PawnWire", "Prebuilt", "logs"):
+            path = self.root / name
+            if touched and name in FOLDERS.values() and name != FOLDERS[touched]:
+                result[name] = previous[name]
+            elif touched and name == FOLDERS[touched] and touched in self.state["projects"]:
+                result[name] = self.state["projects"][touched]["end"]
+            else:
+                result[name] = checks.snapshot(path) if path.is_dir() else None
+        result["reports"] = {p.name: sha(p) for pattern in ("verified.json", "*-before-install.json",
+                                                            "*-written-by-unreal.txt")
+                             for p in self.root.glob(pattern)}
+        return result
+
+    def verify_checkpoint(self):
+        if not self.state.get("freeze") or self.state["freeze"] != sha(self.root / "freeze.json"):
+            raise ValueError("missing or changed freeze record")
+        if self.state.get("checksum") != self.checksum():
+            raise ValueError("damaged rehearsal record")
+        if self.state.get("running"):
+            raise ValueError(f"unfinished mutation {self.state['running']}, inspect recovery and use a fresh destination")
+        expected = load(self.root / "freeze.json")
+        current = self.identity()
+        if current != expected:
+            changed = sorted(k for k in current.keys() | expected.keys() if current.get(k) != expected.get(k))
+            raise ValueError("frozen inputs changed: " + ", ".join(changed))
+        if self.evidence() != self.state.get("evidence"):
+            raise ValueError("project, store or evidence changed since the last verified pass")
+        passed = {a["step"] for a in self.state["attempts"] if a["status"] == "passed"}
+        if passed != {n for n, s in self.state["steps"].items() if s["status"] == "passed"}:
+            raise ValueError("missing pass evidence")
 
     # A step
 
@@ -283,6 +448,8 @@ class Rehearsal:
     def take(self, name):
         """Run one step and note its result. Returns PASSED, FAILED or OPEN."""
         self.step, self.commands, self.notes = name, 0, []
+        attempts = self.state.setdefault("attempts", [])
+        self.log_prefix = f"{name}-{len(attempts)+1:03}"
         needs, key = {**STEPS, **EXTRA}[name]
         began = time.monotonic()
         before = self.state["steps"].get(name, {})
@@ -294,9 +461,17 @@ class Rehearsal:
                 return OPEN
             if needs and self.state["steps"].get(needs, {}).get("status") != "passed":
                 raise Open(f"it needs {needs}, which is {self.state['steps'].get(needs, {}).get('status', 'not run')}")
+            if "freeze" in self.state and name == "cpp-bridge":
+                for required in ("cpp-shipping", "prebuilt"):
+                    if self.state["steps"].get(required, {}).get("status") != "passed":
+                        raise Open(f"finish {required} before replacing Both")
             self.preflight()
-            self.notes += self.between(key)
+            if "freeze" not in self.state:
+                self.notes += self.between(key)
             clips = checks.snapshot(self.store())
+            if "freeze" in self.state:
+                self.state["running"] = self.log_prefix
+                self.write_state()
             try:
                 getattr(self, "step_" + name.replace("-", "_"))()
             finally:
@@ -311,6 +486,15 @@ class Rehearsal:
         if status != "open" or before.get("status") != "failed":
             self.state["steps"][name] = {"status": status, "at": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
                                          "seconds": round(time.monotonic() - began), "problems": problems, "notes": self.notes}
+        attempt = dict(step=name, prefix=self.log_prefix, status=status, problems=problems,
+                       seconds=round(time.monotonic() - began, 2), notes=self.notes)
+        attempts.append(attempt)
+        if "freeze" in self.state and status == "passed":
+            evidence = self.evidence(key)
+            attempt["outputs"] = {k: installer.digest(json.dumps(v, sort_keys=True).encode())
+                                  for k, v in evidence.items() if v is not None}
+            self.state["evidence"] = evidence
+            del self.state["running"]
         self.write_state()
         for line in [*self.notes, *problems.splitlines()]:
             print("  " + line)
@@ -320,7 +504,7 @@ class Rehearsal:
     def listing(self):
         """Every step with its result, and the code for the whole rehearsal."""
         rows, code = [], PASSED
-        for name in [*STEPS, *(n for n in EXTRA if n in self.state["steps"])]:
+        for name in [*STEPS, *(n for n in EXTRA if "freeze" in self.state or n in self.state["steps"])]:
             done = self.state["steps"].get(name)
             status = done["status"] if done else "not run"
             why = done["problems"].splitlines()[0][:160] if done and done["problems"] else ""
@@ -330,9 +514,31 @@ class Rehearsal:
                 code = FAILED
             elif status != "passed" and code != FAILED:
                 code = OPEN
+        if "freeze" in self.state:
+            next_step = next((n for n in (*STEPS, *EXTRA)
+                              if self.state["steps"].get(n, {}).get("status") != "passed"), None)
+            if self.state.get("running"):
+                rows.append("Unfinished mutation. Inspect evidence and start a fresh destination.")
+            elif next_step:
+                rows.append(f'Next: py -3 tools/rehearsal.py run --destination "{self.root}" {next_step}')
+            rows.append("Separate checks remain manual. This list cannot sign off an engine.")
         return "\n".join(rows), code
 
     # Parts of steps
+
+    def association(self):
+        version = installer.engine_version(Path(self.state["engine"]))
+        if not version:
+            raise Failed("Cannot determine the engine version for the test project")
+        return f"{version[0]}.{version[1]}"
+
+    def blueprint_engine_args(self):
+        # Exercise automatic discovery only if this exact installation is registered.
+        engine = Path(self.state["engine"])
+        registered, _ = installer.registered_engine(self.association())
+        if registered and registered.resolve() == engine.resolve():
+            return []
+        return ["--engine", str(engine)]
 
     def new_project(self, key, template, user_file=None):
         source = Path(self.state["engine"], "Templates", template)
@@ -346,7 +552,20 @@ class Rehearsal:
         for ini in (source / "Config").glob("Default*.ini"):
             shutil.copyfile(ini, folder / "Config" / ini.name)
         descriptor = load(source / f"{template}.uproject")
-        descriptor["Plugins"] = descriptor.get("Plugins", []) + [{"Name": n, "Enabled": False} for n in NO_MCP]
+        descriptor["EngineAssociation"] = self.association()
+        # ProjectUtils treats even an empty Modules key as C++ in 5.8 and 5.9.
+        # Construct a content-only fixture before taking the install baseline.
+        if template == "TP_BlankBP" and descriptor.get("Modules") == [] and not (folder / "Source").exists():
+            del descriptor["Modules"]
+        plugins = Path(self.state["engine"], "Engine/Plugins")
+        present = {path.stem for path in plugins.rglob("*.uplugin")}
+        entries = [item for item in descriptor.get("Plugins", []) if item["Name"] not in NO_MCP]
+        descriptor["Plugins"] = entries + [{"Name": n, "Enabled": False} for n in NO_MCP if n in present]
+        if key == "bp" and template == "TP_BlankBP":
+            # Test-Shipping stages Combat in its disposable copy. Its project reference
+            # must already be editor-only, or UAT stages the default-enabled descriptor.
+            descriptor["Plugins"].append({"Name": "WireCombat", "Enabled": True, "Optional": True,
+                                          "TargetAllowList": ["Editor"]})
         save(folder / f"{template}.uproject", descriptor)
         if user_file:
             (folder / user_file).write_text("# The user's own notes\n", encoding="utf-8")
@@ -413,12 +632,15 @@ class Rehearsal:
              checks.project_entry(known["uproject"], uproject, modules != "reader"))
 
     def launch(self, key, expected, *flags, profile=None, name=None):
-        log = self.root / "logs" / f"{self.step}-{name or expected}-editor.log"
+        log = self.root / "logs" / f"{self.log_prefix or self.step}-{name or expected}-editor.log"
         log.parent.mkdir(exist_ok=True)
-        log.unlink(missing_ok=True)
+        if log.exists():
+            raise Failed(f"existing editor log {log}")
         folder = self.project(key)
         before = checks.content_tree(folder)
+        started = time.monotonic()
         code = self.start_headless(folder, flags, log)
+        self.notes.append(f"{log.name} exit {code} in {time.monotonic()-started:.2f} s")
         need([f"the headless editor ended with code {code}, see {log}"] if code or not log.is_file() else [])
         need([f"{log.name}: {p}" for p in checks.log(log.read_text(encoding="utf-8", errors="replace"), expected, profile)])
         created = checks.collection_dirs(before, checks.content_tree(folder))
@@ -434,10 +656,24 @@ class Rehearsal:
         receipt.unlink(missing_ok=True)     # ours: the next one must be from this build
         command = [str(Path(self.state["engine"], "Engine/Build/BatchFiles/Build.bat")), project.stem, "Win64", "Shipping",
                    f"-Project={project}", "-WaitMutex", "-NoHotReloadFromIDE", "-MaxParallelActions=4"]
-        code, _ = self.run(installer.batch(command), folder, dict(os.environ), 1800, "shipping")
+        compiler = installer.find_compiler(self.state["engine"])
+        requested = installer.compiler_pin(compiler)
+        if requested:
+            command.append(f"-CompilerVersion={requested}")
+        code, output = self.run(installer.batch(command), folder, dict(os.environ), 1800, "shipping")
         need([f"the Shipping build failed with code {code}, see logs/"] if code or not receipt.is_file() else [])
+        selected = set(installer.TOOLCHAIN.findall(output))
+        banned, minimum, *_ = installer.compiler_limits(self.state["engine"])
+        for version in selected:
+            reason = installer.msvc_exclusion(installer._version(version), banned, minimum)
+            if reason or (requested and requested != version):
+                raise Failed(f"Shipping selected MSVC {version}, {reason or 'expected ' + requested}")
+        if not selected and (not re.search(r"(?im)^\s*Target is up to date\.?\s*$", output)
+                             or re.search(r"(?im)^\s*(?:\[.*?\]\s*)?Compile\b", output)):
+            raise Failed("Shipping did not confirm the toolchain or an up-to-date target")
+        self.notes.append("Shipping MSVC " + (", ".join(sorted(selected)) or "target up to date, compiler unverified"))
         # A later build writes over the receipt, so each one is kept.
-        shutil.copyfile(receipt, self.root / "logs" / f"{self.step}-{self.commands:02}-receipt.target")
+        shutil.copyfile(receipt, self.root / "logs" / f"{self.log_prefix or self.step}-{self.commands:02}-receipt.target")
         return load(receipt)
 
     def verified(self, **more):
@@ -535,8 +771,13 @@ class Rehearsal:
 
     def step_bp_install(self):
         self.new_project("bp", "TP_BlankBP", "AGENTS.md")
-        self.pw(self.state["wheel"], "bp", "install", "--modules", "both", "--engine", self.state["engine"],
-                status="installed", modules="both")
+        options = self.blueprint_engine_args()
+        result = self.pw(self.state["wheel"], "bp", "install", "--modules", "both", *options,
+                         status="installed", modules="both")
+        if Path(result["engine"]["path"]).resolve() != Path(self.state["engine"]).resolve():
+            raise Failed("The Blueprint installation selected another engine")
+        if not options and result["engine"]["found"] == "--engine":
+            raise Failed("The Blueprint installation did not exercise automatic discovery")
         self.check_installed("bp", self.state["wheel"], "both")
         self.launch("bp", "Both")
 
@@ -562,8 +803,23 @@ class Rehearsal:
         self.check_installed("bp", self.state["wheel"], "reader")
         code, out = self.installed_pw("bp", "powershell", "clip", "list", "--json")
         need([] if code == 0 and CLIP in out else [f"the reader does not list the saved clip (exit code {code})"])
-        code, _ = self.installed_pw("bp", "powershell", "clip", "show", CLIP)
-        need([] if code == 0 else [f"the reader does not open the saved clip (exit code {code})"])
+
+        def read_clip(action, *options):
+            code, out = self.installed_pw("bp", "powershell", "clip", action, CLIP, *options, "--json")
+            reply = answered(out)
+            if code or not reply or reply.get("id") != CLIP:
+                raise Failed(f"clip {action} did not return the schema-1 fixture (exit code {code})")
+            return reply
+
+        shown = read_clip("show")
+        if shown.get("map") != "Gate" or shown.get("tracks", {}).get("contacts") != 1:
+            raise Failed("The schema-1 clip should contain one contact on Gate")
+        rows = read_clip("read", "--from", "0s", "--to", "2s", "--tracks", "contacts").get("rows", [])
+        if len(rows) != 1 or any(rows[0].get(k) != v for k, v in {"event": "hit", "track": "contacts", "t": 1}.items()):
+            raise Failed("The schema-1 contact should be a hit at 1 s")
+        keys = [r.get("status") for r in read_clip("coverage").get("rows", []) if r.get("track") == "keys"]
+        if keys != ["excluded"]:
+            raise Failed("The schema-1 fixture must report keys as excluded")
         code, _ = self.installed_pw("bp", "powershell", "doctor")
         need([] if code == 2 else [f"the reader knows a live command: `pw doctor` ended with code {code}"])
         self.launch("bp", "removed")
@@ -679,6 +935,9 @@ def verdict(problems, passed):
 def parser():
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = top.add_subparsers(dest="command", required=True)
+    freeze = sub.add_parser("freeze", help="admit and pin qualification inputs without building")
+    for name in ("destination", "wheel", "earlier", "source", "engine"):
+        freeze.add_argument("--" + name, required=True)
     run = sub.add_parser("run", help="run steps", epilog="Steps: " + ", ".join([*STEPS, *EXTRA]))
     run.add_argument("steps", nargs="*", metavar="STEP")
     for name in ("wheel", "earlier", "engine"):
@@ -722,20 +981,37 @@ def main(argv=None, make=Rehearsal):
         if args.command == "shipping":
             return verdict(cooked(args.project, args.receipt, args.stage), "no PawnWire or adapter in the packaged game")
         rehearsal = make(args.destination)
+        if args.command == "freeze":
+            rehearsal.configure(args.wheel, args.earlier, args.engine, freeze=args.source)
+            print("Inputs frozen. Compiler selection and runtime behavior still need verification.")
+            print(rehearsal.listing()[0])
+            return PASSED
         if args.command == "run":
             if unknown := [s for s in args.steps if s not in {**STEPS, **EXTRA}]:
                 raise ValueError(f"no step {', '.join(unknown)}. Steps: {', '.join([*STEPS, *EXTRA])}")
-            rehearsal.configure(args.wheel, args.earlier, args.engine)
-            names = args.steps or [n for n in STEPS if rehearsal.state["steps"].get(n, {}).get("status") != "passed"]
-            codes = [rehearsal.take(name) for name in names]
-            print("\n" + rehearsal.listing()[0])
+            with rehearsal.exclusive_run():
+                rehearsal.configure(args.wheel, args.earlier, args.engine)
+                names = args.steps or [n for n in STEPS if rehearsal.state["steps"].get(n, {}).get("status") != "passed"]
+                codes = []
+                for name in names:
+                    codes.append(rehearsal.take(name))
+                    if "freeze" in rehearsal.state and codes[-1] != PASSED:
+                        break
+            rows, overall = rehearsal.listing()
+            print("\n" + rows)
+            if not args.steps and "freeze" in rehearsal.state:
+                return overall
             return FAILED if FAILED in codes else OPEN if OPEN in codes else PASSED
         if rehearsal.state is None:
             raise ValueError(f"no rehearsal in {rehearsal.root}")
         if args.command == "list":
+            if "freeze" in rehearsal.state or (rehearsal.root / "freeze.json").exists():
+                rehearsal.verify_checkpoint()
             rows, code = rehearsal.listing()
             print(rows)
             return code
+        if "freeze" in rehearsal.state or (rehearsal.root / "freeze.json").exists():
+            raise ValueError("use a separate verified copy for manual commands to protect frozen evidence")
         words = args.words[1:] if args.words[:1] == ["--"] else args.words
         folder = rehearsal.project(args.project)
         if args.command == "editor":
@@ -747,7 +1023,7 @@ def main(argv=None, make=Rehearsal):
         if not script.is_file():
             raise ValueError(f"PawnWire is not installed in {folder}")
         return subprocess.run([sys.executable, str(script), *words], cwd=folder, env=rehearsal.command_env()).returncode
-    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as error:
+    except (Open, Failed, installer.Refusal, subprocess.SubprocessError, ValueError, OSError, KeyError, zipfile.BadZipFile) as error:
         print(f"Cannot run: {error}", file=sys.stderr)
         return 2
 

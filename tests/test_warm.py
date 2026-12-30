@@ -1,5 +1,6 @@
 # Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 """One checkout holds the test editor. These use real processes, but no Unreal."""
+import json
 import os
 import shutil
 import subprocess
@@ -13,6 +14,103 @@ from unittest import mock
 from tests import warm
 
 POWERSHELL = shutil.which("powershell.exe")
+
+
+class MapChangeTest(unittest.TestCase):
+    def test_local_failure_is_visible_and_only_reads_retry(self):
+        with mock.patch.object(warm, "connect") as connect, mock.patch.object(time, "sleep"):
+            call = connect.return_value.__enter__.return_value
+            call.side_effect = [{"status": "stopped"}, {"status": "ok"}, {"status": "load_failed"},
+                                OSError(), {"status": "stopped"}, {"status": "ok"}, {"status": "playing"},
+                                dict(status="ok", world="new", pawn="Hero")]
+            with self.assertRaisesRegex(RuntimeError, "load_failed"):
+                warm.local_start(7, None, "/Game/Variant_Combat/Lvl_Combat")
+            warm.local_start(7, None)
+            call.side_effect = [{"status": "stopped"}, OSError("lost reply")]
+            with self.assertRaisesRegex(OSError, "lost reply"):
+                warm.local_start(7, None)
+
+    def test_local_reset_rejects_unknown_level_stale_world_and_refused_stop(self):
+        with mock.patch.object(warm, "local_pid", 7), mock.patch.object(warm, "connect") as connect, \
+                mock.patch.object(warm, "local_start") as restart:
+            with self.assertRaises(ValueError):
+                warm.reset(7, "old", "/Game/Other")
+            connect.assert_not_called()
+            call = connect.return_value.__enter__.return_value
+            call.side_effect = [{"status": "playing"}, {"world": "new"}]
+            with self.assertRaisesRegex(RuntimeError, "world changed"):
+                warm.reset(7, "old")
+            call.side_effect = [{"status": "playing"}, {"world": "old"}, {"status": "denied"}]
+            with self.assertRaisesRegex(RuntimeError, "denied"):
+                warm.reset(7, "old")
+            restart.assert_not_called()
+
+    def test_local_stop_keeps_pipe_for_collection_before_start(self):
+        with mock.patch.object(warm, "local_pid", 7), mock.patch.object(warm, "connect") as connect, \
+                mock.patch.object(warm, "local_start") as restart:
+            pipe = connect.return_value
+            call = pipe.__enter__.return_value
+            call.side_effect = [{"world": "old"}, {"status": "ok"}, {"status": "world_ended"}]
+            restart.side_effect = lambda *_: pipe.__exit__.assert_called_once()
+            with warm.session(7) as send:
+                send("fixture", command="done")
+                self.assertEqual(send("collect")["status"], "world_ended")
+                restart.assert_not_called()
+            self.assertEqual(call.call_args_list[1], mock.call("fixture", command="access_warm_stop"))
+            restart.assert_called_once_with(7, "old")
+
+    def test_local_ready_requires_new_pawn_and_expected_map(self):
+        with mock.patch.object(warm, "connect") as connect, mock.patch.object(time, "sleep"):
+            call = connect.return_value.__enter__.return_value
+            for level in ("UEDPIE_0_Lvl_ThirdPerson", "Wrong"):
+                row = dict(status="ok", world="new", pawn="Hero", map=level)
+                call.side_effect = [{"status": "pending"}, {"status": "stopped"}, {"status": "ok"},
+                                    {"status": "playing"}, dict(row, world="old"),
+                                    {"status": "playing"}, dict(row, pawn=None), {"status": "playing"}, row]
+                if level == "Wrong":
+                    with self.assertRaisesRegex(RuntimeError, "wrong PIE level"):
+                        warm.local_start(7, "old", "/Game/ThirdPerson/Lvl_ThirdPerson")
+                else:
+                    warm.local_start(7, "old", "/Game/ThirdPerson/Lvl_ThirdPerson")
+                    self.assertEqual(call.call_count, 9)
+
+    def test_scene_requires_matching_readback_only_when_scripting_absent(self):
+        level = "/Game/Map"
+        missing = RuntimeError("Toolset 'editor_toolset.toolsets.python_scripting.PythonScriptingTools' not found")
+        with mock.patch("tests.art_recheck_live.Stock") as factory:
+            stock = factory.return_value
+            stock.tool.side_effect = [missing, None, level]
+            self.assertIs(warm.stop(level), stock)
+            scene = "editor_toolset.toolsets.scene.SceneTools"
+            stock.tool.assert_has_calls([mock.call(scene, "load_level", level_path=level),
+                                         mock.call(scene, "get_current_level")])
+            stock.tool.side_effect = [missing, None, "/Game/Old"]
+            with self.assertRaisesRegex(SystemExit, "level not loaded"):
+                warm.stop(level)
+            stock.begin_play.assert_called_once()
+            stock.tool.side_effect = RuntimeError("access denied")
+            with self.assertRaisesRegex(RuntimeError, "access denied"):
+                warm.stop(level)
+            self.assertEqual(stock.tool.call_count, 7)
+
+
+class MatchSelectionTest(unittest.TestCase):
+    def test_refuse_before_editor_access(self):
+        from tests import match_live
+        self.assertEqual(match_live.selected([]), match_live.CHECKS)
+        self.assertEqual(match_live.selected(["new_mapping"]), [match_live.new_mapping])
+        for suffix in ("", "typo", "new_mapping,typo", "new_mapping,"):
+            args = ["warm", "--open", "--engine", "UE", "--project", "host", "pie", "match_live:" + suffix]
+            with self.subTest(suffix=suffix), mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stderr"), \
+                    mock.patch.object(warm.live, "session"), mock.patch.object(warm, "launch") as launch, \
+                    mock.patch.object(match_live, "command") as command:
+                with self.assertRaises(SystemExit) as error:
+                    warm.main()
+                self.assertEqual(error.exception.code, 2)
+                launch.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "Unknown match_live"):
+                    match_live.verify(0, suffix.split(","))
+                command.assert_not_called()
 
 
 @unittest.skipUnless(POWERSHELL, "needs Windows")
@@ -58,7 +156,60 @@ class EditorOwnerTest(unittest.TestCase):
             for flag in (False, True):
                 with mock.patch.object(Path, "read_text", return_value="Ready PID=123"):
                     self.assertEqual(warm.launch("engine", "host", True, no_setup=flag), 123)
-                self.assertEqual("-NoSetup" in launch.call_args.args[0], flag)
+                argv = launch.call_args.args[0]
+                self.assertEqual("-NoSetup" in argv, flag)
+                self.assertEqual(argv[argv.index("-PythonExe") + 1], sys.executable)
+
+    def test_isolated_worker_keeps_the_interpreter_and_caches(self):
+        from tools.rehearsal import Rehearsal
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            local = root / "original"
+            for place in ("DerivedDataCache", "Zen/Data"):
+                (local / "UnrealEngine/Common" / place).mkdir(parents=True)
+            launcher = root / "manager"
+            launcher.mkdir()
+            (launcher / "py.exe").touch()
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local), "PATH": str(launcher)}):
+                before = dict(os.environ)
+                env = Rehearsal(root).command_env()
+                self.assertEqual(dict(os.environ), before)
+                self.assertEqual(env["LOCALAPPDATA"], str(root / "Local"))
+                self.assertEqual(env["UV_PYTHON"], sys.executable)
+                self.assertNotIn(str(launcher), env["PATH"].split(os.pathsep))
+                for name, place in (("UE-LocalDataCachePath", "DerivedDataCache"), ("UE-ZenDataPath", "Zen/Data")):
+                    self.assertEqual(env[name], before.get(name.upper(), str(local / "UnrealEngine/Common" / place)))
+
+    def test_readiness_uses_pinned_python_without_a_launcher(self):
+        from tools.rehearsal import Rehearsal
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for folder in ("tools", "cli", "Local"):
+                (root / folder).mkdir()
+            shutil.copy(warm.ROOT / "tools/Test-PIE.ps1", root / "tools")
+            shutil.copy(warm.ROOT / "tools/Get-EngineAssociation.ps1", root / "tools")
+            (root / "Engine/Build").mkdir(parents=True)
+            (root / "Engine/Build/Build.version").write_text('{"MajorVersion":5,"MinorVersion":8,"PatchVersion":4}')
+            (root / "WireTest.uproject").write_text('{"EngineAssociation":"5.8"}')
+            (root / "pw.cmd").write_text("@echo unexpected>launcher-called.txt\nexit /b 1\n")
+            (root / "cli/pw.py").write_text("""import json, os, sys
+with open('calls.txt', 'a') as out:
+    print(json.dumps([sys.executable, os.environ['LOCALAPPDATA'], sys.argv[3]]), file=out)
+print(json.dumps(dict(readiness='ready', pid=123, benchmark_remaining_s=60)))
+""")
+            env = Rehearsal(root).command_env()
+            script = """
+function Start-Process { [pscustomobject]@{ Id=123; HasExited=$false } }
+& ./tools/Test-PIE.ps1 -EngineRoot . -HostRoot . -Benchmark -PythonExe $env:UV_PYTHON
+"""
+            run = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                                 cwd=root, env=env, capture_output=True, timeout=30)
+            self.assertIn(b"Ready PID=123", run.stdout, run.stderr)
+            self.assertFalse((root / "launcher-called.txt").exists())
+            calls = [json.loads(line) for line in (root / "calls.txt").read_text().splitlines()]
+            self.assertEqual({c[2] for c in calls}, {"describe", "doctor"})
+            for exe, local, _ in calls:
+                self.assertEqual((exe, local), (sys.executable, str(root / "Local")))
 
     def test_take_cannot_run_tests_in_the_other_editor(self):
         for extra in (["surface_live"], ["--close", "surface_live"], ["--close", "--map", "A/B"]):

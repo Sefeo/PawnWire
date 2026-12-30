@@ -41,8 +41,7 @@ MODULES = {"both": ("PawnWire", "PawnWireRecorder", "PawnWireBridge"), "bridge":
 # Optional: a project still opens after someone deletes the plugin's folder. The platforms repeat the plugin's own list,
 # because the editor otherwise asks to update the project file at every start.
 ENTRY = {"Name": "PawnWire", "Enabled": True, "Optional": True, "SupportedTargetPlatforms": ["Win64"], "TargetAllowList": ["Editor"]}
-ENGINE = (5, 9)
-TESTED = "5.9.0"
+TESTED_ENGINES = {(5, 7): "5.7.4", (5, 8): "5.8.4", (5, 9): "5.9.0"}
 RENAME_TRIES = 20               # a quarter of a second apart
 SPACE = 4 << 30                 # bytes free before a source build, which left 3.2 GB in a new Blueprint project
 BUILD_LIMIT_S = 3600
@@ -302,7 +301,11 @@ def engine_version(engine):
     """(5, 9, 0) from the engine's own file, or None when this is no engine that can build."""
     try:
         data = json.loads((engine / "Engine/Build/Build.version").read_text(encoding="utf-8-sig"))
-        version = tuple(int(data[k]) for k in ("MajorVersion", "MinorVersion", "PatchVersion"))
+        if not isinstance(data, dict):
+            return None
+        version = tuple(data.get(k) for k in ("MajorVersion", "MinorVersion", "PatchVersion"))
+        if any(type(v) is not int or v < 0 for v in version):
+            return None
     except (OSError, ValueError, KeyError):
         return None
     return version if (engine / "Engine/Build/BatchFiles/Build.bat").is_file() else None
@@ -315,38 +318,63 @@ def registered_engine(name):
         return Path(found), "registry"
     try:
         listed = Path(os.environ["ProgramData"], "Epic/UnrealEngineLauncher/LauncherInstalled.dat")
-        for row in json.loads(listed.read_text(encoding="utf-8-sig"))["InstallationList"]:
-            if row.get("AppName") == "UE_" + name:
-                return Path(row["InstallLocation"]), "Epic launcher"
+        data = json.loads(listed.read_text(encoding="utf-8-sig"))
+        rows = data.get("InstallationList") if isinstance(data, dict) else None
+        for row in rows if isinstance(rows, list) else ():
+            if isinstance(row, dict) and row.get("AppName") == "UE_" + name:
+                location = row.get("InstallLocation")
+                if isinstance(location, str) and location.strip():
+                    return Path(location), "Epic launcher"
     except (OSError, ValueError, KeyError):
         pass
     found = registry("HKEY_CURRENT_USER", r"SOFTWARE\Epic Games\Unreal Engine\Builds", name)
     return (Path(found), "registered build") if found else (None, None)
 
 
+def engine_root(path):
+    root = Path(os.path.abspath(path))
+    if root.name.lower() == "engine" and not (root / "Engine").is_dir():
+        return root.parent
+    return root
+
+
 def find_engine(project, association, given=None):
-    wanted = ".".join(map(str, ENGINE))
+    wanted = " or ".join(f"{major}.{minor}" for major, minor in sorted(TESTED_ENGINES))
     numbered = re.fullmatch(r"(\d+)\.(\d+)", association)
-    if numbered and tuple(map(int, numbered.groups())) != ENGINE:
+    requested = tuple(map(int, numbered.groups())) if numbered else None
+    if requested and requested not in TESTED_ENGINES:
         raise Refusal("engine_version", f"This project uses Unreal Engine {association}. PawnWire needs {wanted}.")
-    if given:
-        engine, how = Path(os.path.abspath(given)), "--engine"
-        if engine.name.lower() == "engine" and not (engine / "Engine").is_dir():
-            engine = engine.parent
+
+    # A number identifies a minor. A custom ID or enclosing tree identifies a specific build.
+    if given and requested:
+        engine, how = None, None
     elif association:
         engine, how = registered_engine(association)
-    else:       # a project inside an engine's own folder names none
-        engine, how = next(((p, "the folder above") for p in project.parents if engine_version(p)), (None, None))
+        if engine:
+            engine = engine_root(engine)
+    else:
+        engine = next((p for p in project.parents if engine_version(p)), None)
+        how = "the folder above"
+    if given:
+        explicit = engine_root(given)
+        if engine and engine.resolve() != explicit.resolve():
+            raise Refusal("engine_version", f"The project points to {engine}, but --engine points to {explicit}.")
+        how = "--engine"
+        if association and not requested and not engine:
+            how += f" (could not verify project ID {association})"
+        engine = explicit
+
     version = engine and engine_version(engine)
     if not version:
-        other = registered_engine(wanted)[0]
         raise Refusal("no_engine", (f"No Unreal Engine that can build in {engine}." if engine else
                       f"Cannot find the engine '{association}' that the project names." if association else
-                      "The project names no engine.") + " Give its folder with --engine PATH" +
-                      (f", such as --engine \"{other}\"." if other else "."))
-    if version[:2] != ENGINE:
-        raise Refusal("engine_version", f"{engine} is Unreal Engine {'.'.join(map(str, version))}. PawnWire needs {wanted}.")
-    return {"path": str(engine), "version": ".".join(map(str, version)), "found": how, "tested": TESTED}
+                      "The project names no engine.") + " Give its folder with --engine PATH.")
+    actual = ".".join(map(str, version))
+    if requested and requested != version[:2]:
+        raise Refusal("engine_version", f"The project uses Unreal Engine {association}, but {engine} is {actual}.")
+    if version[:2] not in TESTED_ENGINES:
+        raise Refusal("engine_version", f"{engine} is Unreal Engine {actual}. PawnWire needs {wanted}.")
+    return {"path": str(engine), "version": actual, "found": how, "tested": TESTED_ENGINES[version[:2]]}
 
 
 def _version(text):
@@ -387,20 +415,45 @@ def sdk_versions():
     return sorted(_version(p.parents[1].name) for p in kits.glob("Include/10.*/um/Windows.h"))
 
 
-def find_compiler(engine):
+def compiler_limits(engine):
     """What a build needs from Microsoft, judged by the limits this engine's own file sets."""
     try:
         limits = json.loads(Path(engine, "Engine/Config/Windows/Windows_SDK.json").read_text(encoding="utf-8-sig"))
-        banned = [tuple(map(_version, r.split("-"))) for r in limits["BannedVisualCppVersions"]]
+        banned = []
+        for span in limits["BannedVisualCppVersions"]:
+            low, high = span.split("-")
+            banned.append((_version(low), _version(high)))
         minimum, sdk_min, sdk_max = (_version(limits[k]) for k in ("MinimumVisualCppVersion", "MinVersion", "MaxVersion"))
-        wanted = limits["PreferredVisualCppVersions"][0].split("-")[0]
-    except (OSError, ValueError, KeyError, IndexError):
-        banned, minimum, sdk_min, sdk_max, wanted = [], (14, 38, 33130), (10, 0, 22621), (10, 9, 99999), "14.44"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return [], (14, 38, 33130), (10, 0, 22621), (10, 9, 99999), "14.44"
+    preferred = limits.get("PreferredVisualCppVersions")
+    wanted = ".".join(map(str, minimum))
+    if isinstance(preferred, list) and preferred and isinstance(preferred[0], str):
+        wanted = preferred[0].split("-")[0]
+    return banned, minimum, sdk_min, sdk_max, wanted
+
+
+def msvc_exclusion(version, banned, minimum):
+    if version < minimum:
+        return "below Unreal's minimum"
+    if any(low <= version <= high for low, high in banned):
+        return "excluded by Unreal"
+    # Older engine SDK lists can predate the UE 5.9 exclusion for MSVC 14.51.
+    if version[:2] == (14, 51):
+        return "excluded by PawnWire on all engine versions"
+    return None
+
+
+def find_compiler(engine):
+    banned, minimum, sdk_min, sdk_max, wanted = compiler_limits(engine)
     msvc, sdk = compiler_versions(), sdk_versions()
-    good = [v for v in msvc if v >= minimum and not any(low <= v <= high for low, high in banned)]
+    reasons = {v: reason for v in msvc if (reason := msvc_exclusion(v, banned, minimum))}
+    good = [v for v in msvc if v not in reasons]
     good_sdk = [v for v in sdk if sdk_min <= v <= sdk_max]
     text = lambda versions: [".".join(map(str, v)) for v in versions]
-    return {"msvc": text(good), "msvc_rejected": text(v for v in msvc if v not in good), "windows_sdk": text(good_sdk),
+    rejected = dict(zip(text(reasons), reasons.values()))
+    return {"msvc": text(good), "msvc_rejected": list(rejected), "msvc_exclusions": rejected,
+            "windows_sdk": text(good_sdk),
             "ok": bool(good and good_sdk), "wanted": wanted}
 
 
@@ -409,7 +462,8 @@ def check_compiler(found):
         return
     missing = []
     if not found["msvc"]:
-        rejected = f" ({', '.join(found['msvc_rejected'])} is installed, but this engine rejects it)" if found["msvc_rejected"] else ""
+        details = ", ".join(f"{v} {reason}" for v, reason in found["msvc_exclusions"].items())
+        rejected = f" ({details})" if details else ""
         missing.append(f"Microsoft's C++ compiler, MSVC {found['wanted']}{rejected}")
     if not found["windows_sdk"]:
         missing.append("the Windows 11 SDK")
@@ -1322,15 +1376,30 @@ def one_at_a_time(project):
         os.close(handle)
 
 
-def build_command(engine, project):
+def compiler_pin(compiler):
+    # Older UBT can prefer a locally installed compiler that PawnWire excludes.
+    # Leave a studio SDK and ordinary single-policy installations under UBT control.
+    if compiler and compiler.get("msvc_rejected") and compiler["msvc"] and not os.environ.get("UE_SDKS_ROOT"):
+        return max(compiler["msvc"], key=_version)
+    return None
+
+
+def build_command(engine, project, compiler=None):
     # The type finds a C++ project's own editor target, and Unreal's for a Blueprint project.
-    return [str(Path(engine, "Engine/Build/BatchFiles/Build.bat")), "-TargetType=Editor", "Win64", "Development",
-            f"-Project={project}", "-WaitMutex", "-NoHotReloadFromIDE"]
+    command = [str(Path(engine, "Engine/Build/BatchFiles/Build.bat")), "-TargetType=Editor", "Win64", "Development",
+               f"-Project={project}", "-WaitMutex", "-NoHotReloadFromIDE"]
+    if version := compiler_pin(compiler):
+        command.append(f"-CompilerVersion={version}")
+    return command
+
+
+TOOLCHAIN = re.compile(r"\bUsing .+? (14\.\d+\.\d+)(?:\.\d+)? toolchain\b")
 
 
 def build(command, log, say):
     """Compile the project's editor with the plugin in it. The whole output goes to `log`."""
     errors, stopped, waiting = [], [], []
+    selected = set()
     heard = threading.Event()
 
     def watch():
@@ -1365,6 +1434,9 @@ def build(command, log, say):
                 heard.set()
                 out.write(raw)
                 line = raw.decode("utf-8", "replace").strip()
+                choice = TOOLCHAIN.search(line)
+                if choice:
+                    selected.add(choice[1])
                 if re.match(r"\[\d+/\d+\]", line):
                     say("  " + line)
                 elif "waiting for existing script" in line and not waiting:       # the lock of Build.bat itself
@@ -1381,8 +1453,20 @@ def build(command, log, say):
             limit.cancel()
     if stopped:
         raise BuildFailed(f"The build did not end within {BUILD_LIMIT_S // 60} minutes and was stopped.")
+    if Path(command[0]).name.lower() == "build.bat":
+        # Build.bat lives under Engine/Build/BatchFiles. Check studio SDK overrides too.
+        banned, minimum, *_ = compiler_limits(Path(command[0]).resolve().parents[3])
+        requested = next((a.split("=", 1)[1] for a in command if a.startswith("-CompilerVersion=")), None)
+        for version in sorted(selected):
+            if reason := msvc_exclusion(_version(version), banned, minimum):
+                raise BuildFailed(f"Unreal selected MSVC {version}, {reason}. Choose a compatible compiler and rebuild.")
+            if requested and version != requested:
+                raise BuildFailed(f"Unreal selected MSVC {version} despite requesting {requested}. Check the build configuration.")
+        if not selected and not code:
+            say("Unreal did not report an MSVC toolchain. Compiler selection is unverified.")
     if code:
         raise build_error(errors, code, next(a[9:] for a in command if a.startswith("-Project=")))
+    return sorted(selected)
 
 
 def build_error(errors, code, project):
@@ -1405,12 +1489,19 @@ def build_error(errors, code, project):
 
 
 def check_build(folder, modules):
+    binaries = folder / PLUGIN / "Binaries/Win64"
     try:
-        built = json.loads((folder / PLUGIN / "Binaries/Win64/UnrealEditor.modules").read_text(encoding="utf-8-sig"))["Modules"]
-    except (OSError, ValueError, KeyError):
-        built = {}
-    if set(built) != set(MODULES[modules]):
-        raise BuildFailed(f"The build ended without an error, but it made {sorted(built) or 'no PawnWire files'}.")
+        receipt = json.loads((binaries / "UnrealEditor.modules").read_text(encoding="utf-8-sig"))
+        built = receipt.get("Modules") if isinstance(receipt, dict) else None
+    except (OSError, ValueError):
+        built = None
+    if not isinstance(built, dict) or set(built) != set(MODULES[modules]):
+        names = sorted(built) if isinstance(built, dict) else []
+        raise BuildFailed(f"The build ended without an error, but it made {names or 'no PawnWire files'}.")
+    for module, filename in built.items():
+        expected = binaries / f"UnrealEditor-{module}.dll"
+        if filename != expected.name or not expected.is_file() or not expected.stat().st_size:
+            raise BuildFailed(f"The editor build has a missing or unexpected DLL for {module}: {filename!r}.")
 
 
 def plain_folder():
@@ -1422,7 +1513,7 @@ def plain_folder():
                   "Set TEMP to one and try again.")
 
 
-def build_elsewhere(folder, engine, association, manifest, log, say):
+def build_elsewhere(folder, engine, association, manifest, log, say, compiler):
     """Compile the installed plugins in a project of their own on a plain path, and copy their binaries back."""
     work = Path(tempfile.mkdtemp(prefix="pawnwire-build-", dir=plain_folder()))
     try:
@@ -1432,22 +1523,23 @@ def build_elsewhere(folder, engine, association, manifest, log, say):
         project = work / "PawnWireBuild.uproject"
         entry = {k: v for k, v in ENTRY.items() if k != "Optional"}
         project.write_text(json.dumps({"FileVersion": 3, "EngineAssociation": association, "Plugins": [entry]}), encoding="utf-8")
-        build(build_command(engine, project), log, say)
+        compiler["selected_msvc"] = build(build_command(engine, project, compiler), log, say)
         check_build(work, manifest["modules"])
         for name in plugins:
             if (work / name / "Binaries").is_dir():
                 put_build(work / name, folder / name)
+        check_build(folder, manifest["modules"])
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def builder(folder, project, engine, association, manifest, log, say):
+def builder(folder, project, engine, association, manifest, log, say, compiler):
     """The function that compiles what was just written."""
     if manifest["copied"]:
-        return lambda: build_elsewhere(folder, engine, association, manifest, log, say)
+        return lambda: build_elsewhere(folder, engine, association, manifest, log, say, compiler)
 
     def compile_here():
-        build(build_command(engine, project), log, say)
+        compiler["selected_msvc"] = build(build_command(engine, project, compiler), log, say)
         check_build(folder, manifest["modules"])
     return compile_here
 
@@ -1760,6 +1852,10 @@ def check_machine(project, args, problems, source, copied, association, editor, 
             f"The path {folder} has letters outside A-Z. Unreal's compiler may not be able to build there. If the build "
             "fails, everything is taken back." + ("" if (folder / "Source").exists() else
                                                   " --build-elsewhere builds in a temporary folder instead.")]
+    if engine and engine["version"] != engine["tested"]:
+        problems.answer.setdefault("warnings", []).append(
+            f"Unreal Engine {engine['version']} is an untested patch. PawnWire was tested with {engine['tested']}. "
+            "Verify Play and recording in your project.")
     return engine
 
 
@@ -1770,10 +1866,10 @@ def manifest_for(problems, engine, modules, choice, skills, change, files, examp
             "files": files}
 
 
-def planned_command(engine, project, copied):
+def planned_command(engine, project, copied, compiler=None):
     if not engine:
         return None
-    return build_command(engine["path"], "<temporary folder>/PawnWireBuild.uproject" if copied else project)
+    return build_command(engine["path"], "<temporary folder>/PawnWireBuild.uproject" if copied else project, compiler)
 
 
 def build_log(temp):
@@ -1847,7 +1943,7 @@ def install_into(project, args, problems, say):
     temp = Path(tempfile.mkdtemp(prefix="pawnwire-install-"))
     try:
         files = stage(temp / "tree", args.modules, skills, args.example if source else None)
-        command = planned_command(engine, project, copied)
+        command = planned_command(engine, project, copied, answer.get("compiler"))
         if args.example and args.modules in ("both", "bridge") and example_files(args.example):    # a case needs live tools
             answer["case"] = case_command(args.example)
         if args.dry_run:
@@ -1866,7 +1962,7 @@ def install_into(project, args, problems, say):
         compile = None
         if command:
             say("Building PawnWire with your project. This usually takes 2 to 5 minutes.")
-            compile = builder(folder, project, engine["path"], association, manifest, log, say)
+            compile = builder(folder, project, engine["path"], association, manifest, log, say, answer["compiler"])
         plan = lambda text: planned_entry(project, text, None, source, not copied)
         adapters = needing_pawnwire(folder, project)
         try:
@@ -1966,7 +2062,7 @@ def update_in(project, args, problems, say):
         stale = copied and adapter_version(folder / PLUGIN) != adapter_version(temp / "tree" / PLUGIN)
         answer["adapters"] = [n for n in needing if (folder / n / "Source").is_dir()] if stale else []
         answer["copied"] = copied
-        command = planned_command(engine, project, copied)
+        command = planned_command(engine, project, copied, answer.get("compiler"))
         if args.dry_run:
             if was_source and not source:
                 answer["build_folders"] = build_folders(folder, project, old)
@@ -1981,7 +2077,7 @@ def update_in(project, args, problems, say):
         compile = None
         if command:
             say("Building the new version with your project. This usually takes 2 to 5 minutes.")
-            compile = builder(folder, project, engine["path"], association, manifest, log, say)
+            compile = builder(folder, project, engine["path"], association, manifest, log, say, answer["compiler"])
         try:
             answer["kept"]["in"] = apply_update(temp / "tree", folder, project, old, manifest, plan, compile, hold, kept)
         except (OSError, BuildFailed, Refusal, subprocess.SubprocessError) as error:
@@ -1994,6 +2090,26 @@ def update_in(project, args, problems, say):
         shutil.rmtree(temp, ignore_errors=True)
 
 
+def editor_outputs(modules):
+    base = f"{PLUGIN}/Binaries/Win64"
+    return [f"{base}/UnrealEditor.modules", *(f"{base}/UnrealEditor-{m}.dll" for m in MODULES[modules])]
+
+
+def invalidate_retarget(folder, outputs, version):
+    """After journaling, require new outputs when the previous engine is different or unknown."""
+    try:
+        if json.loads((folder / LOCAL).read_text(encoding="utf-8"))["engine"] == version:
+            return
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    # The copied build also takes its inputs from this tree. Never follow a
+    # linked directory or clear unrelated binaries in either build mode.
+    for name in outputs:
+        if through_link(folder, name):
+            raise BuildFailed(f"Cannot refresh linked PawnWire output: {name}")
+        (folder / name).unlink(missing_ok=True)
+
+
 def rebuild_in(project, args, problems, say):
     """`update` from the installed command line: it builds the source that is in the project, as after a Git clone."""
     folder, answer = project.parent, problems.answer
@@ -2004,12 +2120,17 @@ def rebuild_in(project, args, problems, say):
         raise Refusal("not_a_bundle", "This is the command line installed in the project. It can only build what is "
                       "installed again. Another module choice or a new version needs the release wheel or a "
                       "checkout: run pw update from there.")
+    outputs = editor_outputs(modules)
+    for name in outputs:
+        if through_link(folder, name):
+            raise Refusal("folder_not_ours", f"Cannot rebuild through a link at {name} or its parent. "
+                          "Use a project copy with local PawnWire binaries.")
     binaries = [n for n in [f"{PLUGIN}/Binaries", *built_folders(folder, project)] if (folder / n).is_dir()]
     association = read_project(project)[2]
     engine = check_machine(project, args, problems, True, copied, association, True, size_of(folder, binaries))
     if problems.found and not args.dry_run:
         return problems.refused()
-    command = planned_command(engine, project, copied)
+    command = planned_command(engine, project, copied, answer.get("compiler"))
     if args.dry_run:
         answer.update(build=command)
         return problems.refused() if problems.found else {**answer, "status": "planned"}
@@ -2030,7 +2151,8 @@ def rebuild_in(project, args, problems, say):
         set_aside(folder, work, [LOCAL] if local else [], binaries,
                   {"in_place": True, "written": manifest["written"], "new": [] if local else [LOCAL], "folders": [],
                    "saved": binaries, "adapters": [], "absent": absent})
-        builder(folder, project, engine["path"], association, manifest, log, say)()
+        invalidate_retarget(folder, outputs, engine["version"])
+        builder(folder, project, engine["path"], association, manifest, log, say, answer["compiler"])()
         manifest["outputs"] = [n for n in manifest["outputs"] if (folder / n).is_dir()]
         write_local(folder, manifest)
         finish(folder)
@@ -2162,10 +2284,12 @@ def text(answer):
     if previous := answer.get("previous"):
         lines.append(f"Replaces version {previous['version']}, modules: {previous['modules']}.")
     if engine := answer.get("engine"):
-        note = "" if engine["version"] == engine["tested"] else f". PawnWire was tested with {engine['tested']}"
+        note = f". PawnWire was tested with {engine['tested']}"
         lines.append(f"Engine: {engine['version']} in {engine['path']} (from {engine['found']}){note}")
     if found := answer.get("compiler"):
         lines.append(f"Compiler: MSVC {', '.join(found['msvc']) or 'missing'}. Windows SDK: {', '.join(found['windows_sdk']) or 'missing'}")
+        for version, reason in found.get("msvc_exclusions", {}).items():
+            lines.append(f"MSVC {version} is {reason}.")
     if "skills" in answer:
         skills = answer["skills"]
         lines.append(f"Agent guides: {', '.join(skills['folders']) or 'not copied'} ({skills['why']})")

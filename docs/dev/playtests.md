@@ -2,13 +2,25 @@
 
 For agents that test PawnWire itself. **Open one editor, keep it open and run everything in it.** On the development machine a new editor takes about 30 seconds, plus the build. Restarting Play in an open one takes 2–3 seconds and gives the next test a clean level.
 
+Use a separate project folder per engine minor. Keep the project, editor executable and build root together when switching. Group [affected checks](../../tests/README.md#testing-across-engine-versions) in one invocation, for example `py -3 -m tests.warm surface_live pose_live`. A named match group such as `match_live:new_mapping` must be spelled exactly. Bare `match_live` runs every match check.
+
 ## The loop
 
-1. **Create the project once** and keep it for the whole job. `-Full` adds Epic's car and combat maps, the example adapters and the engine's MCP server.
+1. **Create the project once** and keep it for the whole job. `-Full` adds Epic's car and combat maps and example adapters. Add `-WithMCP` for stock comparisons. For compatibility, `-Full` enables both stock tools automatically when present. Pass `-WithMCP:$false` for a host without the optional server.
 
 ```powershell
-./tools/New-TestHost.ps1 -EngineRoot 'E:\Unreal Engine\UE_5.9' -Destination "$HOME\Documents\PWTest" -Full
+./tools/New-TestHost.ps1 -EngineRoot 'E:\Unreal Engine\UE_5.9' -Destination "$HOME\Documents\PWTest" -Full -WithMCP
 ```
+
+When compiler selection needs a pin, build first with `./tools/Build-TestHost.ps1 -EngineRoot $engine -HostRoot $hostRoot -CompilerVersion 14.50.35732` (example for a verified 5.8.4 installation). Check the actual toolchain line, exclude MSVC 14.51 and omit `-Build` or `--build` when opening the host. Use the compiler version from the build log, which can differ from the folder name.
+
+For 5.7, use `-WithMCP:$false` and the local resets below. The 5.7 warm host disables Chromium with `-nocef` so its cache locks cannot prevent the menu privacy scan. This session does not test embedded browsers. Run `py -3 -m tests.warm ensure_live scenario_live` on the 5.7 Both host with fault tests and setup enabled. Use `match_live:new_mapping,mapping_priority,kill_respawn_move` on both 5.7 and a newer control.
+
+The stock server uses `ModelContextProtocolEngine` settings on 5.8 and `ModelContextProtocol` on 5.9. Regenerate older disposable hosts if the listener is absent. Warm resets pass explicit Play options. If PythonScriptingTools is missing on 5.8, the runner uses SceneTools and verifies the current map before starting Play.
+
+With the server disabled, rebuild the host with the current fixtures. The warm launcher selects local resets at startup. The unattended host can restart the current level or load Third Person, Vehicle and Combat by their exact paths below. It waits for a different Play world and a pawn. A failed stock connection still fails the test. Checks that call editor Python directly need the stock scripting tool, including `match_live:setups,separate_process`, `peer_state_live:left_and_back`, Iris setup and `example_live`.
+
+To check recovery, run `py -3 -m tests.warm mesh_live surface_live` on Third Person. Require the wrong-map assertion, a passing surface check and a nonzero process exit. Load Combat for the healthy mesh check. On Third Person, run `warm_reset_live:stopped`, then `--map ThirdPerson/Lvl_ThirdPerson warm_reset_live:match`, then `--map ThirdPerson/Lvl_ThirdPerson warm_reset_live:external` through the same runner. This tests restarting from no Play world and returning from two seats to one externally started Play session.
 
 2. **Open the editor in the background before you need it,** then write your test while it starts. The command runs until the editor closes. Leave out `-Build` if the C++ has not changed.
 

@@ -4,9 +4,11 @@ When something goes wrong while you play in the editor, save what just happened 
 
 A clip is text: inputs, movement, warnings, nearby actors and more. It holds no video and no pictures.
 
+For offline analysis on another Windows PC, install [Reader](install.md#choices). It can inspect shared clips from UE 5.7, 5.8 and 5.9 without Unreal installed. Keep the copy private. Withdrawing access on the recording PC cannot revoke an independent copy.
+
 ## Your first clip
 
-You need PawnWire [installed](install.md) with the recorder, in Unreal Engine 5.9 on Windows.
+You need PawnWire [installed](install.md) with the recorder, in a [matching Unreal Editor](install.md#choosing-an-engine) on Windows.
 
 1. In the editor toolbar next to Play, open **PawnWire** and choose **Full**. History is **Off** until you choose, and the editor remembers your choice.
 2. Start Play and reproduce the bug. Click in the game view, then press **F9**. This saves the last 30 seconds.
@@ -95,7 +97,7 @@ If a save fails, the toolbar says why. In a checkout of this repository, [Inspec
 
 ## Limits
 
-- Editor Play only, Unreal Engine 5.9 on Windows. Not packaged games.
+- Record during Play in the Windows editor. Packaged games are excluded.
 - In single-player, movement, state and aim are sampled only for a walking Character. Of a car or another pawn, a clip holds keys, log warnings and, with **Full** history or **Record**, what your [adapters](adapters.md#record-state-in-clips) record. See [limits](limits.md#recording).
 - Multiplayer is recorded only in the editor's own multiplayer Play. See [multiplayer](multiplayer.md).
 - A picture of the bug is not kept, and there are no rolling thumbnails. Send a screenshot yourself if the look matters.

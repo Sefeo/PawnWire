@@ -536,6 +536,36 @@ class Offline(unittest.TestCase):
 
 
 class ReaderPackage(unittest.TestCase):
+    def test_build_comes_from_the_shared_clip_in_an_isolated_reader(self):
+        import subprocess
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy(clips.__file__, root)
+            key = "0123456789abcdef"
+            folder = root / "PawnWire/Clips" / key
+            shutil.copytree(Path(__file__).parent / "fixtures/Clips" / key, folder)
+            manifest = folder / "manifest.json"
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            command = [sys.executable, "-I", str(root / "clips.py"), "clip", "show", key, "--build", "--json"]
+
+            def show():
+                return subprocess.run(command, cwd=root, env=dict(os.environ, LOCALAPPDATA=tmp),
+                                      capture_output=True, text=True, timeout=15)
+
+            for minor in ("5.8.4", "5.9.0"):
+                data.update(project="Fixture", world="Test", engine=minor + "-123+++Synthetic",
+                            build="Development", revision="abc", plugin="fixture", sample_p95_us=1, sample_peak_us=2)
+                manifest.write_text(json.dumps(data), encoding="utf-8")
+                result = show()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                shown = json.loads(result.stdout)
+                for field in ("id", "engine", "build", "map"):
+                    self.assertEqual(shown[field], data[field])
+            (folder / "shared.json").unlink()
+            denied = show()
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("private", denied.stderr)
+
     def test_isolated_reader(self):
         import os
         import shutil

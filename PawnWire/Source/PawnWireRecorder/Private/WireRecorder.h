@@ -3,6 +3,7 @@
 #include "WireClip.h"
 #include "WireProbes.h"
 #include "Misc/OutputDevice.h"
+#include "Misc/EngineVersionComparison.h"
 #include "CaptureListener.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -100,6 +101,10 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     FDiagnostic Diagnostics[64];
     int32 NumDiagnostics = 0;
     std::atomic<int32> Overflow{0}, Ensures{0};
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+    SIZE_T LastEnsureCount=0;
+    void CountEnsures();
+#endif
     void Ensure(const ANSICHAR*,const ANSICHAR*,int32,const TCHAR*,const TCHAR*);
     void Script(const UObject* Context, const FFrame& Frame, const FBlueprintExceptionInfo& Info);
     void Drain();

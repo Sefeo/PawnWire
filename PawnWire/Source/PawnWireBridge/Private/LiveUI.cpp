@@ -36,6 +36,16 @@ namespace PawnWire
 {
 namespace
 {
+UObject* WidgetSource(const SWidget& Widget)
+{
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+    const auto Data=Widget.GetMetaData<FReflectionMetaData>();
+    return Data ? Data->SourceObject.Get() : nullptr;
+#else
+    return FReflectionMetaData::GetWidgetSourceObject(Widget);
+#endif
+}
+
 constexpr int32 Listed=128, Scanned=256;
 // A reply holds 65,536 bytes. The listed rows leave room for the rest of it.
 constexpr int32 RowBytes=56000;
@@ -90,7 +100,7 @@ void Text(const TSharedRef<SWidget>& W,FString& Out,int Depth)
 {
     if (Out.Len()>=80 || Depth>24 || !W->GetVisibility().IsVisible() || W->GetRenderOpacity()<=0) return;
     FString Own;
-    if (const auto* Block=Cast<UTextBlock>(FReflectionMetaData::GetWidgetSourceObject(*W)))
+    if (const auto* Block=Cast<UTextBlock>(WidgetSource(*W)))
         Own=Block->GetText().ToString();
     else if (W->GetType()==TEXT("STextBlock")) Own=StaticCastSharedRef<STextBlock>(W)->GetText().ToString();
     else if (W->GetType()==TEXT("SRichTextBlock")) Own=StaticCastSharedRef<SRichTextBlock>(W)->GetText().ToString();
@@ -144,6 +154,7 @@ FWidgetPath Under(const FVector2D& Point)
 struct FScan
 {
     TArray<FItem> Items;
+    TSharedPtr<SWidget> Layer;
     int32 Budget=4096;
     bool Truncated=false;
 
@@ -153,7 +164,7 @@ struct FScan
         if (--Budget<0 || Depth>64 || Items.Num()>=Scanned) { Truncated=true; return; }
         if (W->GetRenderOpacity()<=0) return;
         Enabled&=W->IsEnabled();
-        UObject* Source=FReflectionMetaData::GetWidgetSourceObject(*W);
+        UObject* Source=WidgetSource(*W);
         const FString Kind=KindOf(*W,Source);
         FSlateRect Inner=Clip;
         FString Area=Scroll;
@@ -199,11 +210,12 @@ struct FScan
     // False when the viewport has not been painted, as without rendering.
     bool Run(UGameViewportClient* V)
     {
-        if (!FSlateApplication::IsInitialized() || !V || !V->GetGameLayerManager()) return false;
-        const auto Root=V->GetGameLayerManager()->AsWidget();
-        const auto& Base=Root->GetCachedGeometry();
+        if (!FSlateApplication::IsInitialized()) return false;
+        Layer=GameLayerWidget(V);
+        if (!Layer) return false;
+        const auto& Base=Layer->GetCachedGeometry();
         if (Base.GetLocalSize().GetMin()<=0) return false;
-        Walk(Root,Base,Base.GetRenderBoundingRect(),true,FString(),nullptr,0);
+        Walk(Layer.ToSharedRef(),Base,Base.GetRenderBoundingRect(),true,FString(),nullptr,0);
         // Only a hit test tells whether something lies over a widget.
         for (auto& Item:Items)
             if (Item.Enabled && Item.Painted && !Item.Offscreen)
@@ -289,7 +301,7 @@ void Holds(const FItem& Item,const FObject& Row,bool Private)
     }
 }
 
-FObject Json(UGameViewportClient* V,const FItem& Item,bool Private)
+FObject Json(const FScan& Scan,const FItem& Item,bool Private)
 {
     auto Row=MakeShared<FJsonObject>();
     if (!Item.Id.IsEmpty()) Row->SetStringField(TEXT("id"),Item.Id);
@@ -305,7 +317,7 @@ FObject Json(UGameViewportClient* V,const FItem& Item,bool Private)
     else if (!Item.Painted) Row->SetBoolField(TEXT("not_painted"),true);
     else
     {
-        const auto& Base=V->GetGameLayerManager()->AsWidget()->GetCachedGeometry();
+        const auto& Base=Scan.Layer->GetCachedGeometry();
         const FVector2D Pos=Base.AbsoluteToLocal(Item.Point);
         Row->SetNumberField(TEXT("x"),FMath::RoundToInt(Pos.X));
         Row->SetNumberField(TEXT("y"),FMath::RoundToInt(Pos.Y));
@@ -335,7 +347,7 @@ bool InGame(UGameViewportClient* V,const TSharedPtr<SWidget>& W)
 // Why the UI cannot be touched now. Empty when it can. One place, for every action.
 FString Refuse(UGameViewportClient* V)
 {
-    if (!FSlateApplication::IsInitialized() || !V || !V->GetGameLayerManager() || !V->GetGameViewportWidget())
+    if (!FSlateApplication::IsInitialized() || !GameLayerWidget(V) || !V->GetGameViewportWidget())
         return TEXT("ui_unavailable");
     if (V->ViewportConsole && V->ViewportConsole->ConsoleActive()) return TEXT("private_input");
     auto& App=FSlateApplication::Get();
@@ -381,9 +393,10 @@ struct FPointerLoan
 // What lies under the pointer is checked last, right before anything is sent.
 FString Hit(UGameViewportClient* V,const FItem& Item,const FVector2D& Point,FWidgetPath& Path)
 {
-    const auto Root=V->GetGameLayerManager()->AsWidget();
+    const auto Root=GameLayerWidget(V);
+    if (!Root) return TEXT("ui_unavailable");
     Path=Under(Point);
-    if (!Path.IsValid() || !Path.ContainsWidget(&Root.Get())) return TEXT("outside_viewport");
+    if (!Path.IsValid() || !Path.ContainsWidget(Root.Get())) return TEXT("outside_viewport");
     if (!Path.ContainsWidget(Item.Widget.Get())) return TEXT("blocked_widget");
     for (int I=0; I<Path.Widgets.Num(); ++I)
         if (!Path.Widgets[I].Widget->IsEnabled()) return TEXT("disabled_widget");
@@ -457,7 +470,7 @@ FObject Resolve(FLiveUI& UI,UGameViewportClient* V,const FString& Target,const T
         FItem& Item=Scan.Items[I];
         Item.Id=FString::Printf(TEXT("u%lld"),++UI.Serial);
         UI.Widgets.Add(Item.Id,Item.Widget);
-        if (Matches.Num()<8) Matches.Add(MakeShared<FJsonValueObject>(Json(V,Item,Private)));
+        if (Matches.Num()<8) Matches.Add(MakeShared<FJsonValueObject>(Json(Scan,Item,Private)));
     }
     R->SetArrayField(TEXT("matches"),Matches);
     return R;
@@ -596,7 +609,7 @@ FObject FLiveUI::List(UGameViewportClient* V,bool Private)
             if (Item.Offscreen!=Offscreen) continue;
             if (Count==Listed) { Scan.Truncated=true; continue; }
             Item.Id=FString::Printf(TEXT("u%lld"),Serial+Scan.Items.Num());    // As long as any id given here.
-            const auto Row=Json(V,Item,Private);
+            const auto Row=Json(Scan,Item,Private);
             const int32 Size=Utf8Size(Row);
             if (Bytes+Size>RowBytes) { Scan.Truncated=true; continue; }
             Bytes+=Size;
@@ -701,12 +714,13 @@ FObject FLiveUI::Click(UGameViewportClient* V,APlayerController* PC,const FStrin
     FWidgetPath Path;
     if (const FString Reason=Hit(V,Item,Point,Path); !Reason.IsEmpty()) return Status(Reason);
     Widgets.Reset();
-    const auto Root=V->GetGameLayerManager()->AsWidget();
+    const auto Root=GameLayerWidget(V);
+    if (!Root) return Status(TEXT("ui_unavailable"));
     const auto Current=Item.Widget;
     TSet<FKey> Down{EKeys::LeftMouseButton}, Up;
     App.RoutePointerMoveEvent(Path,FPointerEvent(0,Point,App.GetCursorPos(),Up,EKeys::Invalid,0,{}),false);
     Path=Under(Point);
-    if (!Path.IsValid() || !Path.ContainsWidget(&Root.Get()) || !Path.ContainsWidget(Current.Get()) ||
+    if (!Path.IsValid() || !Path.ContainsWidget(Root.Get()) || !Path.ContainsWidget(Current.Get()) ||
         !Current->IsHovered() || !Current->IsEnabled() || App.HasAnyMouseCaptor()) return Status(TEXT("hover_changed"));
     const FReply Pressed=App.RoutePointerDownEvent(Path,FPointerEvent(0,Point,Point,Down,EKeys::LeftMouseButton,0,{}));
     const bool Press=Pressed.IsEventHandled();
@@ -764,6 +778,6 @@ FObject FLiveUI::Row(UGameViewportClient* V,const TWeakPtr<SWidget>& Widget,bool
     FScan Scan;
     if (!Pinned || !Scan.Run(V)) return {};
     const FItem* Item=Scan.Find(Pinned);
-    return Item ? Json(V,*Item,Private) : FObject();
+    return Item ? Json(Scan,*Item,Private) : FObject();
 }
 }

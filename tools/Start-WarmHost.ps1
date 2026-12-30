@@ -9,7 +9,8 @@ param(
     [switch]$Visible,
     [switch]$NoSetup,
     [ValidateRange(1,1440)][int]$Minutes = 120,
-    [ValidateRange(1,600)][int]$WaitSeconds = 60
+    [ValidateRange(1,600)][int]$WaitSeconds = 60,
+    [string]$PythonExe
 )
 $ErrorActionPreference = 'Stop'
 # One build or editor at a time on this machine. Windows frees the mutex if this process dies, so it cannot go stale.
@@ -20,7 +21,7 @@ if (!$free) { throw 'Another test editor is building or open. Wait until its cha
 try {
 if ($Build) { & "$PSScriptRoot/Build-TestHost.ps1" -EngineRoot $EngineRoot -HostRoot $HostRoot -Profile $Profile }
 $env:UE_SKIP_UBT_SDK_SETUP = '1'
-& "$PSScriptRoot/Test-PIE.ps1" -EngineRoot $EngineRoot -HostRoot $HostRoot -Benchmark -Faults -NoSetup:$NoSetup -Visible:$Visible -TimeoutSeconds ($Minutes*60) |
+& "$PSScriptRoot/Test-PIE.ps1" -EngineRoot $EngineRoot -HostRoot $HostRoot -PythonExe $PythonExe -Benchmark -Faults -NoSetup:$NoSetup -Visible:$Visible -TimeoutSeconds ($Minutes*60) |
     Tee-Object -Variable log
 # The editor ends with the shell that started it, so stay until it closes.
 Wait-Process -Id ([int][regex]::Match(($log -join "`n"),'Ready PID=(\d+)').Groups[1].Value)

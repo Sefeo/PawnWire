@@ -2,7 +2,7 @@
 #pragma once
 #include "PlayState.h"
 #include "Engine/GameViewportClient.h"
-#include "Slate/SGameLayerManager.h"
+#include "LiveGameLayer.h"
 #include "Widgets/SWindow.h"
 #include "Layout/Children.h"
 #include "Widgets/Text/STextBlock.h"
@@ -24,8 +24,8 @@ struct FLiveUI
     // Inspect only the game's Slate layer. Cursor state is unrelated to label visibility.
     static FObject Labels(UGameViewportClient* V)
     {
-        if (!V || !V->GetGameLayerManager()) return Status(TEXT("ui_unavailable"));
-        auto Root=V->GetGameLayerManager()->AsWidget();
+        const auto Root=GameLayerWidget(V);
+        if (!Root) return Status(TEXT("ui_unavailable"));
         const auto& Base=Root->GetCachedGeometry();
         if (Base.GetLocalSize().GetMin()<=0) return Status(TEXT("ui_unavailable"));
         FValues Labels;
@@ -57,7 +57,7 @@ struct FLiveUI
             auto* C=W->GetChildren();
             for (int I=0; C && Budget>=0 && I<C->Num(); ++I) Self(Self,C->GetChildAt(I),Depth+1,Visible);
         };
-        Scan(Scan,Root,0,Base.GetRenderBoundingRect());
+        Scan(Scan,Root.ToSharedRef(),0,Base.GetRenderBoundingRect());
         auto R=Status(TEXT("ok"));
         R->SetStringField(TEXT("coverage"),TEXT("game_layer_STextBlock_SRichTextBlock"));
         R->SetBoolField(TEXT("canvas_observed"),false);

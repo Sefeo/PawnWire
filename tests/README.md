@@ -11,6 +11,21 @@ Run from the repository root. For a focused edit, pick the caller below and add 
 
 These are ownership recommendations for the [build profiles](../docs/install.md#choices). Python mocks cannot verify binary exclusion, real input delivery or teardown.
 
+## Testing across engine versions
+
+Select by behavior and callers. Combine rows when a change crosses boundaries. During iteration use one prepared editor that exercises the changed path, starting with the oldest affected implementation or the one reproducing the bug. Pair a healthy case with a fault the change must detect.
+
+| Change | During iteration | Before accepting the combined revision |
+|---|---|---|
+| Prose or offline analysis with unchanged requests | Documentation checks or focused offline tests | No editor needed |
+| CLI requests or control flow | Replay replies and verify exact requests, then a real success and refusal | Repeat that interaction where engine behavior can differ |
+| Shared native logic | Native checks and one affected consumer | Build affected profiles on each affected minor. Exercise changed observable behavior there |
+| Input, PIE, replication, widgets, timing or rendering | Focused live pair on the changed path | Run the affected pairs on each affected minor, including middle versions |
+| Installer, build or module loading | Fake engines, failed preflight and rollback | Verify matching builds and affected install, loading and packaging paths |
+| Privacy, evidence, permissions, protocol or saved data | Check stale, denied, interrupted and incompatible cases | Check changed runtime guarantees per affected engine and relevant old/new clients or readers |
+
+Group outstanding checks by engine, profile, map and launch settings at integration. Record expected and completed cases, commands, revision, engine build, settings and results before the next run overwrites logs. Reuse a result only after checking all changes since its last actual pass, including callers, fixtures, toolchain and staged files. Unknown impact widens the checks. Missing, timed-out and skipped cases remain open. Keep initial engine qualification and [release checks](../docs/dev/versioning.md#cut-and-verify-a-release) separate from feature iteration.
+
 ## Offline owners and live counterparts
 
 Each row covers all methods in the indicated module. The last column identifies related integration exercises, where available. They cover parts of the behavior independently. Exact parser errors, mocked transport faults and report formatting belong to the offline suite.

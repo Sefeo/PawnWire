@@ -6,7 +6,7 @@ Thank you for helping. This page shows where things are and how to check a chang
 
 Clone the repository. A clone holds everything. An install holds only the product, so a game project never gets test code.
 
-You need Windows, Unreal Engine 5.9, Python 3 and Git.
+You need Windows, Python 3, Git and a [matching Unreal Engine installation](docs/install.md#choosing-an-engine). Use a separate test project for each engine minor.
 
 ## Product and development tools
 
@@ -49,7 +49,7 @@ GitHub runs this check, the offline tests and the export scan on each push and p
 Read [Running playtests](docs/dev/playtests.md) first. The rule is one editor, kept open. Create a test project once:
 
 ```powershell
-./tools/New-TestHost.ps1 -EngineRoot 'E:\Unreal Engine\UE_5.9' -Destination "$HOME\Documents\PWTest" -Full
+./tools/New-TestHost.ps1 -EngineRoot 'E:\Unreal Engine\UE_5.9' -Destination "$HOME\Documents\PWTest" -Full -WithMCP
 ```
 
 Then build, open the editor and run your checks:
@@ -58,7 +58,7 @@ Then build, open the editor and run your checks:
 py -3 -m tests.warm --open --build --engine 'E:\Unreal Engine\UE_5.9' --project "$HOME\Documents\PWTest" surface_live pie
 ```
 
-Run more checks in the same editor with `py -3 -m tests.warm surface_live`. Close it with `py -3 -m tests.warm --close`. Change `E:\Unreal Engine\UE_5.9` to your engine folder.
+Run more checks in the same editor with `py -3 -m tests.warm surface_live`. Close it with `py -3 -m tests.warm --close`. Change `E:\Unreal Engine\UE_5.9` to your engine folder. On 5.7 replace `-WithMCP` with `-WithMCP:$false` and use the [local reset instructions](docs/dev/playtests.md).
 
 The test project gets the test fixtures from `tests/native/`. A plugin built this way is for testing only. Never share it.
 
@@ -77,6 +77,18 @@ These scripts check the exact files before they are published. All but the first
 ```powershell
 py -3 tools/rehearsal.py list --destination $rehearsal
 ```
+
+For a resumable qualification, use a **new** destination and a clean source snapshot matching the candidate wheel. Keep the seed and candidate in separate folders. The following checks a registered engine and both installers before any build. Run the steps in batches so you can inspect and cook each profile before replacing it.
+
+```powershell
+py -3 tools/rehearsal.py freeze --destination $run --source $snapshot --engine $engine --wheel $wheel --earlier $earlier
+py -3 tools/rehearsal.py run --destination $run cpp-install cpp-update cpp-shipping prebuilt bp-install
+py -3 tools/rehearsal.py list --destination $run
+```
+
+Check each exit before continuing. `list` verifies the frozen inputs, project trees, clip store, reports and logs and suggests the next scripted step. Exit 3 means work remains. Select `shipping-adapters` explicitly. A named batch reports only that batch. Keep build and editor logs outside the destination for any separate work. Use independently verified copies with isolated stores for attendance, planted faults and rebuild experiments. Changes to a frozen tree block continuation. Preserve the evidence of an interrupted mutation and start a fresh destination if recovery is uncertain. The local checksums detect accidental changes. Keep the run directory private and trusted.
+
+Verify actual compiler selections from build output. Record manual checks separately, including live access, physical input, examples, Shipping cooks and reading shared clips on Windows without Unreal.
 
 [Test-Shipping.ps1](tools/Test-Shipping.ps1) cooks a game from one of those projects and looks for PawnWire and its adapters in it:
 

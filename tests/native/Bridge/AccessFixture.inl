@@ -4,6 +4,7 @@
     TArray<TSharedPtr<FJsonValue>> AccessSeen;
     FRegistrations OptionalProbe;
     bool CaptureSuspended=false;
+    bool CancelNextStart=false;
     int32 SavedPlayers=0;
     EPlayNetMode SavedNetMode=PIE_Standalone;
 
@@ -27,17 +28,85 @@
         }),Gap);
     }
 
+    // Stock 5.8 lacks PythonScriptingTools. Only these test conditions are configurable.
+    TOptional<int32> PriorPush;
+    TOptional<float> PriorCap;
+    TMap<TWeakObjectPtr<UWorld>,float> PriorScales;
+
+    FObject TrialSettings(const FString& Command)
+    {
+        if (!FApp::IsUnattended() || !FParse::Param(FCommandLine::Get(),TEXT("PawnWireFaultTests")) ||
+            !bDrive || !bSetup) return Status(TEXT("denied"));
+        auto R=Status(TEXT("ok"));
+        if (Command==TEXT("access_push_0") || Command==TEXT("access_push_1") || Command==TEXT("access_push_restore"))
+        {
+            auto* Push=IConsoleManager::Get().FindConsoleVariable(TEXT("Net.IsPushModelEnabled"));
+            if (!Push || GEditor->IsPlaySessionInProgress()) return Status(TEXT("denied"));
+            if (!PriorPush.IsSet()) PriorPush=Push->GetInt();
+            const bool Restore=Command==TEXT("access_push_restore");
+            const int32 Value=Restore ? PriorPush.GetValue() : int32(Command.EndsWith(TEXT("_1")));
+            Push->SetWithCurrentPriority(Value);
+            if (Push->GetInt()!=Value) return Status(TEXT("setting_failed"));
+            if (Restore) PriorPush.Reset();
+            R->SetNumberField(TEXT("push"),Push->GetInt());
+            return R;
+        }
+
+        auto* Cap=IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS"));
+        if (!Cap) return Status(TEXT("unavailable"));
+        const bool Restore=Command==TEXT("access_timing_restore");
+        const bool Half=Command==TEXT("access_timing_30_half") || Command==TEXT("access_timing_60_half");
+        if (!Restore && !Half && Command!=TEXT("access_timing_30_normal") && Command!=TEXT("access_timing_60_normal"))
+            return Status(TEXT("denied"));
+        TArray<UWorld*> Levels;
+        for (const FWorldContext& Context:GEditor->GetWorldContexts())
+            if (Context.WorldType==EWorldType::PIE && Context.World()) Levels.Add(Context.World());
+        if (!Restore && Levels.Num()<2) return Status(TEXT("denied"));
+        if (!PriorCap.IsSet()) PriorCap=Cap->GetFloat();
+        const float Rate=Restore ? PriorCap.GetValue() : (Command.Contains(TEXT("_30_")) ? 30.f : 60.f);
+        Cap->SetWithCurrentPriority(Rate);
+        bool Applied=Cap->GetFloat()==Rate;
+        for (UWorld* Level:Levels)
+        {
+            if (Restore && !PriorScales.Contains(Level)) continue;
+            if (!PriorScales.Contains(Level)) PriorScales.Add(Level,UGameplayStatics::GetGlobalTimeDilation(Level));
+            const float Scale=Restore ? PriorScales.FindChecked(Level) : (Half ? .5f : 1.f);
+            UGameplayStatics::SetGlobalTimeDilation(Level,Scale);
+            Applied &= UGameplayStatics::GetGlobalTimeDilation(Level)==Scale;
+        }
+        if (Restore) { PriorScales.Reset(); PriorCap.Reset(); }
+        if (!Applied) return Status(TEXT("setting_failed"));
+        R->SetNumberField(TEXT("worlds"),Levels.Num());
+        R->SetNumberField(TEXT("fps"),Cap->GetFloat());
+        return R;
+    }
+
     FObject AccessFixture(const FString& Command)
     {
         const TCHAR* Line=FCommandLine::Get();
         if ((!FApp::IsUnattended() && !FParse::Param(Line,TEXT("PawnWireAttended"))) ||
             !FParse::Param(Line,TEXT("PawnWireTestHost")) || !GEditor) return Status(TEXT("denied"));
+        if (Command.StartsWith(TEXT("access_warm_")))
+        {
+            if (!bDrive || !FApp::IsUnattended() || FParse::Param(Line,TEXT("PawnWireAttended")) ||
+                !FParse::Param(Line,TEXT("PawnWireFaultTests")) || !FParse::Param(Line,TEXT("PawnWireBenchmark")) ||
+                !FParse::Param(Line,TEXT("PawnWireLocalReset"))) return Status(TEXT("denied"));
+            return Status(PawnWireWarmControl(Command));
+        }
+        if (Command.StartsWith(TEXT("access_push_")) || Command.StartsWith(TEXT("access_timing_")))
+            return TrialSettings(Command);
         const EAccess Launch=!FParse::Param(Line,TEXT("PawnWire")) ? EAccess::Off :
             FParse::Param(Line,TEXT("PawnWireDrive")) ? EAccess::Drive : EAccess::Read;
         if (Command==TEXT("access_bp_break") || Command==TEXT("access_bp_fix"))
             return Status(PawnWireBrokenBlueprint(Command==TEXT("access_bp_break")));
         auto* Settings=GetMutableDefault<ULevelEditorPlaySettings>();
-        if (Command==TEXT("access_lab"))
+        if (Command==TEXT("access_cancel_next"))
+        {
+            if (!FApp::IsUnattended() || !FParse::Param(Line,TEXT("PawnWireFaultTests")) ||
+                !bDrive || GEditor->IsPlaySessionInProgress()) return Status(TEXT("denied"));
+            CancelNextStart=true;
+        }
+        else if (Command==TEXT("access_lab"))
         {
             if (!FApp::IsUnattended() || !FParse::Param(Line,TEXT("PawnWireFaultTests"))) return Status(TEXT("denied"));
             ToggleLab();

@@ -3,10 +3,12 @@ param(
     [Parameter(Mandatory)][string]$EngineRoot,
     [Parameter(Mandatory)][string]$HostRoot,
     [ValidateSet("WireTest")][string]$ProjectName = "WireTest",
-    [ValidateSet("Both","Recorder","Bridge")][string]$Profile="Both"
+    [ValidateSet("Both","Recorder","Bridge")][string]$Profile="Both",
+    [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$CompilerVersion
 )
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath "$HostRoot/$ProjectName.uproject").Path
+$null = & "$PSScriptRoot/Get-EngineAssociation.ps1" -EngineRoot $EngineRoot -Project $project
 $plugin = Join-Path $HostRoot 'Plugins/PawnWire'
 function Get-SourceHash {
     $found = @{}
@@ -24,5 +26,7 @@ $after = Get-SourceHash
 foreach ($file in $after.Keys) {
     if ($before[$file] -ne $after[$file]) { [IO.File]::SetLastWriteTimeUtc($file, [DateTime]::UtcNow) }
 }
-& "$EngineRoot/Engine/Build/BatchFiles/Build.bat" UnrealEditor Win64 Development "-Project=$project" -WaitMutex -NoHotReloadFromIDE -MaxParallelActions=4
+$compilerArgs = @()
+if ($CompilerVersion) { $compilerArgs = @("-CompilerVersion=$CompilerVersion") }
+& "$EngineRoot/Engine/Build/BatchFiles/Build.bat" UnrealEditor Win64 Development "-Project=$project" @compilerArgs -WaitMutex -NoHotReloadFromIDE -MaxParallelActions=4
 if ($LASTEXITCODE) { throw "UnrealBuildTool exited with code $LASTEXITCODE" }

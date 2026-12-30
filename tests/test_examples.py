@@ -175,6 +175,9 @@ class ScriptTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.templates = self.root / "engine/Templates"
+        self.version = self.root / "engine/Engine/Build/Build.version"
+        self.version.parent.mkdir(parents=True)
+        self.version.write_text('{"MajorVersion":5,"MinorVersion":8,"PatchVersion":4}')
         for template, packs in ENGINE.items():
             base = self.templates / template
             (base / "Config").mkdir(parents=True)
@@ -183,18 +186,108 @@ class ScriptTest(unittest.TestCase):
             for folder in (base / "Content", *(self.pack(p) / "Content" for p in packs)):
                 folder.mkdir(parents=True)
                 (folder / f"{template}.uasset").touch()
+        for name in ("TP_ThirdPersonBP/Content/ThirdPerson/Lvl_ThirdPerson.umap",
+                     "TP_VehicleAdvBP/Content/VehicleTemplate/Maps/Lvl_VehicleBasic.umap",
+                     "TemplateResources/Standard/Variant_Combat/Content/Lvl_Combat.umap",
+                     "TemplateResources/Standard/Variant_Strategy/Content/LVL_Strategy.umap"):
+            level = self.templates / name
+            level.parent.mkdir(parents=True, exist_ok=True)
+            level.touch()
+
+    def test_nonempty_pack_without_map_fails_before_copy(self):
+        (self.pack("Standard/Variant_Strategy") / "Content/LVL_Strategy.umap").unlink()
+        target, code, said = self.make(genres=("strategy",))
+        self.assertNotEqual(code, 0)
+        self.assertIn("LVL_Strategy.umap", said)
+        self.assertFalse(target.exists())
 
     def pack(self, name):
         return self.templates / "TemplateResources" / name
 
-    def make(self, name="project", genres=GENRES):
+    def make(self, name="project", genres=GENRES, mode="-NoBuild"):
         """The new project's folder, the exit code and everything the script said, without its line breaks."""
         target = self.root / name
         command = (f"& '{EXAMPLES / 'New-Example.ps1'}' -EngineRoot '{self.root / 'engine'}' "
-                   f"-Destination '{target}' -Genre {','.join(genres)} -NoBuild")
+                   f"-Destination '{target}' -Genre {','.join(genres)} {mode}")
         done = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
                               capture_output=True, text=True, errors="replace", timeout=60)
         return target, done.returncode, re.sub(r"\s+", "", done.stdout + done.stderr)
+
+    def test_test_host_uses_target_version_and_checks_optional_tools_before_copy(self):
+        plugins = self.root / "engine/Engine/Plugins"
+        plugins.mkdir()
+        level = self.templates / "TP_ThirdPersonBP/Content/ThirdPerson/Lvl_ThirdPerson.umap"
+        level.parent.mkdir(exist_ok=True)
+        (self.pack("Standard/Variant_Combat") / "Content/Lvl_Combat.umap").unlink()
+        (self.templates / "TP_VehicleAdvBP/Content/VehicleTemplate/Maps/Lvl_VehicleBasic.umap").unlink()
+        level.touch()
+
+        def host(name, *args):
+            target = self.root / name
+            run = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                  str(ROOT / "tools/New-TestHost.ps1"), "-EngineRoot", str(self.templates.parent),
+                                  "-Destination", str(target), *args], capture_output=True, timeout=60)
+            if run.returncode:
+                self.assertFalse(target.exists())
+                return run.stderr
+            return json.loads((target / "WireTest.uproject").read_text(encoding="utf-8-sig"))
+
+        project = host("plain")
+        self.assertEqual(project["EngineAssociation"], "5.8")
+        self.assertEqual([p["Name"] for p in project["Plugins"]], ["ControlRig"])
+        self.assertIn(b"ModelContextProtocol", host("missing", "-WithMCP"))
+        for name in ("ModelContextProtocol", "AllToolsets", "AIAssistant"):
+            (plugins / (name + ".uplugin")).touch()
+
+        def settings(name):
+            return (self.root / name / "Config/DefaultEditorPerProjectUserSettings.ini").read_text(encoding="utf-8-sig")
+
+        self.assertEqual(host("stock58", "-WithMCP")["EngineAssociation"], "5.8")
+        self.assertIn("[/Script/ModelContextProtocolEngine.ModelContextProtocolSettings]", settings("stock58"))
+        self.version.write_text('{"MajorVersion":5,"MinorVersion":9,"PatchVersion":0}')
+        mismatch = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                   str(ROOT / "tools/Build-TestHost.ps1"), "-EngineRoot", str(self.templates.parent),
+                                   "-HostRoot", str(self.root / "plain")], capture_output=True, timeout=60)
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn(b"Project uses Unreal Engine 5.8", mismatch.stderr)
+        self.assertFalse((self.root / "plain/Plugins/PawnWire").exists())
+        project = host("stock", "-WithMCP")
+        self.assertIn("[/Script/ModelContextProtocol.ModelContextProtocolSettings]", settings("stock"))
+        self.assertEqual(project["EngineAssociation"], "5.9")
+        self.assertEqual({p["Name"] for p in project["Plugins"] if p["Enabled"]},
+                         {"ControlRig", "ModelContextProtocol", "AllToolsets"})
+        self.assertIn(b"Missing template", host("incomplete", "-Full"))
+        combat = self.pack("Standard/Variant_Combat")
+        vehicle = self.templates / "TP_VehicleAdvBP/Content"
+        (combat / "Content/Lvl_Combat.umap").touch()
+        (vehicle / "VehicleTemplate/Maps").mkdir(parents=True, exist_ok=True)
+        (vehicle / "VehicleTemplate/Maps/Lvl_VehicleBasic.umap").touch()
+        for kind in ("__ExternalActors__", "__ExternalObjects__"):
+            (level.parents[1] / kind).mkdir()
+            (vehicle / kind / "VehicleTemplate").mkdir(parents=True)
+            (combat / kind).mkdir()
+        self.assertIn(b"ChaosVehiclesPlugin", host("missing-plugin", "-Full"))
+        for name in ("ChaosVehiclesPlugin", "GameplayAbilities", "CommonUI"):
+            (plugins / (name + ".uplugin")).touch()
+        full = host("full", "-Full")
+        self.assertTrue(any(p["Name"] == "AllToolsets" and p["Enabled"] for p in full["Plugins"]))
+        (plugins / "AllToolsets.uplugin").unlink()
+        standalone = host("standalone", "-Full")
+        self.assertFalse(any(p["Name"] == "ModelContextProtocol" and p["Enabled"]
+                             for p in standalone["Plugins"]))
+        self.assertTrue((self.root / "standalone/Content/Variant_Combat/Lvl_Combat.umap").exists())
+
+    def test_wheel_trials_start_without_the_checkout_plugin_or_adapters(self):
+        target, code, said = self.make(genres=("minimal", "car", "strategy", "combat"), mode="-TemplateOnly")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(list((target / "Plugins").iterdir()), [])
+        entries = json.loads((target / "PawnWireExample.uproject").read_text(encoding="utf-8-sig"))["Plugins"]
+        self.assertEqual({p["Name"] for p in entries if p.get("Optional") and p["Enabled"]
+                          and p.get("TargetAllowList") == ["Editor"]}, {"WireCar", "WireStrategy", "WireCombat"})
+        self.assertFalse((target / ".pawnwire").exists())
+        self.assertTrue((target / "Content/Variant_Combat").is_dir())
+        self.assertTrue((target / "Content/Variant_Strategy").is_dir())
+        self.assertTrue((target / "Config/DefaultEngine.ini").is_file())
 
     def test_a_complete_engine_gives_every_example(self):
         for kind in ("__ExternalActors__", "__ExternalObjects__"):
@@ -202,6 +295,7 @@ class ScriptTest(unittest.TestCase):
             (self.pack("Standard/Variant_Combat") / kind / "door.uasset").touch()
         target, code, said = self.make()
         self.assertEqual(code, 0, said)
+        self.assertEqual(json.loads((target / "PawnWireExample.uproject").read_text(encoding="utf-8-sig"))["EngineAssociation"], "5.8")
         for path in ("Content/Characters", "Content/Vehicles", "Content/Cursor", "Content/Variant_Combat",
                      "Content/Variant_Strategy", "Content/__ExternalActors__/Variant_Combat/door.uasset",
                      "Plugins/WireCar/WireCar.uplugin", "Plugins/PawnWire/PawnWire.uplugin",
@@ -215,6 +309,7 @@ class ScriptTest(unittest.TestCase):
     def test_a_missing_part_is_named_before_anything_is_copied(self):
         shutil.rmtree(self.pack("High/Characters"))
         (self.pack("Standard/Variant_Combat") / "Content/TP_ThirdPersonBP.uasset").unlink()
+        (self.pack("Standard/Variant_Combat") / "Content/Lvl_Combat.umap").unlink()
         target, code, said = self.make(genres=("combat",))
         self.assertNotEqual(code, 0)
         self.assertIn("High/Characters/Content", said)

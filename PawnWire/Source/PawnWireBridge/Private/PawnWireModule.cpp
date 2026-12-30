@@ -29,7 +29,7 @@
 
 #include "PlayState.h"
 #include "Kismet2/KismetDebugUtilities.h"
-#include "Blueprint/BlueprintExceptionInfo.h"
+#include "WireScriptException.h"
 #include "UObject/Stack.h"
 #include "GameFramework/GameModeBase.h"
 #if PW_TEST_HOST
@@ -53,7 +53,10 @@ bool PawnWireRevokeOnDestroy(UWorld* W,FSimpleDelegate Revoke);
 #include "LiveCapture.h"
 #include "UnrealClient.h"
 #include "Misc/Paths.h"
+#include "Misc/EngineVersionComparison.h"
+#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 9, 0)
 #include "Editor/EditorEngineDelegates.h"
+#endif
 #include "Engine/Blueprint.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "IAssetViewport.h"
@@ -180,9 +183,10 @@ public:
         {
             TArray<FString> Helpers={TEXT("motion_fixture"),TEXT("gesture_fixture"),TEXT("clear_motion")};
             if(FParse::Param(FCommandLine::Get(),TEXT("PawnWireFaultTests")))
-                Helpers.Append({TEXT("script_error"),TEXT("ensure_fault"),TEXT("remap"),TEXT("replace"),
+                Helpers.Append({TEXT("script_error"),TEXT("script_trace"),TEXT("ensure_fault"),TEXT("remap"),TEXT("replace"),
                     TEXT("error_table"),TEXT("error_other"),TEXT("error_private"),TEXT("error_many"),
-                    TEXT("error_thread"),TEXT("error_threads"),TEXT("error_ensure"),TEXT("error_key")});
+                    TEXT("error_thread"),TEXT("error_threads"),TEXT("error_ensure"),TEXT("error_ensure_echo"),
+                    TEXT("error_ensure_category"),TEXT("error_after_ensure"),TEXT("error_key")});
             for(const FString& Name : Helpers)
             {
                 FFixture Helper;
@@ -2595,6 +2599,7 @@ private:
     bool Poll(float)
     {
         const double PollStart=FPlatformTime::Seconds();
+        CheckPendingPlay();
         if (Live || Sink().Enabled()) Refresh();
         else if(World.IsValid() || NetworkPlay)
         {

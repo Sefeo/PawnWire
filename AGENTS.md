@@ -12,6 +12,14 @@ For multiplayer PIE or `"version": 2` cases, read [the JSON syntax](skills/pawnw
 
 For single-player version 1 cases, use [the case guide](docs/cases.md) and [examples](examples/cases/).
 
+## Cross-version changes
+
+- Start with `TESTED_ENGINES` in [the installer](cli/installer.py) and any target under development. List affected modules, profiles, callers and engine paths. Never infer the minimum version from the open editor.
+- Check the oldest relevant headers and module rules before choosing an API. The Unreal skills describe 5.9. Resolve discrepancies against the target headers, build output and actual editor behavior.
+- Prefer a shared public API. Isolate necessary differences in the owning module. Use header probes for moved includes and Unreal version helpers for verified API breaks. Document each exception's range, reason and test. Keep reflected types and public signatures stable.
+- Preserve permissions, input release, ordering, units, failure details and privacy. Missing evidence must never look like an empty success. Keep deterministic logic separate from engine calls.
+- Use [the test selection table](tests/README.md#testing-across-engine-versions). Report which checks ran, which relied on earlier evidence and which are still pending per engine. Compilation alone proves no runtime behavior.
+
 ## Unreal Engine skills
 
 If the `unreal-engine-skills` MCP server is connected (`https://www.unrealengineskills.com/api/mcp`, read-only documentation), load the skill that matches the task before writing Unreal C++ or editor Python. Load only what the task needs:

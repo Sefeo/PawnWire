@@ -127,6 +127,12 @@ def end_capture(call):
             assert {"montage_start", "montage_interrupted"} <= anim, anim
             assert {"activated", "deactivated"} <= fx, fx
         assert read("--tracks", "actions")
+        if call("describe")["drive"]:
+            # The Third Person fixture presses Jump through the viewport.
+            # A reset event alone does not prove an action was observed.
+            actions = track("actions")
+            assert any(r.get("action") == "IA_Jump" and r["event"] == "value" and
+                       any(r["value"]) for r in actions), actions[:6]
         assert read("--tracks", "input")
         assert len(clip.blocks) > 1
     finally:

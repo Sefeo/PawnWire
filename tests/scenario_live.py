@@ -144,7 +144,7 @@ def live_faults(call, folder):
     def evidence():
         return call("adapter",name="test.hold",mode="read",args={})["fields"]
 
-    for fault,expected in (("script_error","FAIL"),("ensure_fault","INCONCLUSIVE"),
+    for fault,expected in (("script_trace","PASS"),("script_error","FAIL"),("ensure_fault","INCONCLUSIVE"),
                            ("replace","INCONCLUSIVE"),("remap","INCONCLUSIVE")):
         before=evidence()
         steps=["setup call test."+fault,"bind probe test.hold"]
@@ -156,9 +156,12 @@ def live_faults(call, folder):
         result=pw.execute(call,pw.parse(["case",str(path),"--allow-setup",
                                          "--output",str(folder/(fault+".json"))]))
         print(fault,result["verdict"],result.get("verdict_reason"),result.get("diagnostics"))
+        # Even the harmless trace is injected by a setup command in a modified world.
         assert result["verdict"]==expected and not result["clean_pass"], result
         assert result["checks"][0]["verdict"]=="PASS" and result["cleanup"],result
-        if fault=="script_error":
+        if fault=="script_trace":
+            assert not result["diagnostics"]["script_error"], result
+        elif fault=="script_error":
             assert result["diagnostics"]["script_error"]=="NonFatalError"
         elif fault=="ensure_fault":
             assert result["diagnostics"]["ensure"] and result["verdict_reason"]=="unscoped_error"

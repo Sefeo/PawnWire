@@ -15,6 +15,7 @@ import subprocess
 import time
 
 from cli import clips
+from tools.rehearsal import preserve_engine_caches
 
 FACT_GAP = 0.2    # Seconds without a fact that count as a hole. The game runs at 60 frames a second.
 
@@ -94,12 +95,19 @@ def run(engine, project, level):
                "-unattended", "-nosound", "-nosplash", "-NoLiveCoding", "-NoSourceControl", "-NoP4",
                "-PawnWireHistory=Full", "-PawnWireTestHost", "-PawnWireSnapshotSmoke", "-PawnWirePawnTrial",
                "-ExecCmds=t.MaxFPS 60", f"-abslog={log}"]
-    game = subprocess.Popen(command, env=dict(os.environ, LOCALAPPDATA=str(folder), UE_SKIP_UBT_SDK_SETUP="1"))
+    if project.stem == "WireTest":
+        command.append("-DisablePlugins=AIAssistant,ModelContextProtocol,AllToolsets")
+    env = dict(os.environ, LOCALAPPDATA=str(folder), UE_SKIP_UBT_SDK_SETUP="1")
+    preserve_engine_caches(env)
+    game = subprocess.Popen(command, env=env)
     try:
-        game.wait(150)
+        code = game.wait(150)
     except subprocess.TimeoutExpired:
         game.kill()
+        game.wait(timeout=30)
         raise SystemExit(f"the game did not finish in 150 s, see {log}") from None
+    if code:
+        raise SystemExit(f"the game exited with code {code}, see {log}")
     print(folder)
     return folder
 

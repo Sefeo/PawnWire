@@ -2,7 +2,7 @@
 #include "WireProbes.h"
 #include "WireRecorder.h"
 #include "PlayState.h"
-#include "FXSystemComponent.h"
+#include "WireFX.h"
 #include "Engine/World.h"
 #include "Components/DecalComponent.h"
 #include "Components/LightComponent.h"

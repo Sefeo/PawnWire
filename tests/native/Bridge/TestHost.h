@@ -6,6 +6,7 @@
 TSharedPtr<class FJsonObject> PawnWireObserveInput(UWorld* W,bool Reset);
 TSharedPtr<FJsonObject> PawnWirePeerFixtures(bool Allowed);
 double PawnWireBenchmarkRemaining();
+FString PawnWireWarmControl(const FString& Command);
 FString PawnWireFixture(UWorld* World, const FString& Command);
 // Makes a Blueprint that does not compile, or repairs it. Needs no Play world.
 FString PawnWireBrokenBlueprint(bool Break);

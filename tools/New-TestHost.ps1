@@ -6,23 +6,50 @@ param(
     [switch]$Full
 )
 $ErrorActionPreference = 'Stop'
-if ($Full) { $WithMCP = $true }
 if (Test-Path -LiteralPath $Destination) { throw 'Use a new, empty destination path.' }
+$association = & "$PSScriptRoot/Get-EngineAssociation.ps1" -EngineRoot $EngineRoot
 $templates = Join-Path $EngineRoot 'Templates'
 $template = Join-Path $templates 'TP_ThirdPersonBP'
 $file = Join-Path $template 'TP_ThirdPersonBP.uproject'
 $project = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json
-$project.EngineAssociation = '5.9'
-$project.Plugins += @(
-    @{ Name = 'ModelContextProtocol'; Enabled = [bool]$WithMCP },
-    @{ Name = 'AllToolsets'; Enabled = [bool]$WithMCP }
-)
-# UE 5.9 enables MCP as a dependency of the default AI Assistant plugin.
-if (!$WithMCP) { $project.Plugins += @{ Name = 'AIAssistant'; Enabled = $false } }
+$project | Add-Member -Force NoteProperty EngineAssociation $association
+$optional = 'ModelContextProtocol','AllToolsets','AIAssistant'
+$required = @()
+if ($Full) { $required = 'ChaosVehiclesPlugin','GameplayAbilities','CommonUI' }
+$plugins = @($project.Plugins | Where-Object { $_ -and $_.Name -notin $optional -and $_.Name -notin $required })
+$available = @(Get-ChildItem -LiteralPath "$EngineRoot/Engine/Plugins" -Filter '*.uplugin' -Recurse -File |
+    Where-Object { $_.BaseName -in $optional -or $_.BaseName -in $required } | Select-Object -ExpandProperty BaseName)
+# Preserve full benchmark hosts on engines with stock tools. -WithMCP:$false opts out.
+if ($Full -and !$PSBoundParameters.ContainsKey('WithMCP')) {
+    $WithMCP = 'ModelContextProtocol' -in $available -and 'AllToolsets' -in $available
+}
+foreach ($name in $optional) {
+    if ($WithMCP -and $name -eq 'AIAssistant') { continue }
+    if ($name -in $available) { $plugins += @{ Name = $name; Enabled = [bool]$WithMCP } }
+    elseif ($WithMCP) { throw "Requested -WithMCP but $name is missing from $EngineRoot" }
+}
+$project | Add-Member -Force NoteProperty Plugins $plugins
+$needed = @("$template/Content/ThirdPerson/Lvl_ThirdPerson.umap","$template/Config/DefaultEngine.ini")
+foreach ($pack in 'Characters','LevelPrototyping','Input') {
+    $needed += "$templates/TemplateResources/High/$pack/Content/*"
+}
+if ($Full) {
+    $extra = "$templates/TemplateResources/Standard"
+    $vehicle = "$templates/TP_VehicleAdvBP/Content"
+    $needed += @("$extra/Vehicles/Content/*","$extra/Variant_Combat/Content/Lvl_Combat.umap",
+                 "$vehicle/VehicleTemplate/Maps/Lvl_VehicleBasic.umap")
+    foreach ($kind in '__ExternalActors__','__ExternalObjects__') {
+        $needed += @("$vehicle/$kind/VehicleTemplate","$extra/Variant_Combat/$kind")
+    }
+}
+foreach ($path in $needed) {
+    if (!(Test-Path -Path $path)) { throw "Missing template input $path. Install Templates and Feature Packs." }
+}
 # -Full puts Epic's car and combat maps and the example adapters in one project, so one editor covers them all.
 # See docs/playtests.md.
-if ($Full) {
-    $project.Plugins += foreach ($name in 'ChaosVehiclesPlugin','GameplayAbilities','CommonUI') { @{ Name = $name; Enabled = $true } }
+foreach ($name in $required) {
+    if ($name -notin $available) { throw "Missing required full host plugin $name in $EngineRoot" }
+    $project.Plugins += @{ Name = $name; Enabled = $true }
 }
 $root = New-Item -ItemType Directory -Path $Destination
 $project | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 -LiteralPath "$root/WireTest.uproject"
@@ -30,9 +57,11 @@ Copy-Item -Recurse -LiteralPath "$template/Content" -Destination $root
 New-Item -ItemType Directory -Path "$root/Config","$root/Plugins" | Out-Null
 Copy-Item -Path "$template/Config/Default*.ini" -Destination "$root/Config"
 if ($WithMCP) {
+    # UModelContextProtocolSettings moved to ModelContextProtocol in 5.9.
+    $settingsModule = if ($association -eq '5.8') { 'ModelContextProtocolEngine' } else { 'ModelContextProtocol' }
     Add-Content -LiteralPath "$root/Config/DefaultEditorPerProjectUserSettings.ini" -Value @"
 
-[/Script/ModelContextProtocol.ModelContextProtocolSettings]
+[/Script/$settingsModule.ModelContextProtocolSettings]
 bAutoStartServer=True
 ServerPortNumber=18591
 "@

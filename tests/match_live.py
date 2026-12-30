@@ -339,6 +339,7 @@ def kill_respawn_move(pid):
         spans = result["tracks"]["@s/@c2"]
         assert result["verdict"] == "PASS" and len(spans) == 2 and "gone_ms" in spans[0], (result, spans)
         assert not result.get("stopped") and result["input_released"], result
+        probe(call, "compare_mappings", "@c2")
         print("respawn spans", spans)
 
 
@@ -392,6 +393,7 @@ def new_mapping(pid):
                                     ("remap", dict(action="IA_Move"), {"@c1": "mapping_changed"})):
         start(pid, 2, "dedicated")    # Both changes bind the same new key.
         with session(pid) as call:
+            probe(call, "compare_mappings")
             before = seats(call)["@c1"]["actions"]
             run_id, reply = submit(call, lanes(call, "@c1 [do IA_Move --value=0,1 --ticks 120]"))
             check(reply, "running")
@@ -399,18 +401,50 @@ def new_mapping(pid):
             probe(call, change, "@c1", **extra)
             result = check(finish(call, run_id), "completed")
             assert peers.stopped_seats(result) == expected and result["input_released"], result
+            probe(call, "compare_mappings")
             after = seats(call)["@c1"]["actions"]
             assert len(after) == len(before) + (change == "extra") and after != before, (before, after)
             assert {a["handle"] for a in before} <= {a["handle"] for a in after}, (before, after)
 
 
+def mapping_priority(pid):
+    start(pid, 2, "dedicated")
+    with session(pid) as call:
+        def bindings(state):
+            seat = next(n for n in state["peers"] if n["seat"] == "@c1")
+            return {a["name"]: a for a in seat["actions"] if a["name"].startswith("IA_Wire")}
+
+        probe(call, "priority_add")
+        before = bindings(until(call, lambda s: "IA_WireHigh" in bindings(s)))
+        assert before["IA_WireHigh"]["keys"] == ["J"] and before["IA_WireLow"]["keys"] == ["L"], before
+        probe(call, "compare_mappings")
+        assert bindings(call("describe")) == before
+        run_id, reply = submit(call, lanes(call, "@c1 [do IA_WireHigh --ticks 120]"))
+        check(reply, "running")
+        time.sleep(.3)
+        probe(call, "priority_remove")
+        result = check(finish(call, run_id), "completed")
+        assert peers.stopped_seats(result) == {"@c1": "mapping_changed"} and result["input_released"], result
+        after = bindings(call("describe"))
+        assert "IA_WireHigh" not in after and set(after["IA_WireLow"]["keys"]) == {"J", "L"}, after
+        assert after["IA_WireLow"]["handle"] == before["IA_WireLow"]["handle"], after
+        probe(call, "compare_mappings")
+
+
 CHECKS = [setups, causes, refusals, undriven_death, one_player_listen, kill_respawn_move, lost_pawn,
-          join_and_leave, new_mapping, long_motion, expected_error, separate_process]
+          join_and_leave, new_mapping, mapping_priority, long_motion, expected_error, separate_process]
+
+
+def selected(only):
+    for name in only:
+        if not any(t.__name__ == name for t in CHECKS):
+            raise ValueError(f"Unknown match_live check {name!r}")
+    return [t for t in CHECKS if not only or t.__name__ in only]
 
 
 def verify(pid, only=()):
     failed = []
-    for test in [t for t in CHECKS if not only or t.__name__ in only]:
+    for test in selected(only):
         begin = time.monotonic()
         try:
             test(pid)

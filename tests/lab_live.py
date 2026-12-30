@@ -83,7 +83,7 @@ def access_transition(pid, count):
     try:
         seen = send(pid, "access_seen")
     except pw.WireError as error:
-        if str(error) == "pipe_missing" or str(error).startswith("no_session:"):
+        if str(error) in ("pipe_missing", "disconnected") or str(error).startswith("no_session:"):
             return None
         raise
     return seen if len(seen["steps"]) == count else None
@@ -247,14 +247,28 @@ def clicks(pid, folder):
     fresh(pid)
     with live.session(pid) as call:
         fixture(call, "buttons")
-        button = buttons(call)[-2]["button"]
-        missing = batch(call, dict(cmd="click", test="click", button="AbsentButton"), expected="no_widget")
-        assert "first_input" not in missing and call("fixture", command="clicked")["status"] == "0"
-        result = batch(call, dict(cmd="click", test="click", button=button))
-        assert result["rows"][0]["pointer"]["down_handled"] and result["first_input"]["cmd"] == "click"
-        assert call("fixture", command="clicked")["status"] == "1"
-        print("absent button no dispatch, delivered click counted once")
-        evidence(result)
+        try:
+            buttons(call)
+            missing = batch(call, dict(cmd="click", test="click", button="AbsentButton"), expected="no_widget")
+            assert "first_input" not in missing and call("fixture", command="clicked")["status"] == "0"
+            # The short list can include painted buttons before Slate can hit them.
+            # Use the latest scan's IDs and never retry an actual dispatch.
+            for _ in range(50):
+                scan = command(call, "ui", expected="ok")
+                ids = [row["button"] for row in scan["buttons"][-2:]]
+                rows = [row for row in scan["widgets"] if row.get("id") in ids]
+                if len(rows) == 2 and not any(row.get("covered") for row in rows):
+                    break
+                time.sleep(.1)
+            else:
+                raise AssertionError("the two painted buttons never became unobstructed")
+            result = batch(call, dict(cmd="click", test="click", button=ids[0]))
+            assert result["rows"][0]["pointer"]["down_handled"] and result["first_input"]["cmd"] == "click"
+            assert call("fixture", command="clicked")["status"] == "1"
+            print("absent button no dispatch, delivered click counted once")
+            evidence(result)
+        finally:
+            fixture(call, "done")  # Leave UI-only input mode before a key calibration.
 
 
 def cycle(pid, recording):
@@ -286,7 +300,10 @@ def interrupted(pid, folder):
     with live.session(pid) as call:
         rec(call, "full")
         rec(call, "record")
-        fixture(call, "access_interrupt")
+        # The unattended helper stays registered across Play worlds in a warm editor.
+        if "test.interrupt" not in state(call)["fixtures"]:
+            fixture(call, "access_interrupt")
+        assert state(call)["fixtures"]["test.interrupt"] == "secret:string"
         step = setup("call", "test.interrupt", secret="private_marker_argument")
         step["revision"] = state(call)["fixtures"]["revision"]
         result = batch(call, step, key("J"), expected="target_changed")
@@ -529,7 +546,12 @@ def topology(pid, folder):
             print("static cube", cube["width"], cube["height"], cube["triangles"], cube["contour_quality"])
             for row, reason, width in ((broken, "malformed", 100), (budget, "budget", 200)):
                 assert row["topology"] == reason and row["estimate"]["width"] == width, row
-                assert row["estimate"]["bow"] == (10 if width == 100 else 39.8)
+                bow = row["estimate"]["bow"]
+                # The 5.7 budget receipt contained the adjacent double 39.800000000000004.
+                if reason == "budget":
+                    assert abs(bow - 39.8) <= math.ulp(39.8), row
+                else:
+                    assert bow == 10, row
                 assert not {"width", "bow", "holes", "regions", "symmetry", "fill"}.intersection(row)
                 line = pw.checkpoint(row)
                 assert row["contour_quality"] == "vertex_estimate_includes_unreferenced" and row["contour_quality"] in line
@@ -1565,20 +1587,20 @@ def compatibility(pid, folder):
     assert result.returncode == 0 and original["verdict"] == "PASS" and original["modified"] and not original["clean_pass"]
 
 
-def run_combat_script(project, pid, world):
+def run_combat_script(project, pid, world, relative=False):
     start = time.monotonic()
-    done = subprocess.run([sys.executable, str(Path("examples/combat/reproduce.py").resolve()), str(pid), world],
-                          cwd=project, capture_output=True, text=True, timeout=60)
+    done = subprocess.run([sys.executable, str(Path("examples/combat/reproduce.py").resolve()), str(pid), world,
+                           *(["--relative"] if relative else [])], cwd=project, capture_output=True, text=True, timeout=60)
     print(world, round(time.monotonic()-start, 3), "s exit", done.returncode, done.stdout, done.stderr, flush=True)
     return done, project / done.stdout.splitlines()[0].removeprefix("Evidence ")
 
 
-def recipe(pid, folder):
+def recipe(pid, folder, relative=False):
     project = installed(folder)
     identities = []
     for _ in range(2):
         s = combat_play(pid, True)
-        done, path = run_combat_script(project, pid, s["world"])
+        done, path = run_combat_script(project, pid, s["world"], relative)
         assert done.returncode == 0 and "PASS modified=true clean_pass=false" in done.stdout
         actor = json.loads((path / "nearby.json").read_text())["actors"][0]
         prep = json.loads((path / "prepare.json").read_text())
@@ -1627,7 +1649,7 @@ def combat_case(pid, project, s, name, doc, expected, *, target=None, shell=None
     return result
 
 
-def combat_fault(pid, project, name, expected, previous):
+def combat_fault(pid, project, name, expected, previous, relative=False):
     from examples.combat import reproduce
 
     s = combat_play(pid, True)
@@ -1638,12 +1660,33 @@ def combat_fault(pid, project, name, expected, previous):
         prep = project / (name + "-prep.pw.json")
         prep.write_text(json.dumps(reproduce.prepare_case()))
         with live.session(pid) as call:
-            ready = command(call, "--world", s["world"], "case", str(prep), "--target", s["target"], "--allow-setup",
-                            "--output", str(prep.with_suffix(".receipt")), expected="completed")
-            assert ready["verdict"] == "PASS" and ready["modified"] and not ready["clean_pass"]
-            target = state(call)["target"]
-            assert target != s["target"]
-            actor = reproduce.enemy(command(call, "nearby", "--class", "BP_CombatEnemy", "--cm", "100000", expected="ok"))
+            if relative:
+                proof = project / (name + "-relative")
+                proof.mkdir()
+
+                def run(*args):
+                    return command(call, "--world", s["world"], *args, expected="ok")
+
+                def case(label, doc, target):
+                    source, output = proof / (label + ".pw.json"), proof / (label + ".json")
+                    source.write_text(json.dumps(doc))
+                    command(call, "--world", s["world"], "case", str(source), "--target", target,
+                            "--allow-setup", "--output", str(output), expected="completed")
+                    saved = json.loads(output.read_text())
+                    assert saved["verdict"] == "PASS" and saved["modified"] and not saved["clean_pass"]
+                    assert saved["world"] == s["world"] and saved["cleanup"]
+                    return saved
+
+                pose, nearby = reproduce.relative_setup(run, case, proof, s["world"], s["target"])
+                target = pose["target"]
+                actor = reproduce.enemy(nearby)
+            else:
+                ready = command(call, "--world", s["world"], "case", str(prep), "--target", s["target"], "--allow-setup",
+                                "--output", str(prep.with_suffix(".receipt")), expected="completed")
+                assert ready["verdict"] == "PASS" and ready["modified"] and not ready["clean_pass"]
+                target = state(call)["target"]
+                assert target != s["target"]
+                actor = reproduce.enemy(command(call, "nearby", "--class", "BP_CombatEnemy", "--cm", "100000", expected="ok"))
         doc = reproduce.attack_case(actor)
         if name == "wrong_start":
             doc["steps"][4] = doc["steps"][4].replace("=10", "=11")
@@ -1691,10 +1734,10 @@ def combat_fault(pid, project, name, expected, previous):
     return actor["handle"]
 
 
-def controls(pid, folder):
+def controls(pid, folder, relative=False):
     project = installed(folder)
     s = combat_play(pid, False)
-    denied, path = run_combat_script(project, pid, s["world"])
+    denied, path = run_combat_script(project, pid, s["world"], relative)
     assert denied.returncode == 1 and "need fresh Combat Play with Lab" in denied.stderr and not any(path.iterdir())
     with live.session(pid) as call:
         assert not mark(call, False)["capabilities"]["lab"]
@@ -1715,7 +1758,7 @@ def controls(pid, folder):
                                   ("missing", "INCONCLUSIVE", "inconclusive")):
         start = time.monotonic()
         try:
-            previous = combat_fault(pid, project, name, (1, verdict, status), previous)
+            previous = combat_fault(pid, project, name, (1, verdict, status), previous, relative)
             print(name, "PASS", round(time.monotonic()-start, 3), "s", flush=True)
         except Exception:
             traceback.print_exc()
@@ -1736,6 +1779,7 @@ def verify(pid, only=None):
             print("held before warm --close", pid, state(call)["world"], flush=True)
         return
     checks = dict(recipe=recipe, controls=controls, compatibility=compatibility, invoke=invoke, callback=callback, car=car,
+                  relative_recipe=lambda p, f: recipe(p, f, True), relative_controls=lambda p, f: controls(p, f, True),
                   value_case=value_case, values=values, native_fields=native_fields, denials=denials, identity=identity, hp=hp, preconditions=preconditions,
                   hold=hold, long_hold=long_hold, resume=resume, shape_resume=shape_resume, interrupt=interrupt,
                   paused_reads=paused_reads, slope=slope,

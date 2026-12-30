@@ -12,14 +12,14 @@ PawnWire is an independent project. Epic Games does not make or endorse it.
 
 ## Install the release candidate
 
-RC2 targets Windows x64 and Unreal Engine 5.9. It supports keyboard and mouse input and up to three players in one editor. Movement checks need a walking Character. See [limits](docs/limits.md) for other pawn types and experimental features.
+**PawnWire 1.1 RC1** targets Windows x64 and Unreal Engine 5.7, 5.8 and 5.9. One [source wheel](docs/install.md#choosing-an-engine) builds against the engine selected by your project. It supports keyboard and mouse input and up to three players in one editor. Movement checks need a walking Character. See [limits](docs/limits.md) for other pawn types and experimental features.
 
 The default install copies PawnWire into `Plugins/PawnWire`, enables it in your `.uproject` and builds it. Both C++ and Blueprint-only projects need C++ build tools and the Windows SDK.
 
-Close the project in Unreal. With [uv](https://docs.astral.sh/uv/) installed, run this in PowerShell from the project folder. Replace the example path with the candidate wheel you have. Allow 4 GB for the build.
+Close the project in Unreal. With [uv](https://docs.astral.sh/uv/) installed, run this in PowerShell from the project folder. Use the path to your local RC1 wheel. If you have the source checkout, you can run its `pw.cmd` instead of `uvx --from ... pw`. Allow 4 GB for the build.
 
 ```powershell
-uvx --from "C:\Downloads\pawnwire-1.0.0rc2-py3-none-any.whl" pw install --project .
+uvx --from "C:\Downloads\pawnwire-1.1.0rc1-py3-none-any.whl" pw install --project .
 ```
 
 | Choose | When you want to |

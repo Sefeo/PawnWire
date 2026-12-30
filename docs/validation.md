@@ -6,6 +6,24 @@ Each section names its source records under its heading; a point which comes fro
 
 **Words used here:** an *adapter* is a project's own add-on which reports facts from its game, a *clip* is a saved recording, a *case* is a repeatable check, and *stock MCP* is Unreal's own MCP server without PawnWire. `Recorder`, `Bridge` and `Both` name [what is installed](install.md#choices). A *test host* is a throwaway project with test fixtures.
 
+## Engine compatibility in 1.1 RC1
+
+On 29 December 2026 we prepared `1.1.0-rc.1` for Windows x64. The local wheel is `pawnwire-1.1.0rc1-py3-none-any.whl`, SHA-256 `c390a9250912558788c4a01bde1eb005cb11b6fe6689414be99aaf58d4a8b265`. We used Windows 11, MSVC 14.50.35732 and Windows SDK 10.0.26100.0.
+
+| Unreal Editor | Changelist | Editor BuildId |
+|---|---:|---:|
+| 5.7.4 | 51494982 | 47537391 |
+| 5.8.4 | 58902052 | 55116800 |
+| 5.9.0 | 61469031 | 61469031 |
+
+**Checks on the RC1 wheel.** The offline suite passed 773 tests in 51 modules with zero skips. On each patch above, a fresh Blueprint project selected the registered editor, built Both and reported matching CLI and plugin versions through `doctor`. The first three read-only queries timed out during startup on each of 5.8 and 5.9. Each process then answered successfully. In separate projects, Reader updated from a private development build to RC1 and read the same schema-1 fixture before and after the update. Both profiles uninstalled with the fixture intact. This update check covered Reader only.
+
+**Development evidence carried into RC1.** The compatibility builds exercised C++ and Blueprint installation, updates, rollback, removal, editor input, multiplayer, recording and Shipping exclusion. In each editor the owner pressed F9, shared the clip with keys and diagnostics excluded, then withdrew access. The installed CLI refused the withdrawn clip even after the editor closed. In a clean Windows Sandbox without Unreal, Reader opened the authorized copies from all three producers and refused each copy once its sharing file was removed. These checks used the development wheels. Compared with the final three-engine development wheel (SHA-256 prefix `d40dff4efb06`), the RC1 payload differs only in the descriptor, the agent guide and line endings. The UE 5.8 and 5.9 attended sessions and offline Reader checks used the earlier two-engine build (`5b8338c0f607`).
+
+**UE 5.7 Combat example.** Five ordinary runs of the bundled fixed-position case timed out. Six diagnostic runs with extra reads produced one pass and five timeouts. In the pass, the adapter reported one point of damage between readings of 5 and 4 HP. Extra sampling can affect timing. The successful run does not establish repeatability. The [relative Lab example](../examples/README.md#reproduce-one-hit-with-lab-mode) passed separately. A completed tap alone cannot establish a hit.
+
+For a local check, follow the [install and update instructions](install.md#choosing-an-engine) with a fresh project for each patch. Run `./Plugins/PawnWire/CLI/pw doctor` after enabling live access and confirm the CLI and plugin both report `1.1.0-rc.1` with protocol 1. Rebuild for each editor. See [limits](limits.md#your-project) for startup and viewport restrictions.
+
 ## Summary
 
 The following development results are historical. Later dated runs supersede them where the tested code or conditions changed.

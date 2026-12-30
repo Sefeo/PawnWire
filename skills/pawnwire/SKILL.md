@@ -1,9 +1,11 @@
 ---
 name: pawnwire
-description: Playtest Unreal Engine 5.9 on Windows with PawnWire (UE-Bridge), author gameplay cases, measure motion or mesh edits, and investigate recorded clips.
+description: Playtest Unreal Engine projects on Windows with PawnWire (UE-Bridge), author gameplay cases, measure motion or mesh edits, and investigate recorded clips.
 ---
 
 # PawnWire
+
+The Windows editor plugin targets UE 5.7, 5.8 and 5.9. For a 5.7 or 5.8 project use the 1.1 release line or a compatible source checkout. Verify the wheel against its release record. Check the project association and detected engine before building. After an engine switch, rebuild from compatible source. Reading a shared clip offline needs no editor.
 
 From the project folder use `./pw.cmd`. Offline syntax check: `./pw.cmd plan --validate 'key E; wait .3'`. Start live with `./pw.cmd describe --brief`. Verify project, map, permissions, seats and action types. Pin the intended `--pid PID` and single-player `--world WORLD`. Rebind after changes.
 

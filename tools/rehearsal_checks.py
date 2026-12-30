@@ -14,10 +14,18 @@ from cli import installer
 CACHES = ("Intermediate", "Saved", "DerivedDataCache")      # Unreal writes these on its own
 
 
+def file_hash(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def snapshot(folder):
     """{path: hash} of every file below `folder`, and {path: None} of every folder."""
     folder = Path(folder)
-    return {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+    return {p.relative_to(folder).as_posix(): file_hash(p) if p.is_file() else None
             for p in folder.rglob("*")}
 
 

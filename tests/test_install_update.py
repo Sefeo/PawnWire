@@ -915,7 +915,7 @@ class RefusalTest(Case):
                     self.assertIn("Nothing was changed", self.refused("in_use", command, folder))
         self.assertFalse((folder / "Saved").exists())
 
-        old = make_engine(self.root / "old", (5, 8, 0))
+        old = make_engine(self.root / "old", (5, 6, 1))
         self.refused("engine_version", "update", folder, engine=str(old))
         with patch.object(installer.shutil, "disk_usage", lambda path: Namespace(free=1 << 20)):
             self.refused("no_space", "update", folder)

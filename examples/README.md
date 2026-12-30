@@ -1,6 +1,6 @@
 # Examples: what an adapter is for
 
-PawnWire reads a lot without an adapter: the player, nearby actors, the HUD, and every property a Blueprint can see (`pw.cmd state PATH`). An adapter is a small plugin or JSON file that adds the facts this cannot reach. The first four add one kind each, and [groups](#groups) shows how a whole game's adapter is laid out. All run on levels that come with your engine. **Each section also names what needs no adapter.**
+PawnWire reads a lot without an adapter: the player, nearby actors, the HUD, and every property a Blueprint can see (`pw.cmd state PATH`). An adapter is a small plugin or JSON file that adds the facts this cannot reach. The first four add one kind each, and [groups](#groups) shows how a whole game's adapter is laid out. All run on levels that come with your engine. The 5.9 paths below are examples. Generate a fresh project from the [matching engine](../docs/install.md#choosing-an-engine) and use that installation to open it. **Each section also names what needs no adapter.**
 
 | Example | Epic's level | The question | Shows | Case |
 |---|---|---|---|---|
@@ -85,6 +85,8 @@ The [Python example](combat/reproduce.py) is for the unmodified Combat template 
 ./Plugins/PawnWire/CLI/pw describe
 py -3 path/to/examples/combat/reproduce.py PID WORLD
 ```
+
+On the 5.7 Combat template, append `--relative` to the Python command. The enemy can move away from the fixed coordinates before the player arrives. This option waits through the same activation step, checks for one stationary enemy in the arena and places the player 105 cm along the negative X axis from it. It checks the enemy’s identity again before attacking. The fixed coordinates in the bundled case can miss on this template. Even a stationary enemy can move during the attack. If the case times out after the tap, inspect the receipt and start a fresh Play before trying another attack. A timeout leaves the hit unconfirmed.
 
 The script moves the player twice, identifies one nearby enemy, checks that its HP starts at 5, writes 10 directly and taps `IA_ComboAttack` once. It checks for 1 HP of player damage to that enemy and a final value of 9. The prior hit count must be zero. This is a modified run even when every check passes.
 

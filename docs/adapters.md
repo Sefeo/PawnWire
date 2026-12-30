@@ -199,6 +199,12 @@ PawnWire's modules are excluded from Shipping builds. Plugins that are enabled b
 {"Name":"PawnWire","Enabled":true,"TargetAllowList":["Editor"]}
 ```
 
-A reference with this limit keeps the descriptors out. An adapter whose references lack it needs an entry of its own with the limit in your project's `Plugins` list.
+For a Blueprint-only game, also list **each native adapter** in the project's own `Plugins` array. Unreal can stage a default-enabled plugin's descriptor even when all its modules and references are editor-only. For example, a project with the Combat example needs this entry alongside PawnWire.
+
+```json
+{"Name":"WireCombat","Enabled":true,"Optional":true,"TargetAllowList":["Editor"]}
+```
+
+Use `WireCar` or `WireStrategy` for those examples. Minimal needs no plugin entry. If the adapter already has an entry, edit that entry instead of adding a duplicate. The example generator sets these limits. When using `pw install --example` in an existing project, manage the adapter entry in the project yourself. The installer owns only the PawnWire entry. Check the staged files and UFS manifest for both plugin names before shipping.
 
 To remove adapters, close the editor, remove their entries from that list, move the companion and the JSON files out of the project, and reopen.

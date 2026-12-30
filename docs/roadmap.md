@@ -14,7 +14,7 @@ Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 
 | Version | What you will be able to do |
 |---|---|
-| [**v1.1**](#v11--engine-compatibility) | Use PawnWire on Unreal Engine 5.8, then 5.7 if it passes the same checks |
+| [**v1.1**](#v11--engine-compatibility) | Use one source wheel on Unreal Engine 5.7, 5.8 and 5.9 (RC1) |
 | [**v1.2**](#v12--works-in-your-project) | Use gamepads and simultaneous inputs, record vehicles and custom pawns, and check Mover compatibility |
 | [**v1.3**](#v13--extended-lab-mode) | Reuse Lab setups and create and remove test objects with project approval |
 | [**v1.4**](#v14--turn-a-bug-into-a-test) | Turn a recorded bug into a test that runs without you |
@@ -25,12 +25,9 @@ Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 
 ## v1.1 · Engine compatibility
 
-The first priority after v1.0 is to let teams use PawnWire without upgrading their Unreal projects. The goal is one source wheel for Windows x64. The installer must build against the engine selected by the project and stop if it cannot identify a match.
+**1.1.0-rc.1** adds UE 5.7 and 5.8 alongside 5.9 on Windows x64. The [installer](install.md#choosing-an-engine) checks the project association and builds for the selected engine. Shared clips can be read on Windows without Unreal.
 
-1. **Qualify UE 5.8 alongside 5.9.** Check existing features on both versions. A team on 5.9 must be able to update without losing functionality.
-2. **Evaluate UE 5.7 separately.** Include it in v1.1.0 if it passes in time. Otherwise ship 5.8 support first and publish the 5.7 result separately. Until a version passes, the installer continues to refuse it.
-
-**Done when** each supported engine passes the same checks for installation, live input, recording and offline reading, Lab mode, multiplayer, updates, removal and exclusion from Shipping builds. Publish the exact engine builds tested and any limits.
+The [compatibility results](validation.md#engine-compatibility-in-11-rc1) cover installation, gameplay, recording and Shipping exclusion. Before stable release, revisit the UE 5.7 fixed-position Combat example. The enemy can move out of range between placement and attack. A timeout leaves the hit unconfirmed.
 
 ## v1.2 · Works in your project
 

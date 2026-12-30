@@ -23,9 +23,8 @@
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimMontage.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "FXSystemComponent.h"
-#include "FXSystemAsset.h"
-#include "Blueprint/BlueprintExceptionInfo.h"
+#include "WireFX.h"
+#include "WireScriptException.h"
 #include "UObject/Stack.h"
 #include "Misc/OutputDeviceRedirector.h"
 #include "Misc/CoreDelegates.h"
@@ -227,7 +226,11 @@ void FRecorder::Hooks(bool Enable)
     {
         Listener.Reset(NewObject<UCaptureListener>());
         Listener->Owner = this;
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+        LastEnsureCount=FDebug::GetNumEnsureFailures();
+#else
         FCoreDelegates::OnEnsureFailed.AddRaw(this, &FRecorder::Ensure);
+#endif
         FBlueprintCoreDelegates::OnScriptException.AddRaw(this, &FRecorder::Script);
         GLog->AddOutputDevice(this);
     }
@@ -235,7 +238,11 @@ void FRecorder::Hooks(bool Enable)
     {
         GLog->RemoveOutputDevice(this);
         FBlueprintCoreDelegates::OnScriptException.RemoveAll(this);
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+        CountEnsures();
+#else
         FCoreDelegates::OnEnsureFailed.RemoveAll(this);
+#endif
         Probes.Flush(*this,TEXT("end"));
         Unbind();
         Listener->Owner = nullptr;
@@ -1108,13 +1115,30 @@ void FRecorder::Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const F
 
 void FRecorder::Ensure(const ANSICHAR*,const ANSICHAR*,int32,const TCHAR*,const TCHAR*) { ++Ensures; }
 
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+// Count once per process failure even when the dump is suppressed or repeated.
+void FRecorder::CountEnsures()
+{
+    const SIZE_T Now=FDebug::GetNumEnsureFailures();
+    Ensures+=int32(Now-LastEnsureCount);
+    LastEnsureCount=Now;
+}
+#endif
+
 void FRecorder::Drain()
 {
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+    if (bHooks) CountEnsures();
+#endif
     Drop(TEXT("diagnostics"),Overflow.exchange(0));
     const int32 Count = Ensures.exchange(0);
     if (Count)
     {
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+        auto E = Make(TEXT("diagnostics"),TEXT("ensure"),TEXT("process_counter"));
+#else
         auto E = Make(TEXT("diagnostics"),TEXT("ensure"),TEXT("process_delegate"));
+#endif
         E.Count = Count;
         E.Last = E.Time;
         Add(MoveTemp(E));
@@ -1143,7 +1167,7 @@ void FRecorder::Drain()
 
 void FRecorder::Script(const UObject* Context, const FFrame& Stack, const FBlueprintExceptionInfo& Info)
 {
-    const TCHAR* Type = LexBlueprintExceptionType(Info.GetType());
+    const TCHAR* Type = PawnWireScriptFault(Info.GetType());
     if (!Type || !IsInGameThread() || !IsValid(Context)) return;
     auto* Origin=Context->GetWorld();
     FString PeerWorld;

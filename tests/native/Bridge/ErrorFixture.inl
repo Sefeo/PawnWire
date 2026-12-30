@@ -82,6 +82,24 @@ static FString ErrorFixture(UWorld* World,const FString& Command)
         ensureAlwaysMsgf(false,TEXT("PawnWire expected: ensure logged as an error"));
         Severity->Set(Previous,ECVF_SetByConsole);
     }
+    else if(Command==TEXT("error_ensure_echo"))
+    {
+        GLog->Serialize(TEXT("Ensure condition failed: false"),ELogVerbosity::Error,TEXT("EnsureFailed"));
+    }
+    else if(Command==TEXT("error_ensure_category"))
+    {
+        GLog->Serialize(TEXT("PawnWire expected: independent error"),ELogVerbosity::Error,TEXT("EnsureFailed"));
+    }
+    else if(Command==TEXT("error_after_ensure"))
+    {
+        // A delayed echo is not another incident. A later independent error is.
+        auto Work=Async(EAsyncExecution::Thread,[]{
+            GLog->Serialize(TEXT("PawnWire expected: unrelated worker"),ELogVerbosity::Error,TEXT("LogOutputDevice"));
+        });
+        Work.Wait();
+        GLog->Serialize(TEXT("Ensure condition failed: false"),ELogVerbosity::Error,TEXT("EnsureFailed"));
+        GLog->Serialize(TEXT("PawnWire expected: unrelated later error"),ELogVerbosity::Error,TEXT("LogOutputDevice"));
+    }
     else if(Command==TEXT("error_key"))
     {
         auto* View=World->GetGameViewport();

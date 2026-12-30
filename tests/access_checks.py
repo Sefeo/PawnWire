@@ -284,6 +284,27 @@ def broken_blueprint(pid):
     print("a Blueprint that does not compile: blueprint_errors, then Play after the fix PASS")
 
 
+def cancelled_start(pid):
+    """Cancel a real queued request, then check an external start and a healthy retry."""
+    from tests import warm
+    play(pid, "stop")
+    send(pid, "access_cancel_next")
+    failed = play(pid, "start", expected="startup_failed")
+    assert failed["reason"], failed
+    state = play(pid, "status")
+    assert state["state"] == "none" and not state["mine"] and state["failure"], state
+    if pid in warm.editors("-PawnWireLocalReset"):
+        warm.local_start(pid, None)
+    else:
+        from tests.art_recheck_live import Stock
+        Stock().begin_play()
+    until("external Play after cancellation", lambda: play(pid, "status")["state"] == "playing", 30)
+    external = play(pid, "status")
+    assert not external["mine"] and not external.get("failure"), external
+    elsewhere(pid)
+    print("cancelled Play cleared ownership, external Play protected, healthy retry PASS")
+
+
 def blocked(pid):
     """A game thread that does not answer, as behind a dialog."""
     send(pid, "access_block")
@@ -308,6 +329,7 @@ def access(pid):
         twice(pid)
         two_players(pid)
         broken_blueprint(pid)
+        cancelled_start(pid)
         blocked(pid)
     finally:
         # The caller finishes in a Play world, whatever happened here.

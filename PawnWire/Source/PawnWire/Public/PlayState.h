@@ -6,6 +6,7 @@
 #include "EnhancedPlayerInput.h"
 #include "EnhancedActionKeyMapping.h"
 #include "InputAction.h"
+#include "Misc/EngineVersionComparison.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
@@ -70,6 +71,34 @@ struct FBinding
     }
 };
 
+// Borrow the resolved list only until the next mapping rebuild. The context
+// source list lacks per-player changes and cannot establish binding order.
+#if UE_VERSION_OLDER_THAN(5, 8, 0) || (defined(PW_TEST_HOST) && PW_TEST_HOST)
+inline TConstArrayView<const FEnhancedActionKeyMapping> LegacyMappings(const UEnhancedPlayerInput& Input)
+{
+    // 5.7 has no public view. Take the inherited getter's address where it
+    // is accessible, then invoke the base member on the real player input.
+    struct FMappingAccess : UEnhancedPlayerInput
+    {
+        static auto Getter() { return &FMappingAccess::GetEnhancedActionMappings; }
+    };
+    auto Getter = FMappingAccess::Getter();
+    using FExpected = const TArray<FEnhancedActionKeyMapping>& (UEnhancedPlayerInput::*)() const;
+    static_assert(std::is_same_v<decltype(Getter), FExpected>);
+    return (Input.*Getter)();
+}
+#endif
+
+inline TConstArrayView<const FEnhancedActionKeyMapping> ResolvedMappings(const UEnhancedPlayerInput* Input)
+{
+    if (!Input) return {};
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+    return LegacyMappings(*Input);
+#else
+    return Input->GetEnhancedActionMappingsView();
+#endif
+}
+
 // The ordered mapping list is cheap to compare. Allocate fresh handles only
 // on possession or mapping changes, never as part of an ordinary read.
 struct FCatalog
@@ -88,7 +117,7 @@ struct FCatalog
 
     bool Sync(UEnhancedPlayerInput* Input, bool Force)
     {
-        const auto View = Input ? Input->GetEnhancedActionMappingsView() : TConstArrayView<const FEnhancedActionKeyMapping>();
+        const auto View = ResolvedMappings(Input);
         bool Changed = Force || Owner.Get() != Input || Entries.Num() != View.Num();
         for (int32 I = 0; !Changed && I < View.Num(); ++I)
         {

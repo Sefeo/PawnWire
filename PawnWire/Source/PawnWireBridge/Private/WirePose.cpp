@@ -4,6 +4,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
+#include "Misc/EngineVersionComparison.h"
 
 namespace PawnWire
 {
@@ -89,16 +90,30 @@ void FWirePose::Sample(int64 Tick,bool Possessed)
          Attachment->GetOwner()!=AttachmentOwner.Get() || Attachment->GetWorld()!=Subject->GetWorld())))
     { Lost=true; return; }
     if (Frame.load(std::memory_order_relaxed)!=GFrameCounter) { ++Skipped; return; }
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+    // 5.7 allocates space for bones that this LOD does not populate. Check
+    // the exact index list supplied to FillComponentSpaceTransforms.
+    const auto IsPopulated=[this](int32 Index)
+    {
+        return Mesh->FillComponentSpaceTransformsRequiredBones.ContainsByPredicate(
+            [Index](FBoneIndexType Bone){ return int32(Bone)==Index; });
+    };
+#else
     static IConsoleVariable* const SafePoseVar=IConsoleManager::Get().FindConsoleVariable(TEXT("a.UseSafeMeshPoseIndices"));
     const bool CheckValid=SafePoseVar && SafePoseVar->GetBool();
     const auto& Valid=Mesh->GetValidMeshPoseTransforms();
+    const auto IsPopulated=[&](int32 Index)
+    {
+        return !CheckValid || !Valid.Num() || (Index<Valid.Num() && Valid[Index]);
+    };
+#endif
     const auto Basis=WorldSpace ? FTransform::Identity : Subject->GetActorTransform();
     FVector Positions[4];
     for (int I=0;I<Points.Num();++I)
     {
         const auto& P=Points[I];
         if (!Mesh->GetComponentSpaceTransforms().IsValidIndex(P.Index) ||
-            (CheckValid && Valid.Num() && (P.Index>=Valid.Num() || !Valid[P.Index])) || !Mesh->DoesSocketExist(P.Name))
+            !IsPopulated(P.Index) || !Mesh->DoesSocketExist(P.Name))
         { ++Skipped; return; }
         Positions[I]=Basis.InverseTransformPositionNoScale(Mesh->GetSocketLocation(P.Name));
         if (Positions[I].ContainsNaN()) { ++Skipped; return; }

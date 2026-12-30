@@ -12,7 +12,7 @@
 #include "GameFramework/PhysicsVolume.h"
 #include "GameFramework/PlayerState.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
-#include "FXSystemComponent.h"
+#include "WireFX.h"
 #include "GameplayTagAssetInterface.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/MeshComponent.h"

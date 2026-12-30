@@ -121,6 +121,44 @@ class InstallTest(unittest.TestCase):
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(one, cases))
 
+    def test_candidate_engine_is_checked_before_staging(self):
+        folder = self.root / "candidate"
+        project = make_project(folder, "5.8")
+        original = project.read_bytes()
+        before = snapshot(folder)
+        target = make_engine(self.root / "target", (5, 8, 3))
+        for dry in (True, False):
+            with patch.object(installer, "build") as build:
+                refused = self.install(folder, dry_run=dry)
+                self.assertEqual(refused["reason"], "engine_version", refused)
+                build.assert_not_called()
+                self.assertEqual(before, snapshot(folder))
+            result = self.install(folder, engine=str(target), dry_run=dry)
+            self.assertEqual(result["status"], "planned" if dry else "installed", result)
+            if not dry:
+                self.assertEqual(result["compiler"]["selected_msvc"], [])
+            self.assertEqual(result["engine"]["tested"], "5.8.4")
+            self.assertIn("5.8.4", installer.text(result))
+            self.assertIn("5.8.3", installer.text(result))
+            self.assertTrue(any("untested patch" in w for w in result["warnings"]))
+            if dry:
+                self.assertIn("untested patch", installer.text(result))
+            if dry:
+                self.assertEqual(before, snapshot(folder))
+                self.assertEqual(original, project.read_bytes())
+        self.assertEqual(json.loads(project.read_text(encoding="utf-8-sig"))["EngineAssociation"], "5.8")
+
+    def test_excluded_compiler_rolls_back_a_successful_build(self):
+        folder = self.root / "excluded"
+        make_project(folder)
+        write(folder / "toolchain.txt", "x")
+        before = snapshot(folder)
+        failed = self.install(folder)
+        self.assertEqual((failed["reason"], failed["undone"]), ("build_failed", True), failed)
+        self.assertIn("14.51", failed["message"])
+        Path(failed["log"]).unlink()
+        self.assertEqual(snapshot(folder), before)
+
     def test_a_failed_build_takes_everything_back(self):
         folder = self.root / "broken"
         make_project(folder)
@@ -186,7 +224,7 @@ class InstallTest(unittest.TestCase):
         nothing = lambda folder: None
         gone = subprocess.CompletedProcess([], 9009)
         disk = Namespace(free=1 << 20)
-        old = make_engine(self.root / "old", (5, 8, 0))
+        old = make_engine(self.root / "old", (5, 6, 1))
         cases = [("folder_not_ours", theirs, {}, ()), ("folder_not_ours", second, {}, ()), ("folder_not_ours", guide, {}, ()),
                  ("already_installed", installed, {}, ()), ("folder_not_ours", outside, {}, ()), ("no_project", two, {}, ()), ("no_project", broken, {}, ()),
                  ("project_read_only", read_only, {}, ()), ("skills_path", nothing, {"skills": ".."}, ()),

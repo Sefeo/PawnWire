@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cli import installer
-from tests.test_install import ENTRY, snapshot, write
+from tests.test_install import ENTRY, make_engine, snapshot, write
 from tests.test_install_update import CLI, GUIDE, PLUGIN, Case, built, entry, plugin
 
 
@@ -46,6 +46,57 @@ class RebuildTest(Case):
     def rebuild(self, folder, status, **options):
         with self.here(folder):
             return self.done("update", folder, status, **options)
+
+    def test_retarget_cannot_reuse_old_dlls_after_empty_success(self):
+        target = make_engine(self.root / "older", (5, 8, 4))
+        for copied in (False, True):
+            with self.subTest(copied=copied):
+                folder = self.project(f"retarget {copied}")
+                self.installed(folder, build_elsewhere=copied)
+                project = next(folder.glob("*.uproject"))
+                descriptor = json.loads(project.read_text(encoding="utf-8-sig"))
+                write(project, json.dumps({**descriptor, "EngineAssociation": "5.8"}))
+                write(folder / PLUGIN / "Binaries/Win64/Keep.dll", "mine")
+                before = snapshot(folder)
+                with patch.object(installer, "build", return_value="14.50.35732") as build:
+                    failed = self.rebuild(folder, "failed", engine=str(target))
+                build.assert_called_once()
+                self.assertEqual((failed["reason"], failed["restored"], failed["left"]), ("build_failed", True, []))
+                self.assertEqual(snapshot(folder), before)
+                self.rebuild(folder, "rebuilt", engine=str(target))
+                self.assertEqual((folder / PLUGIN / "Binaries/Win64/Keep.dll").read_text(), "mine")
+
+    def test_only_a_known_matching_engine_can_keep_incremental_outputs(self):
+        folder = self.project()
+        self.installed(folder)
+        with patch.object(installer, "build", return_value="14.50.35732"):
+            self.rebuild(folder, "rebuilt")
+            (folder / installer.LOCAL).unlink()
+            before = snapshot(folder)
+            failed = self.rebuild(folder, "failed")
+            self.assertTrue(failed["restored"])
+            self.assertEqual(snapshot(folder), before)
+
+    def test_teammate_retargets_after_clone(self):
+        folder = self.project()
+        self.installed(folder)
+        without_builds(folder)
+        (folder / installer.LOCAL).unlink()
+        project = next(folder.glob("*.uproject"))
+        descriptor = json.loads(project.read_text(encoding="utf-8-sig"))
+        descriptor["EngineAssociation"] = "5.8"
+        write(project, json.dumps(descriptor))
+        before = snapshot(folder)
+        target = make_engine(self.root / "older", (5, 8, 4))
+        with self.here(folder):
+            self.refused("engine_version", "update", folder)
+        self.assertEqual(snapshot(folder), before)
+        done = self.rebuild(folder, "rebuilt", engine=str(target))
+        self.assertEqual(done["engine"]["version"], "5.8.4")
+        self.assertNotIn("engine", self.manifest(folder))
+        local = json.loads((folder / installer.LOCAL).read_text(encoding="utf-8"))
+        self.assertEqual(local["engine"], "5.8.4")
+        self.assertEqual(project.read_bytes(), json.dumps(descriptor).encode())
 
     def test_it_builds_what_is_there_after_a_clone(self):
         folder = self.project()

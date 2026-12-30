@@ -16,6 +16,39 @@ from pathlib import Path
 from cli import pw
 
 
+class RecorderTrial(unittest.TestCase):
+    def test_isolated_store_preserves_engine_caches_and_custom_paths(self):
+        from tests import recorder_pawns
+        with tempfile.TemporaryDirectory() as tmp, patch.object(recorder_pawns.subprocess, "Popen") as popen:
+            common = Path(tmp, "UnrealEngine/Common")
+            for path in ("DerivedDataCache", "Zen/Data"):
+                (common / path).mkdir(parents=True)
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "UE-ZenDataPath": "custom"}):
+                os.environ.pop("UE-LocalDataCachePath", None)
+                popen.return_value.wait.return_value = 0
+                with redirect_stdout(io.StringIO()):
+                    store = recorder_pawns.run(tmp, Path(tmp, "WireTest.uproject"), "Level")
+                env = popen.call_args.kwargs["env"]
+                self.assertEqual(Path(env["LOCALAPPDATA"]), store)
+                self.assertEqual(env["UE-ZenDataPath"], "custom")
+                self.assertEqual(Path(env["UE-LocalDataCachePath"]), common / "DerivedDataCache")
+                self.assertEqual(os.environ["LOCALAPPDATA"], tmp)
+
+    def test_abnormal_exit_or_timeout_never_reaches_clip_judging(self):
+        from tests import recorder_pawns
+        with tempfile.TemporaryDirectory() as tmp, patch.object(recorder_pawns.subprocess, "Popen") as popen:
+            game = popen.return_value
+            game.wait.side_effect = [1, subprocess.TimeoutExpired("game", 150), 0]
+            with self.assertRaisesRegex(SystemExit, "code 1"):
+                recorder_pawns.run(tmp, Path(tmp, "first/WireTest.uproject"), "Level")
+            self.assertIn("-DisablePlugins=AIAssistant,ModelContextProtocol,AllToolsets", popen.call_args.args[0])
+            with self.assertRaisesRegex(SystemExit, "150 s"):
+                recorder_pawns.run(tmp, Path(tmp, "second/Game.uproject"), "Level")
+            self.assertFalse(any(a.startswith("-DisablePlugins") for a in popen.call_args.args[0]))
+            game.kill.assert_called_once()
+            game.wait.assert_called_with(timeout=30)
+
+
 class Recovery(unittest.TestCase):
     def setUp(self):
         self.launcher_env = os.environ.copy()
@@ -214,7 +247,9 @@ runpy.run_path('cli/pw.py', run_name='__main__')
 
     def check_editor_exit(self, diagnostics):
         root = Path(os.environ["PAWNWIRE_OUTPUT_DIR"])
-        (root/"WireTest.uproject").write_text("{}")
+        (root / "WireTest.uproject").write_text('{"EngineAssociation":"5.8"}')
+        (root / "Engine/Build").mkdir(parents=True, exist_ok=True)
+        (root / "Engine/Build/Build.version").write_text('{"MajorVersion":5,"MinorVersion":8,"PatchVersion":4}')
         script = """
 function Start-Process {
     New-Item -ItemType Directory -Force (Split-Path $launchLog) | Out-Null
@@ -222,7 +257,7 @@ function Start-Process {
     [pscustomobject]@{Id=2147483647; HasExited=$true; ExitCode=3}
 }
 try {
-    ./tools/Test-PIE.ps1 -Benchmark -StartupDiagnostics:($env:TEST_DIAG -eq '1') -LaunchAttempt 2 -EngineRoot dummy -HostRoot $env:PAWNWIRE_OUTPUT_DIR
+    ./tools/Test-PIE.ps1 -Benchmark -StartupDiagnostics:($env:TEST_DIAG -eq '1') -LaunchAttempt 2 -EngineRoot $env:PAWNWIRE_OUTPUT_DIR -HostRoot $env:PAWNWIRE_OUTPUT_DIR
 } catch {
     if ($_.Exception.Message -notlike '*editor exited (3)*') { throw }
     exit 0

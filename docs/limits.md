@@ -7,7 +7,7 @@ Read the part for what you want to do before you rely on a result. The words use
 - **Refused:** PawnWire says no.
 - **Never tried:** it may work or not.
 
-Everything was tested on one Windows 11 computer with Unreal Engine 5.9.0, mostly on Epic's templates and test projects. The runs and their results are in [what was tested](validation.md).
+The [validation record](validation.md#engine-compatibility-in-11-rc1) distinguishes 1.1 RC1 checks from earlier tests on Windows 11 with Unreal Engine 5.9.0. Most checks used Epic templates and test projects.
 
 ## Your project
 
@@ -15,7 +15,7 @@ Everything was tested on one Windows 11 computer with Unreal Engine 5.9.0, mostl
 
 **Visible editor startup.** On the test machine, Unreal reported graphics device loss shortly after Play began in 3 of 11 visible automated starts. Ten later starts at the original timing completed without device loss. The cause is unknown. If the editor crashes, keep its log and check the game state before repeating an action. See [the startup checks](validation.md#pre-freeze-verification-on-27-december-2026).
 
-**Supported:** Win64, Unreal Engine 5.9 Editor builds, Play in the editor, a possessed Character and Enhanced Input.
+**1.1 RC1 targets** Win64 Unreal Editor 5.7, 5.8 and 5.9, Play in Editor, a possessed Character and Enhanced Input.
 
 **Refused:** packaged games. PawnWire's modules are excluded from Shipping builds, and that exclusion was checked at startup and registration, not by playing a packaged game.
 
@@ -23,9 +23,16 @@ Everything was tested on one Windows 11 computer with Unreal Engine 5.9.0, mostl
 
 **Different versions:** the command line tool and the plugin must speak the same protocol, or nothing is sent. An adapter built with another version of `PawnWireAdapter.h` is refused until you rebuild.
 
+See [tested patches and compiler selection](install.md#choosing-an-engine) before switching engines. Rebuild from source for the new editor. The 1.0 RC2 installer accepts only UE 5.9.
+
+UE 5.7 and 5.8 lack the newer Play startup failure notification. PawnWire checks for cancellation and for a pending request that disappears. Cancellation and retry were tested on 5.8. A silent failure without a cancellation event or a status query remains unverified. After an uncertain start, inspect the editor and run `play status` before trying again.
+
+On the UE 5.7.4 Combat template, the enemy can leave the attack area after activation. The bundled fixed-position case has timed out after a completed tap. For a controlled example, use the [relative Lab setup](../examples/README.md#reproduce-one-hit-with-lab-mode) and check the hit and health receipts.
+
+UE 5.7 game UI inspection expects the standard viewport layer. A missing or ambiguous layer prevents inspection. Custom viewport layouts and embedded editor interactions still need verification. Ensure counts are process-wide and cannot identify the responsible world.
+
 **Never tried:**
 
-- Other engine versions, such as 5.8 or 5.7.
 - A project built on the Mover system.
 - A real project without Enhanced Input. One test pawn with direct key bindings was tried.
 - A spectator, or a real title menu that never possesses a pawn.

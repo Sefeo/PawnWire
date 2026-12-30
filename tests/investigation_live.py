@@ -3,8 +3,8 @@
 import time
 
 from cli import pw
-from .live import session, command
-from .match_live import finish, lanes, probe, submit, command as play, editor_python, stock
+from .live import session, command, check
+from .match_live import finish, lanes, probe, submit, command as play
 from .peer_state_live import change, setup
 
 
@@ -41,19 +41,14 @@ def capture(pid):
 
 
 def timing(call):
-    engine = stock()
-    old = float(editor_python(engine, "import unreal\nunreal.SystemLibrary.get_console_variable_float_value('t.MaxFPS')"))
-    def configure(cap, scale):
-        return float(editor_python(engine, f"""import unreal
-worlds = unreal.EditorLevelLibrary.get_pie_worlds(True)
-unreal.SystemLibrary.execute_console_command(None, 't.MaxFPS {cap}')
-for w in worlds:
-    unreal.GameplayStatics.set_global_time_dilation(w, {scale})
-unreal.GameplayStatics.get_global_time_dilation(worlds[-1])"""))
+    def configure(name):
+        return check(call("fixture", command="access_timing_" + name), "ok")
+
     try:
         for cap in (30,60):
             for scale in (1,.5):
-                assert configure(cap,scale)==scale
+                settings = configure(f"{cap}_" + ("half" if scale == .5 else "normal"))
+                assert settings["fps"] == cap and settings["worlds"] >= 2, settings
                 result = command(call,"observe","--peer","@c2","--trial",
                                  "do IA_Move --value=0,1 --seconds .25",expected="completed")
                 lane = result["lanes"][0]
@@ -61,7 +56,7 @@ unreal.GameplayStatics.get_global_time_dilation(worlds[-1])"""))
                 assert .25 <= lane["simulation_s"] <= .25 + lane["max_step_s"] + 1e-6
                 assert result["input_released"] and result["cleanup"]
     finally:
-        configure(old,1)
+        configure("restore")
 
 
 def verify(pid):

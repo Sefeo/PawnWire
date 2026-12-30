@@ -2,7 +2,7 @@
 #pragma once
 #include "PlayState.h"
 #include "WireErrors.h"
-#include "Blueprint/BlueprintExceptionInfo.h"
+#include "WireScriptException.h"
 #include "UObject/Stack.h"
 
 namespace PawnWire
@@ -46,6 +46,9 @@ class FRunDiagnostics final : public FOutputDevice
     TErrorList<8> Calls{false};
     const FName Net{TEXT("LogNet")};
     FEnsureDump Dump;
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+    FLegacyEnsure Legacy;
+#endif
     // Read by Serialize on any thread, so fixed once the device is attached.
     TArray<FAllowedError> Allow;
     std::atomic<int32> Matches[FAllowedError::Most]={};
@@ -61,7 +64,7 @@ class FRunDiagnostics final : public FOutputDevice
     }
     void Script(const UObject* Context,const FFrame& Stack,const FBlueprintExceptionInfo& Info)
     {
-        const TCHAR* Type=LexBlueprintExceptionType(Info.GetType());
+        const TCHAR* Type=PawnWireScriptFault(Info.GetType());
         if(!Type) return;
         if(!IsInGameThread() || !IsValid(Context)) { Unscoped=true; return; }
         UWorld* Origin=Context->GetWorld();
@@ -82,7 +85,9 @@ public:
         check(Allow.Num()<=FAllowedError::Most);
         if (History) Before=History->Keys();
         GLog->AddOutputDevice(this);
+#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 8, 0)
         FCoreDelegates::OnEnsureFailed.AddRaw(this,&FRunDiagnostics::Ensure);
+#endif
         FBlueprintCoreDelegates::OnScriptException.AddRaw(this,&FRunDiagnostics::Script);
     }
     virtual bool CanBeUsedOnAnyThread() const override { return true; }
@@ -93,6 +98,9 @@ public:
         if(Level==ELogVerbosity::Warning) Warning=true;
         if(Level==ELogVerbosity::Warning && DroppedCall(Category,Net,Text))
             Calls.Add(Category,Text,FPlatformTime::Seconds(),-1);
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+        if ((Level==ELogVerbosity::Warning || Level==ELogVerbosity::Error) && Legacy.Consume(Errors,Category,Text)) return;
+#endif
         if(Level!=ELogVerbosity::Error && Level!=ELogVerbosity::Fatal) { Dump.End(); return; }
         const auto Part=Dump.Take(Category,Text);
         int32 Allowed=-1;
@@ -114,8 +122,14 @@ public:
         if(!Attached) return;
         Attached=false;
         FBlueprintCoreDelegates::OnScriptException.RemoveAll(this);
+#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 8, 0)
         FCoreDelegates::OnEnsureFailed.RemoveAll(this);
+#endif
         GLog->RemoveOutputDevice(this);
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+        if (Legacy.Observed()) Ensured=true;
+        if (Legacy.Incomplete() || Errors.Dropped.load()) Unscoped=true;
+#endif
     }
     ~FRunDiagnostics() override { Detach(); }
     void Finish(const FObject& Result)

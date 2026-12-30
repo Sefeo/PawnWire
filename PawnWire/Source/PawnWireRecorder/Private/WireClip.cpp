@@ -130,7 +130,7 @@ static FData Row(const FObservation& E, double Start)
     R->SetNumberField(TEXT("seq"), E.Seq);
     R->SetStringField(TEXT("event"), E.Kind.ToString());
     R->SetStringField(TEXT("source"), E.Source.ToString());
-    if(E.Source==TEXT("process_log") || E.Source==TEXT("process_delegate"))
+    if(E.Source==TEXT("process_log") || E.Source==TEXT("process_delegate") || E.Source==TEXT("process_counter"))
         R->SetStringField(TEXT("scope"),TEXT("shared/unknown"));
     if (!E.Action.IsNone()) R->SetStringField(TEXT("action"), E.Action.ToString());
     if (E.Count > 1)

@@ -2,7 +2,7 @@
 
 With PawnWire a coding agent can play your game in the editor. It can read what is on screen and in memory, press keys, move, click menus, and then check whether the game did what it should.
 
-You need PawnWire [installed](install.md) with the bridge, in Unreal Engine 5.9 on Windows.
+You need PawnWire [installed](install.md) with the bridge, in a [matching Unreal Editor](install.md#choosing-an-engine) on Windows. After switching engine versions, rebuild the plugin and run `./Plugins/PawnWire/CLI/pw doctor` with live access enabled before sending input.
 
 ## Your first session
 

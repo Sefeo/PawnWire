@@ -93,7 +93,46 @@ def verify_health(result):
             "missing same-enemy HP change")
 
 
-def reproduce(pid, world, *, timeout=25):
+def relative_setup(run, case, folder, world, target):
+    """The 5.7 enemy can wander before the second placement. Never move the enemy."""
+    doc = prepare_case()
+    activation = dict(doc, steps=doc["steps"][:4] + ["setup inspect"])
+    started = case("activate", activation, target)
+    first, pose = started["rows"][2], started["rows"][-1]
+    require(not started["inherited_modified"] and "first_input" not in started
+            and first["actual"] == [150, 1750, 443] and pose["target"] == first["target"] != target,
+            "activation not confirmed")
+    near = ("nearby", "--class", "BP_CombatEnemy", "--cm", "100000", "--limit", "15")
+    seen = run(*near)
+    require(seen["truncated"] is False and len(seen["actors"]) == 1 and seen.get("origin") != "camera",
+            "need one enemy after activation")
+    actor = seen["actors"][0]
+    require(actor["class"] == "BP_CombatEnemy_C" and re.fullmatch(r"BP_CombatEnemy_C_\d+", actor["name"])
+            and re.fullmatch(r"t[\w-]+", actor["handle"]), "unexpected enemy")
+    obj = run("object", actor["handle"])
+    (folder / "enemy.json").write_text(json.dumps(obj), encoding="utf8")
+    x, y, z = obj["pos"]
+    require(obj["world"] == world and obj["class"] == actor["class"] and obj["object"] == actor["name"]
+            and all(type(v) in (int, float) and math.isfinite(v) for v in (x, y, z))
+            and obj["velocity"] == [0, 0, 0] and math.dist([x, y, z], [2790, 1750, 300]) <= 500,
+            "enemy not stationary in the Combat arena")
+    place = [round(x) - 105, round(y), 310]
+    command = f"setup place x={place[0]} y={place[1]} z=310 yaw=0 pitch=0"
+    positioned = case("prepare", dict(doc, steps=doc["steps"][:2] + [command, "setup inspect"]), pose["target"])
+    second, final = positioned["rows"][2:]
+    require(positioned["inherited_modified"] and "first_input" not in positioned
+            and second["actual"] == place and final["target"] == second["target"] != pose["target"]
+            and math.dist(final["actual"], place) <= 10 and final["look"] == [1, 0, 0], "placement not confirmed")
+    nearby = run(*near)
+    current = enemy(nearby)
+    require(current["name"] == actor["name"] and current["handle"] != actor["handle"], "enemy not reacquired")
+    check = run("object", current["handle"])
+    require(check["world"] == world and check["object"] == obj["object"] and check["class"] == obj["class"]
+            and check["uid"] == obj["uid"] and check["lifetime"] == obj["lifetime"], "enemy changed")
+    return final, nearby
+
+
+def reproduce(pid, world, *, timeout=25, relative=False):
     # Keep one installed CLI alive while the enemy moves. The shell stops on
     # the first failed command. Closing stdin never resubmits an uncertain tap.
     # Own the Python process directly. Killing a Windows batch wrapper can leave
@@ -125,7 +164,7 @@ def reproduce(pid, world, *, timeout=25):
             return reply
 
         try:
-            actor, result = encounter(run, world)
+            actor, result = encounter(run, world, relative=relative)
         finally:
             shell.stdin.close()
             try:
@@ -139,7 +178,7 @@ def reproduce(pid, world, *, timeout=25):
           "input", result["first_input"], "hit tick", result["rows"][8]["adapter"]["tick"])
 
 
-def encounter(run, world):
+def encounter(run, world, *, relative=False):
     folder = Path("Saved/PawnWire/Cases") / uuid.uuid4().hex
     folder.mkdir(parents=True)
     print("Evidence", folder, flush=True)
@@ -169,13 +208,16 @@ def encounter(run, world):
     near = ("nearby", "--class", "BP_CombatEnemy", "--cm", "100000", "--limit", "15")
     empty = run(*near)
     require(empty["truncated"] is False and not empty["actors"], "already activated")
-    prep = case("prepare", prepare_case(), initial["target"])
-    first, second, pose = (prep["rows"][i] for i in (2, 4, 5))
-    require(not prep["inherited_modified"] and "first_input" not in prep
-            and first["actual"] == [150, 1750, 443] and second["actual"] == [2650, 1800, 310]
-            and pose["target"] == second["target"] and math.dist(pose["actual"], second["actual"]) <= 10
-            and pose["look"] == [1, 0, 0], "placement not confirmed")
-    nearby = run(*near)
+    if relative:
+        pose, nearby = relative_setup(run, case, folder, world, initial["target"])
+    else:
+        prep = case("prepare", prepare_case(), initial["target"])
+        first, second, pose = (prep["rows"][i] for i in (2, 4, 5))
+        require(not prep["inherited_modified"] and "first_input" not in prep
+                and first["actual"] == [150, 1750, 443] and second["actual"] == [2650, 1800, 310]
+                and pose["target"] == second["target"] and math.dist(pose["actual"], second["actual"]) <= 10
+                and pose["look"] == [1, 0, 0], "placement not confirmed")
+        nearby = run(*near)
     actor = enemy(nearby)
     (folder / "nearby.json").write_text(json.dumps(nearby), encoding="utf8")
     result = case("attack", attack_case(actor), pose["target"])
@@ -188,8 +230,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pid", type=int)
     parser.add_argument("world")
+    parser.add_argument("--relative", action="store_true", help="place the player relative to the stationary enemy in the 5.7 arena")
     args = parser.parse_args()
     try:
-        reproduce(args.pid, args.world)
+        reproduce(args.pid, args.world, relative=args.relative)
     except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.TimeoutExpired) as error:
         sys.exit(f"Combat not verified. Do not replay in this Play. {error}")

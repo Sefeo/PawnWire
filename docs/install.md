@@ -6,31 +6,47 @@ Run every command on this page in PowerShell, from your project's folder (the on
 
 ## What you need
 
-- Windows, 64-bit, and Unreal Engine 5.9. It was tested with 5.9.0.
+- 64-bit Windows and a matching Unreal Editor installation for the plugin. The offline reader needs neither Unreal nor a compiler.
 - A C++ compiler and the Windows SDK, also for a project with only Blueprints: in the Visual Studio Installer, add **Desktop development with C++**. The free Build Tools are enough.
 - About 4 GB of free space on the project's drive.
 - [uv](https://docs.astral.sh/uv/), for the commands that start with `uvx`. The installed tool needs Python 3.10 or newer, or uv.
 - This project **closed** in Unreal, and no `%`, `!` or `^` in its path: Unreal's build script cannot handle them.
+
+## Choosing an engine
+
+| Project version | Patch used for testing | Installer availability |
+|---|---|---|
+| 5.9 | 5.9.0 | 1.1 RC1 and 1.0 RC2 |
+| 5.8 | 5.8.4 | 1.1 RC1 |
+| 5.7 | 5.7.4 | 1.1 RC1 with a [Combat example limitation](limits.md#your-project) |
+
+Use the same local 1.1 RC1 wheel on all three versions. Check its SHA-256 against the [validation record](validation.md#engine-compatibility-in-11-rc1). Rebuild the plugin for each engine. A DLL built for another editor may have an incompatible BuildId.
+
+The installer reads the project's `EngineAssociation` and checks the engine's own version file. If discovery fails, add `--engine "E:\Unreal Engine\UE_5.8"` to the install command for a 5.8 project. Use the matching installation folder on your machine. A known association that points to another engine is refused. The installer leaves the association unchanged.
+
+Compare the detected version with the tested patch in the dry run. Other patches on the same minor line may build, but need testing on your project. Use MSVC 14.50.35732 and Windows SDK 10.0.26100.0 to match the tested setup. Avoid MSVC 14.51. After switching a project to another supported engine, close Unreal and [rebuild the installed source](#update) against that engine. If your installed version only supports the old engine, update from a compatible wheel first.
+
+The installer backs up the existing build before rebuilding. When the recorded engine version differs or is missing, it requires fresh PawnWire editor DLLs and a fresh module receipt. Keep these files in the project, including when compiling in a separate folder.
 
 ## Install
 
 Put the path of your wheel file in place of the example, and keep the file's own name. First look at what would happen. This writes nothing:
 
 ```powershell
-uvx --from "C:\Downloads\pawnwire-1.0.0rc2-py3-none-any.whl" pw install --project . --dry-run
+uvx --from "C:\Downloads\pawnwire-1.1.0rc1-py3-none-any.whl" pw install --project . --dry-run
 ```
 
 It shows the engine and compiler it found, the change to your `.uproject`, every file, and what would stop the install. If it says `Agent guides: not copied`, add `--skills` as under [Choices](#choices). Then install:
 
 ```powershell
-uvx --from "C:\Downloads\pawnwire-1.0.0rc2-py3-none-any.whl" pw install --project .
+uvx --from "C:\Downloads\pawnwire-1.1.0rc1-py3-none-any.whl" pw install --project .
 ```
 
 It builds PawnWire with your project, which the installer says usually takes 2 to 5 minutes. It ends with `Installed: ...`. If the build fails, what it wrote is taken away again.
 
 If it copied the agent guides, open a **new** agent chat before you use them, because a chat that was already running may not see them. Then the guides named `pawnwire` are missing from its list of skills.
 
-The candidate tag is `v1.0.0-rc.2`. Use the local wheel until a public download is available.
+The candidate version is `1.1.0-rc.1`. Python spells it `1.1.0rc1`. The examples use a local wheel and do not require a published tag.
 
 **If you are an agent:** give the install at least 10 minutes or run it in the background. Add `--json` to get one reply with `status` and, if something is wrong, `reason` and `message`. `next` is a step for you: after a `failed` run the repair, and after a first install sometimes [the last step](#last-step-decide-about-an-adapter). Do not turn live access on yourself. Ask the user.
 
@@ -92,6 +108,8 @@ With the Recorder alone there is no live access, so only step 2 applies.
 
 From a checkout of this repository, `./pw.cmd install --project C:\Games\MyGame` does the same as the wheel.
 
+Before packaging a Blueprint-only project with a native example, [limit the example plugin to the editor](adapters.md#packaging-and-removal) in the project's `Plugins` list. Otherwise Unreal can stage the example's descriptor. The installer edits only the PawnWire entry.
+
 ## What gets written
 
 - The plugin, in `Plugins/PawnWire`, and the command line tool inside it, in `Plugins/PawnWire/CLI`.
@@ -107,7 +125,7 @@ Installing does not turn on live access and does not change your game's files.
 **To a newer version:** close the project in Unreal and run the newer wheel. Add `--dry-run` first to look.
 
 ```powershell
-uvx --from "C:\Downloads\pawnwire-1.0.0rc2-py3-none-any.whl" pw update --project .
+uvx --from "C:\Downloads\pawnwire-1.1.0rc1-py3-none-any.whl" pw update --project .
 ```
 
 Plugins outside the project folder are neither copied nor restored. The update keeps your choice of modules, unless you give `--modules`. If the build fails, the previous version comes back. If something stops the update halfway, run the same command again: it first puts the previous version back. Installed files that you changed, also while the update ran, are saved in `PawnWireKept` before they are replaced. In your `.uproject`, only PawnWire's own entry changes. If you edited that entry meanwhile, the file stays as it is and the answer says where the earlier one is saved. A changed example adapter stays as it is, and may need changes to build against the new version. If a guide's own folder is a link, nothing is written there, and the answer names it.
@@ -172,7 +190,7 @@ A refused or failed command names a code. From `install`, `update` and `uninstal
 
 | Code | Meaning | What to do |
 |---|---|---|
-| `no_engine`, `engine_version` | No engine found, or it is not 5.9 | Give `--engine PATH`, or use a 5.9 project |
+| `no_engine`, `engine_version` | The engine is missing, unsupported or mismatched | Check [engine selection](#choosing-an-engine) and give the matching `--engine PATH` |
 | `no_compiler`, `no_space`, `python_missing` | Something under [What you need](#what-you-need) is missing | Add it, open a new terminal and try again |
 | `no_project` | Not exactly one `.uproject` here | Give `--project` the folder or the file |
 | `editor_open` | The project is open, or an editor's project cannot be seen | Close Unreal |
@@ -182,7 +200,7 @@ A refused or failed command names a code. From `install`, `update` and `uninstal
 | `write_failed`, `remove_failed` | Windows refused to read, write or delete a file | Close the program that uses it, and run the same command again |
 | `install_running` | Another install or its build is still running | Wait for it to end |
 | `already_installed`, `not_installed` | The wrong command for what is there | `pw update`, or `pw install` |
-| `folder_not_ours` | Unexpected files, a linked `Plugins/PawnWire` folder or an `install.json` that points outside it | Check the paths and back up unexpected files before moving them. For a guide folder, `--skills none` also works |
+| `folder_not_ours` | Unexpected files, a linked `Plugins/PawnWire` folder, linked PawnWire editor outputs during an installed rebuild or an `install.json` that points outside the plugin | Check the paths and back up unexpected files before moving them. Use local binaries for the rebuild. For a guide folder, `--skills none` also works |
 | `not_a_bundle` | This copy of the tool, often the installed one, cannot do this | Run the command from the wheel or a checkout |
 | `plugins_need_pawnwire` | Removing it would break these plugins or code | Remove or disable them first, as under [Remove](#remove) |
 | `build_failed` | The build failed, and the run was undone | Read the log the answer names |

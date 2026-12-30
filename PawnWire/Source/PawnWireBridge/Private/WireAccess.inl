@@ -173,10 +173,12 @@
     void BindEditor()
     {
         if (!GIsEditor || !GEditor) return;
-        UE::Editor::PIE::OnPostStarted.AddRaw(this,&FPawnWireBridgeModule::PlayStarted);
+        FEditorDelegates::PostPIEStarted.AddRaw(this,&FPawnWireBridgeModule::PlayStarted);
+#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 9, 0)
         UE::Editor::PIE::OnStartupFailed.AddRaw(this,&FPawnWireBridgeModule::PlayFailed);
-        UE::Editor::PIE::OnCancel.AddRaw(this,&FPawnWireBridgeModule::PlayCancelled);
-        UE::Editor::PIE::OnShutdown.AddRaw(this,&FPawnWireBridgeModule::PlayEnded);
+#endif
+        FEditorDelegates::CancelPIE.AddRaw(this,&FPawnWireBridgeModule::PlayCancelled);
+        FEditorDelegates::ShutdownPIE.AddRaw(this,&FPawnWireBridgeModule::PlayEnded);
         auto Throttle=UEditorEngine::FShouldDisableCPUThrottling::CreateRaw(this,&FPawnWireBridgeModule::ClientConnected);
         ThrottleHandle=Throttle.GetHandle();
         GEditor->ShouldDisableCPUThrottlingDelegates.Add(MoveTemp(Throttle));
@@ -188,10 +190,12 @@
     void UnbindEditor()
     {
         if (!GIsEditor) return;
-        UE::Editor::PIE::OnPostStarted.RemoveAll(this);
+        FEditorDelegates::PostPIEStarted.RemoveAll(this);
+#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 9, 0)
         UE::Editor::PIE::OnStartupFailed.RemoveAll(this);
-        UE::Editor::PIE::OnCancel.RemoveAll(this);
-        UE::Editor::PIE::OnShutdown.RemoveAll(this);
+#endif
+        FEditorDelegates::CancelPIE.RemoveAll(this);
+        FEditorDelegates::ShutdownPIE.RemoveAll(this);
         if (GEditor)
             GEditor->ShouldDisableCPUThrottlingDelegates.RemoveAll(
                 [this](const UEditorEngine::FShouldDisableCPUThrottling& D){ return D.GetHandle()==ThrottleHandle; });
@@ -224,6 +228,7 @@
     void PlayStarted(const bool)
     {
         bPlayAsked=false;
+        PlayFailure.Reset();
         const auto Info=GEditor->GetPlayInEditorSessionInfo();
         const double Start=Info ? Info->PlayRequestStartTime : 0;
         if (!InPlay)
@@ -281,15 +286,22 @@
         return R;
     }
 
+    // UE 5.8 has no OnStartupFailed. Clear a vanished request even if nobody polls status,
+    // before a later external Play can be mistaken for a session PawnWire started.
+    void CheckPendingPlay()
+    {
+        if ((bPlayAsked || Preparing) && GIsEditor && GEditor && !GEditor->PlayWorld &&
+            !GEditor->IsPlaySessionInProgress()) // Includes a queued start.
+            PlayFailed(FText::FromString(TEXT("The Play request did not start.")));
+    }
+
     FObject PlayCommand(const FObject& Q)
     {
         const FString Action=Field(Q,TEXT("action"));
         if (!GIsEditor || !GEditor) return Status(TEXT("editor_required"));
+        CheckPendingPlay();
         if (Action==TEXT("status"))
         {
-            // A request that vanished without an event did not start either.
-            if (bPlayAsked && !GEditor->PlayWorld && !GEditor->IsPlaySessionInProgress())
-                PlayFailed(FText::FromString(TEXT("The Play request did not start.")));
             auto R=PlayRow(TEXT("ok"));
             if (!PlayFailure.IsEmpty()) R->SetStringField(TEXT("failure"),PlayFailure);
             return R;
@@ -351,6 +363,13 @@
         GEditor->RequestPlaySession(Params);
         // The editor starts it on a later frame, so this is remembered until an event answers.
         bPlayMine=bPlayAsked=true;
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+        if (CancelNextStart)
+        {
+            CancelNextStart=false;
+            GEditor->CancelRequestPlaySession();
+        }
+#endif
         return PlayRow(TEXT("requested"));
     }
 

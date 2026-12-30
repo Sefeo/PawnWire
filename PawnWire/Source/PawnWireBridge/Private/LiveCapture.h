@@ -9,7 +9,7 @@
 #include "UnrealClient.h"
 #include "Misc/FileHelper.h"
 #include "Misc/ScopeExit.h"
-#include "Slate/SGameLayerManager.h"
+#include "LiveGameLayer.h"
 
 namespace PawnWire
 {
@@ -62,11 +62,11 @@ struct FLiveCapture
         {
             // Backbuffers may already be discarded by the time a command reaches
             // the game thread. Redraw only the viewport widget for both modes.
-            auto Layer=V->GetGameLayerManager();
+            const auto Layer=GameLayerWidget(V);
             if (!Hud && !Layer) return Status(TEXT("game_layer_unavailable"));
-            const float Opacity=Hud ? 1.f : Layer->AsWidget()->GetRenderOpacity();
-            if (!Hud) Layer->AsWidget()->SetRenderOpacity(0.f);
-            ON_SCOPE_EXIT { if (!Hud) Layer->AsWidget()->SetRenderOpacity(Opacity); };
+            const float Opacity=Hud ? 1.f : Layer->GetRenderOpacity();
+            if (!Hud) Layer->SetRenderOpacity(0.f);
+            ON_SCOPE_EXIT { if (!Hud) Layer->SetRenderOpacity(Opacity); };
             auto Widget=V->GetGameViewportWidget();
             FIntVector Dims=FIntVector::ZeroValue;
             if (!Widget || !FSlateApplication::IsInitialized() ||

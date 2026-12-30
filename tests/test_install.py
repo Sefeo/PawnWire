@@ -44,6 +44,8 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")  # Emit compiler diagnostics even on Windows runners using cp1252.
 project = Path(next(a for a in sys.argv if a.startswith("-Project="))[9:])
 plugin = project.parent / "Plugins/PawnWire"
+if (project.parent / "toolchain.txt").exists():
+    print("Using Visual Studio 2026 14.51.36246 toolchain (path) and Windows 10.0.26100 SDK (path).")
 if (project.parent / "other build.txt").exists():
     print("Build.bat is already running, waiting for existing script to terminate...")
 print("[1/2] Compile [x64] WireRecorder.cpp", flush=True)
@@ -212,7 +214,7 @@ class EngineTest(unittest.TestCase):
 
     def test_which_engine(self):
         root = temporary(self)
-        good, patched, old = make_engine(root / "UE 5.9"), make_engine(root / "patched", (5, 9, 3)), make_engine(root / "old", (5, 8, 1))
+        good, patched, old = make_engine(root / "UE 5.9"), make_engine(root / "patched", (5, 9, 3)), make_engine(root / "old", (5, 6, 1))
         project = root / "Games/A/A.uproject"
         inside = good / "Games/B/B.uproject"
         with patch.object(installer, "registered_engine", lambda name: (good, "registry") if name in ("5.9", "{ID}") else (None, None)):
@@ -224,9 +226,104 @@ class EngineTest(unittest.TestCase):
             self.assertIn("--engine", self.reason("no_engine", installer.find_engine, project, ""))
             self.reason("no_engine", installer.find_engine, project, "{GONE}")
             self.reason("no_engine", installer.find_engine, project, "", str(root / "Games"))
-            self.assertIn("5.8.1", self.reason("engine_version", installer.find_engine, project, "", str(old)))
-            self.reason("engine_version", installer.find_engine, project, "5.8")
+            self.assertIn("5.6.1", self.reason("engine_version", installer.find_engine, project, "", str(old)))
+            self.reason("engine_version", installer.find_engine, project, "5.6")
             self.reason("engine_version", installer.find_engine, project, "5.8", str(good))
+
+    def test_matching_minor_and_project_identity(self):
+        root = temporary(self)
+        project = root / "Games/A.uproject"
+        older = make_engine(root / "labelled 5.9", (5, 8, 3))
+        newer = make_engine(root / "labelled 5.8")
+        find = installer.find_engine
+        with patch.object(installer, "registered_engine", return_value=(older, "registry")):
+            self.assertEqual(find(project, "5.8")["tested"], "5.8.4")
+            self.assertEqual(find(project, "{id}", older / "Engine")["version"], "5.8.3")
+            self.reason("engine_version", find, project, "{id}", newer)
+            self.reason("engine_version", find, project, "5.9")
+            self.reason("engine_version", find, older / "Game/Game.uproject", "", newer)
+        with patch.object(installer, "registered_engine", return_value=(None, None)):
+            self.assertIn("could not verify", find(project, "{id}", older)["found"])
+            self.assertEqual(find(project, "5.9", newer)["tested"], "5.9.0")
+            for hint, wrong in (("5.8", newer), ("5.9", older)):
+                message = self.reason("engine_version", find, project, hint, wrong)
+                self.assertIn(hint, message)
+                self.assertIn(find(project, "", wrong)["version"], message)
+            for hint in ("5.6", "5.10", "6.0"):
+                self.reason("engine_version", find, project, hint, newer)
+
+    def test_every_registered_and_explicit_minor_pair(self):
+        root = temporary(self)
+        project = root / "Game/Play.uproject"
+        expected = {"5.7": "5.7.4", "5.8": "5.8.4", "5.9": "5.9.0"}
+        # The labels disagree with the builds on purpose.
+        engines = {f"5.{minor}": make_engine(root / f"UE_5.{label}", (5, minor, 2))
+                   for minor, label in ((7, 9), (8, 7), (9, 8))}
+        for hint, tested in expected.items():
+            for actual, path in engines.items():
+                with self.subTest(hint=hint, actual=actual), \
+                        patch.object(installer, "registered_engine", return_value=(path, "registry")):
+                    for explicit in (None, path):
+                        if hint == actual:
+                            result = installer.find_engine(project, hint, explicit)
+                            self.assertEqual((result["path"], result["tested"], result["version"]),
+                                             (str(path), tested, actual + ".2"))
+                        else:
+                            message = self.reason("engine_version", installer.find_engine, project, hint, explicit)
+                            self.assertIn(hint, message)
+                            self.assertIn(actual + ".2", message)
+
+    def test_invalid_launcher_entries_do_not_hide_custom_registration(self):
+        root = temporary(self)
+        path = root / "Epic/UnrealEngineLauncher/LauncherInstalled.dat"
+        for rows in (None, [None, {"AppName": "UE_custom", "InstallLocation": None}]):
+            write(path, json.dumps({"InstallationList": rows}))
+            with patch.dict(installer.os.environ, {"ProgramData": str(root)}), \
+                    patch.object(installer, "registry", side_effect=[None, str(root)]):
+                self.assertEqual(installer.registered_engine("custom"), (root, "registered build"))
+
+    def test_module_names_alone_do_not_prove_the_expected_dlls_exist(self):
+        root = temporary(self)
+        binaries = root / installer.PLUGIN / "Binaries/Win64"
+        modules = {m: f"UnrealEditor-{m}.dll" for m in installer.MODULES["bridge"]}
+        receipt = binaries / "UnrealEditor.modules"
+        write(receipt, json.dumps({"Modules": modules}))
+        write(binaries / modules["PawnWire"], "core")
+        with self.assertRaisesRegex(installer.BuildFailed, "PawnWireBridge"):
+            installer.check_build(root, "bridge")
+        write(binaries / modules["PawnWireBridge"], "bridge")
+        installer.check_build(root, "bridge")
+        write(binaries / modules["PawnWireBridge"], "")
+        with self.assertRaisesRegex(installer.BuildFailed, "PawnWireBridge"):
+            installer.check_build(root, "bridge")
+        write(binaries / modules["PawnWireBridge"], "bridge")
+        modules["PawnWireBridge"] = modules["PawnWire"]
+        write(receipt, json.dumps({"Modules": modules}))
+        with self.assertRaisesRegex(installer.BuildFailed, "PawnWireBridge"):
+            installer.check_build(root, "bridge")
+
+    def test_invalid_build_metadata(self):
+        root = temporary(self)
+        engine = make_engine(root / "UE")
+        for value in (None, True, 9.1, -1, "9"):
+            write(engine / "Engine/Build/Build.version", json.dumps(
+                dict(MajorVersion=5, MinorVersion=value, PatchVersion=0)))
+            self.reason("no_engine", installer.find_engine, root / "A.uproject", "", engine)
+
+    @patch.object(installer, "sdk_versions", return_value=[(10, 0, 26100)])
+    @patch.object(installer, "compiler_versions")
+    def test_older_sdk_cannot_admit_1451(self, versions, sdk):
+        engine = make_engine(temporary(self) / "UE")
+        write(engine / "Engine/Config/Windows/Windows_SDK.json", json.dumps({
+            "MinVersion": "10.0.22621.0", "MaxVersion": "10.9.99999.0", "MinimumVisualCppVersion": "14.38.33130",
+            "BannedVisualCppVersions": [], "PreferredVisualCppVersions": ["14.44.35214-14.44.99999"]}))
+        versions.return_value = [(14, 51, 36246)]
+        found = installer.find_compiler(engine)
+        self.assertFalse(found["ok"])
+        self.assertIn("PawnWire", found["msvc_exclusions"]["14.51.36246"])
+        self.assertIn("PawnWire", self.reason("no_compiler", installer.check_compiler, found))
+        versions.return_value.append((14, 50, 35732))
+        self.assertEqual(installer.find_compiler(engine)["msvc"], ["14.50.35732"])
 
     def test_the_compiler_is_judged_by_the_engines_own_limits(self):
         engine = make_engine(temporary(self) / "engine")
@@ -240,8 +337,40 @@ class EngineTest(unittest.TestCase):
                     patch.object(installer, "sdk_versions", lambda: sdk):
                 found = installer.find_compiler(engine)
                 self.assertEqual(found["ok"], ok)
+                if banned in msvc:
+                    self.assertEqual(found["msvc_exclusions"]["14.50.35717"], "excluded by Unreal")
+                if old in msvc:
+                    self.assertIn("minimum", found["msvc_exclusions"]["14.30.1"])
                 if not ok:
                     self.reason("no_compiler", installer.check_compiler, found)
+
+    def test_logged_toolchain_uses_version_not_directory_or_display_preference(self):
+        root = temporary(self)
+        engine = make_engine(root / "UE")
+        write(engine / "Engine/Config/Windows/Windows_SDK.json", json.dumps({
+            "MinVersion": "10.0.22621.0", "MaxVersion": "10.9.99999.0", "MinimumVisualCppVersion": "14.38.33130",
+            "BannedVisualCppVersions": ["14.50.0-14.50.35722"], "PreferredVisualCppVersions": []}))
+        project = root / "Example.uproject"
+        compiler = {"msvc": ["14.50.35732", "14.44.35214"], "msvc_rejected": ["14.51.36246"]}
+        with patch.dict(os.environ, UE_SDKS_ROOT=""):
+            command = installer.build_command(engine, project, compiler)
+            self.assertIn("-CompilerVersion=14.50.35732", command)
+            for copied in (False, True):
+                planned = installer.planned_command({"path": engine}, project, copied, compiler)
+                self.assertEqual(planned[-1], command[-1])
+        with patch.dict(os.environ, UE_SDKS_ROOT="studio"):
+            self.assertEqual(installer.build_command(engine, project, compiler), installer.build_command(engine, project))
+        for version in ("14.50.35732", "14.50.35717", "14.44.35214", None):
+            line = f"Using Visual Studio {version} toolchain (MSVC/14.50.35717) and Windows 10.0.26100.0 SDK (path)."
+            write(engine / "Engine/fake.py", f"print({line!r})" if version else "print('Up to date')")
+            said = []
+            if version in ("14.50.35717", "14.44.35214"):
+                with self.assertRaisesRegex(installer.BuildFailed, version):
+                    installer.build(command, root / "log", said.append)
+            else:
+                selected = installer.build(command, root / "log", said.append)
+                self.assertEqual(selected, [version] if version else [])
+                self.assertEqual(any("unverified" in line for line in said), version is None)
 
     def test_the_editor_that_has_this_project_open(self):
         project = Path(r"C:\My Games\Гра\One.uproject")

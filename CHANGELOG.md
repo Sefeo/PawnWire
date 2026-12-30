@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.0-rc.1
+
+This Windows x64 release candidate adds UE 5.7 and 5.8 alongside 5.9. See [tested patches](docs/install.md#choosing-an-engine) and [validation](docs/validation.md#engine-compatibility-in-11-rc1).
+
+- Use one source wheel for C++ and Blueprint projects. The installer checks the engine association and requires fresh build outputs when retargeting.
+- Close Unreal and [update](docs/install.md#update) the plugin and CLI together. Rebuild native adapters against the selected editor. Live protocol 1, schema-1 clips and both case formats remain compatible.
+- On UE 5.7 the bundled Combat example can time out after a completed attack input. Use the [relative Lab setup](examples/README.md#reproduce-one-hit-with-lab-mode) for a controlled check and inspect the hit and health receipts.
+
 ## 1.0.0-rc.2
 
 Windows x64, Unreal Engine 5.9. Update the CLI and plugin together to use multiplayer trials and timed mapped actions. Existing case and clip formats are unchanged.

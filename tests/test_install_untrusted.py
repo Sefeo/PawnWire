@@ -41,6 +41,25 @@ class Untrusted(shared.Case):
     def untouched(self):
         self.assertEqual(snapshot(self.outside), self.mine)
 
+    def test_installed_rebuild_refuses_linked_outputs_before_backup(self):
+        for part in ("Binaries", "Binaries/Win64", "Binaries/Win64/UnrealEditor.modules"):
+            with self.subTest(part=part):
+                folder = self.installed(part.split("/")[-1])
+                place = folder / PLUGIN / part
+                if place.is_dir():
+                    shutil.rmtree(place)
+                else:
+                    place.unlink()
+                self.link(place)
+                with patch.object(installer, "installed_in", return_value=folder), \
+                        patch.object(installer, "set_aside") as backup, patch.object(installer, "build") as build:
+                    for dry in (True, False):
+                        self.refused("folder_not_ours", "update", folder, dry_run=dry)
+                    backup.assert_not_called()
+                    build.assert_not_called()
+                self.assertTrue(installer.linked(place))
+                self.untouched()
+
     def test_an_unfinished_update_undoes_only_what_an_update_writes(self):
         folder = self.installed()
         whole = {"in_place": True, "new": [], "folders": [], "saved": [], "adapters": [], "absent": []}

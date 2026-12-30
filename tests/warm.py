@@ -32,6 +32,9 @@ connect = live.session
 SESSIONS = Path(os.environ["LOCALAPPDATA"]) / "PawnWire/Sessions"
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = Path("Saved/PawnWire/Warm")
+LOCAL_LEVELS = {None: "start", "/Game/ThirdPerson/Lvl_ThirdPerson": "third",
+                "/Game/VehicleTemplate/Maps/Lvl_VehicleBasic": "vehicle", "/Game/Variant_Combat/Lvl_Combat": "combat"}
+local_pid = None
 
 
 def editors(marker):
@@ -119,7 +122,7 @@ def launch(engine, project, build, take=False, visible=False, no_setup=False):
     log = FOLDER / "launcher.log"
     command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                str(ROOT / "tools/Start-WarmHost.ps1"), "-EngineRoot", engine, "-HostRoot", project,
-               "-Minutes", "720"] + (["-Build"] if build else []) + (["-Visible"] if visible else [])
+               "-Minutes", "720", "-PythonExe", sys.executable] + (["-Build"] if build else []) + (["-Visible"] if visible else [])
     if no_setup:
         command.append("-NoSetup")
     begin = time.monotonic()
@@ -150,13 +153,72 @@ def stop(level=None):
         if "not currently running" not in str(error):
             raise
     if level:
-        done = stock.tool("editor_toolset.toolsets.python_scripting.PythonScriptingTools", "execute_python",
-                          script={"content": "import unreal\nunreal.get_editor_subsystem("
-                                             f"unreal.LevelEditorSubsystem).load_level({level!r})"})
+        scripting = "editor_toolset.toolsets.python_scripting.PythonScriptingTools"
+        try:
+            done = stock.tool(scripting, "execute_python",
+                              script={"content": "import unreal\nunreal.get_editor_subsystem("
+                                                 f"unreal.LevelEditorSubsystem).load_level({level!r})"})
+        except RuntimeError as error:
+            if str(error) != f"Toolset '{scripting}' not found":
+                raise
+            # 5.8 exposes SceneTools. Its load_level discards the engine's bool.
+            scene = "editor_toolset.toolsets.scene.SceneTools"
+            stock.tool(scene, "load_level", level_path=level)
+            done = stock.tool(scene, "get_current_level") == level
         if done not in (True, "true", "True"):
             stock.begin_play()    # Leave a usable session behind.
             raise SystemExit(f"level not loaded: {level}")
     return stock
+
+
+def control(call, action):
+    result = call("fixture", command="access_warm_" + action)
+    status = result.get("status")
+    if status not in (("playing", "pending", "stopped") if action == "status" else ("ok",)):
+        raise RuntimeError(f"warm {action} refused: {result}")
+    return status
+
+
+def local_start(pid, old, level=None):
+    """Start externally after teardown and after the held-input pipe is free."""
+    deadline = time.monotonic() + 60
+    requested = False
+    status = "unavailable"
+    while time.monotonic() < deadline:
+        try:
+            with connect(pid) as call:
+                status = control(call, "status")
+                row = call("describe") if requested and status == "playing" else {}
+        except (OSError, pw.WireError):
+            time.sleep(.1)
+            continue
+        if not requested and status == "stopped":
+            # A lost acknowledgement must never replay the request.
+            with connect(pid) as call:
+                control(call, LOCAL_LEVELS[level])
+            requested = True
+        elif row.get("status") == "ok" and row.get("world") and row["world"] != old and row.get("pawn"):
+            if level and re.sub(r"^UEDPIE_\d+_", "", row.get("map", "")) != level.rsplit("/", 1)[1]:
+                raise RuntimeError(f"wrong PIE level: {row.get('map')}, expected {level}")
+            return
+        time.sleep(.1)
+    raise RuntimeError(f"warm reset timed out: {status}, requested={requested}, level={level}")
+
+
+def reset(pid, old, level=None):
+    if pid != local_pid:
+        return start(pid, stop(level), old)
+    if level not in LOCAL_LEVELS:
+        raise ValueError(f"unsupported test level: {level}")
+    with connect(pid) as call:
+        status = control(call, "status")
+        if status == "playing":
+            if call("describe").get("world") != old:
+                raise RuntimeError("world changed before reset")
+            control(call, "stop")
+        elif status != "stopped" or old:
+            raise RuntimeError(f"unexpected Play state before reset: {status}")
+    local_start(pid, old, level)
 
 
 def start(pid, stock, old):
@@ -181,16 +243,26 @@ def session(pid):
             def keep(op, **kw):
                 if op == "finish_benchmark" or op == "fixture" and kw.get("command") == "done":
                     old = call("describe").get("world")
-                    ended.append((stop(), old))
+                    if pid == local_pid:
+                        if kw.get("expected_world", old) != old:
+                            raise RuntimeError("world changed before completion")
+                        control(call, "stop")
+                        ended.append((None, old))
+                    else:
+                        ended.append((stop(), old))
                     return {"status": "ok"}
                 return call(op, **kw)
             yield keep
     finally:
         if ended:
-            start(pid, *ended[-1])
+            if pid == local_pid:
+                local_start(pid, ended[-1][1])
+            else:
+                start(pid, *ended[-1])
 
 
 def main():
+    global local_pid
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("modules", nargs="*")
     parser.add_argument("--pid", type=int)
@@ -211,6 +283,14 @@ def main():
         parser.error("--no-setup needs --open")
     if args.take and (not (args.open or args.close) or args.modules and not args.open or args.map and not args.open):
         parser.error("--take only closes or replaces an editor. Its plugin is not this checkout's, so test nothing in it")
+    live.session = session    # Before anything imports a test module.
+    for module in args.modules:
+        if module.startswith("match_live:"):
+            from tests import match_live
+            try:
+                match_live.selected(module.partition(":")[2].split(","))
+            except ValueError as error:
+                parser.error(str(error))
     if args.open:
         if not args.engine or not args.project:
             parser.error("--open needs --engine and --project")
@@ -219,16 +299,16 @@ def main():
         if args.pid and not args.take:
             check_owner([args.pid])
         pid = args.pid or editor(0 if args.close else args.wait, args.take)
+    local_pid = pid if (args.modules or args.map) and pid in editors("-PawnWireLocalReset") else None
     folder = FOLDER
     folder.mkdir(parents=True, exist_ok=True)
     failed = []
-    live.session = session    # Before anything imports a test module.
     if args.map:
         # Without the leading slash, because Git Bash rewrites /Game into a Windows path.
         level = args.map if args.map.startswith("/") else "/Game/" + args.map
         begin = time.monotonic()
         old = world(pid)
-        start(pid, stop(level), old)
+        reset(pid, old, level)
         print(f"level {level} {time.monotonic() - begin:.1f} s")
     for index, module in enumerate(args.modules):
         name, _, only = module.partition(":")
@@ -241,7 +321,7 @@ def main():
                 error = f"{type(problem).__name__}: {problem}"
         closing = args.close and index == len(args.modules) - 1
         if not closing and world(pid) == old:    # It stopped early and may have left things in the level.
-            start(pid, stop(), old)
+            reset(pid, old)
         print(f"{'FAIL' if error else 'PASS'} {name} {time.monotonic() - begin:.1f} s", error[:600] if error else "",
               f"log={log}" if error else "", flush=True)
         failed += [name] if error else []

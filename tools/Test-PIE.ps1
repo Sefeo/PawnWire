@@ -19,9 +19,17 @@ param(
     # With -Benchmark: the editor draws on the screen, for a check which needs a real window, such as a minimized one.
     [switch]$Visible,
     [switch]$NoSetup,
-    [ValidateRange(5,1800)][int]$ReadinessTimeoutSeconds = 150
+    [ValidateRange(5,1800)][int]$ReadinessTimeoutSeconds = 150,
+    [string]$PythonExe
 )
 $ErrorActionPreference = 'Stop'
+# Isolated warm workers must use the caller's interpreter even with a different LOCALAPPDATA.
+$client = '.\pw.cmd'
+$clientArgs = @()
+if ($PythonExe) {
+    $client = (Resolve-Path -LiteralPath $PythonExe).Path
+    $clientArgs = @("$PSScriptRoot/../cli/pw.py")
+}
 if ($StartupDiagnostics -and !$Benchmark) { throw '-StartupDiagnostics requires -Benchmark' }
 if ($Faults -and !$Benchmark) { throw '-Faults requires -Benchmark. -Scenario Generic already has them.' }
 if ($NoSetup -and !$Benchmark) { throw "-NoSetup is for the warm editor only" }
@@ -41,11 +49,15 @@ if ($Scenario) {
     }
 }
 $project = (Resolve-Path -LiteralPath "$HostRoot/$ProjectName.uproject").Path
+$association = & "$PSScriptRoot/Get-EngineAssociation.ps1" -EngineRoot $EngineRoot -Project $project
 if ($Benchmark) {
     $launchLog = Join-Path (Split-Path $project) "Saved/Logs/PawnWire-$([guid]::NewGuid().ToString('N')).log"
 }
 $arguments = @(
     ('"' + $project + '"')
+    # Chromium exclusively locks files under Saved on 5.7. The menu privacy
+    # check must be able to read every candidate file during the session.
+    if ($Benchmark -and $association -eq '5.7') { '-nocef' }
     if ($Benchmark) { if ($Visible) { '-ResX=1280 -ResY=720' } else { '-RenderOffscreen -ResX=1280 -ResY=720' } }
     elseif ($RenderedUI) { '-RenderOffscreen -ResX=960 -ResY=540' } else { '-nullrhi' }
     if (!$Multiplayer) { '-ini:EditorPerProjectUserSettings:[/Script/UnrealEd.LevelEditorPlaySettings]:PlayNetMode=PIE_Standalone,PlayNumberOfClients=1,bLaunchSeparateServer=False' }
@@ -59,6 +71,11 @@ $arguments = @(
     if ($Benchmark) {
         ('-abslog="' + $launchLog + '"')
         "-PawnWireBenchmark -PawnWireLifetime=$TimeoutSeconds"
+        # Pin the reset route to this editor, including later warm invocations.
+        $plugins = (Get-Content -LiteralPath $project -Raw | ConvertFrom-Json).Plugins
+        if ($Faults -and !($plugins | Where-Object { $_.Name -eq 'ModelContextProtocol' -and $_.Enabled })) {
+            '-PawnWireLocalReset'
+        }
         # tests.warm reads this to refuse an editor that runs another checkout's plugin.
         ('-PawnWireCheckout="' + (Resolve-Path -LiteralPath "$PSScriptRoot/..").Path + '"')
         $ensures = if ($Faults) { 'core.EnsuresAreErrors 0,' }
@@ -104,7 +121,7 @@ try {
         }
         function Read-PawnWireHealth {
             try {
-                $probe = & .\pw.cmd --pid $editor.Id doctor --local 2>$null
+                $probe = & $client @clientArgs --pid $editor.Id doctor --local 2>$null
                 if ($LASTEXITCODE -eq 0 -and $probe) {
                     $sample = $probe | ConvertFrom-Json
                     if ($sample.pid -eq $editor.Id) { return $sample }
@@ -124,7 +141,7 @@ try {
                 $summary.failure_kind = if ($Stage -eq 'cli_failed') { $lastReason }
                     elseif ($Stage -eq 'rejected') { 'readiness_rejected' }
                     elseif ($editor.HasExited) { 'editor_exited' } else { 'readiness_timeout' }
-                $summary.process = if ($Stage -eq 'cli_failed') { 'pw.cmd' } else { 'UnrealEditor.exe' }
+                $summary.process = if ($Stage -eq 'cli_failed') { [IO.Path]::GetFileName($client) } else { 'UnrealEditor.exe' }
                 $summary.root_cause = 'unknown'
                 if ($StartupDiagnostics -and $Stage -eq 'failed') {
                     $summary.log_signal = Get-PawnWireStartupSignal
@@ -149,11 +166,11 @@ try {
             if ($editor.HasExited) { break }
             Start-Sleep -Seconds 2
             if ($editor.HasExited) { break }
-            $reply = & .\pw.cmd --pid $editor.Id describe --benchmark-ready $ProjectName 2>$null
+            $reply = & $client @clientArgs --pid $editor.Id describe --benchmark-ready $ProjectName 2>$null
             if (!$reply) {
                 $lastReason = if ($LASTEXITCODE -eq 3) { 'cli_import_memory_exhausted' } else { 'cli_no_response' }
                 Write-PawnWireHealth 'cli_failed'
-                throw "No readiness response from pw.cmd for PID $($editor.Id) (exit $LASTEXITCODE)" }
+                throw "No readiness response from $([IO.Path]::GetFileName($client)) for PID $($editor.Id) (exit $LASTEXITCODE)" }
             $state = $reply | ConvertFrom-Json
             $reason = $state.readiness
             # benchmark_readiness checks host, character, actions and pause first.
@@ -204,10 +221,12 @@ try {
     if ($Scenario) {
         $folder = "Saved/PawnWire/Cases/$Scenario-$($editor.Id)-$([guid]::NewGuid().ToString('N'))"
         Write-Output "Case receipts in $folder"
-        py -3 -u -m tests.scenario_live $editor.Id $folder "examples/cases/$($cases[0])" "examples/cases/$($cases[1])"
+        $suiteArgs = @("tests.scenario_live", $editor.Id, $folder, "examples/cases/$($cases[0])", "examples/cases/$($cases[1])")
     } else {
-        py -3 -u -m $suite $editor.Id
+        $suiteArgs = @($suite, $editor.Id)
     }
+    if ($PythonExe) { & $client -u -m @suiteArgs }
+    else { py -3 -u -m @suiteArgs }
     $clientCode = $LASTEXITCODE
     if (!$editor.WaitForExit(205000)) { throw "$ProjectName did not exit. Inspect $HostRoot/Saved/Logs." }
     if ($clientCode) { throw "PIE client exited with code $clientCode" }

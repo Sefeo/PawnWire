@@ -2,7 +2,7 @@
 
 An agent can start a listen or dedicated server with several players in one editor, drive each of them, compare what each machine sees, and check a claim such as "the server accepted the hit and the other client showed it".
 
-**Supported [within limits](limits.md#multiplayer):** one editor process on Win64 Unreal 5.9.0, up to three players with one local player each, and the older replication system. A fourth player and Iris are a preview.
+**Supported [within limits](limits.md#multiplayer):** one editor process on a [matching Win64 engine](install.md#choosing-an-engine), up to three players with one local player each, and the older replication system. A fourth player and Iris are a preview.
 
 ## Your first session
 

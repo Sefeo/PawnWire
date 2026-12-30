@@ -31,7 +31,10 @@ for source in project.parent.glob("Plugins/*/Source/**/*.cpp"):
     if b"PW_REHEARSAL_PLANTED_FAULT" in source.read_bytes():
         print(f"{source}(1): error C1189: #error:  PW_REHEARSAL_PLANTED_FAULT")
         sys.exit(6)
+if "-TargetType=Editor" in sys.argv:
+    print("Using Visual Studio 14.50.35732 toolchain (path) and Windows SDK")
 if "Shipping" in sys.argv:
+    print("Using Visual Studio 14.50.35732 toolchain (path) and Windows SDK", file=sys.stderr)
     dependencies = [{"Path": f"$(ProjectDir)/{project.name}", "Type": "UFS"}]
     for plugin in project.parent.glob("Plugins/*/*.uplugin"):
         for reference in json.loads(plugin.read_text(encoding="utf-8")).get("Plugins", []):
@@ -52,15 +55,29 @@ from pathlib import Path
 project = Path(next(a for a in sys.argv if a.startswith("-project="))[9:])
 root, name, engine = project.parent, project.stem, Path(__file__).parent
 (engine / "cook-arguments.txt").write_text(" ".join(sys.argv[1:]), encoding="utf-8")
+stock = (engine / "stock.txt").exists()
+if stock:
+    print("Running UnrealBuildTool.dll -Mode=ValidatePlatforms -OutputSDKs")
+elif not (engine / "silent.txt").exists():
+    version = "14.51.36246" if (engine / "wrong-compiler.txt").exists() else "14.50.35732"
+    print(f"Using Visual Studio {version} toolchain (path) and Windows SDK")
 paths = [f"$(ProjectDir)/{project.name}"]
 if (engine / "plant.txt").exists():
     paths.append("$(ProjectDir)/Plugins/PawnWire/PawnWire.uplugin")
-for folder in (root / "Binaries/Win64", root / "Saved/StagedBuilds/Windows" / name / "Binaries/Win64"):
-    folder.mkdir(parents=True, exist_ok=True)
-(root / f"Binaries/Win64/{name}-Win64-Shipping.target").write_text(json.dumps(
-    {"Configuration": "Shipping", "RuntimeDependencies": [{"Path": p, "Type": "UFS"} for p in paths]}))
 stage = root / "Saved/StagedBuilds/Windows"
-shutil.copyfile(Path(os.environ["SystemRoot"], "System32/cmd.exe"), stage / name / f"Binaries/Win64/{name}-Win64-Shipping.exe")
+binary = "UnrealGame" if stock else name
+target = "Engine" if stock else name
+receipt = (engine if stock else root) / "Binaries/Win64"
+destination = stage / target / "Binaries/Win64"
+for folder in (receipt, destination, stage / name):
+    folder.mkdir(parents=True, exist_ok=True)
+(receipt / f"{binary}-Win64-Shipping.target").write_text(json.dumps(
+    {"Configuration": "Shipping", "RuntimeDependencies": [{"Path": p, "Type": "UFS"} for p in paths]}))
+exe = f"{binary}-Win64-Shipping.exe"
+shutil.copyfile(Path(os.environ["SystemRoot"], "System32/cmd.exe"), destination / exe)
+if stock:
+    shutil.copyfile(project, stage / name / project.name)
+    (receipt / exe).write_bytes(b"different")
 for kind in ("UFSFiles", "NonUFSFiles"):
     (stage / f"Manifest_{kind}_Win64.txt").write_text("Game/Content/A.uasset\\t1\\n")
 '''
@@ -76,6 +93,8 @@ def script(name, *arguments):
 def make_templates(engine):
     for name in ("TP_Blank", "TP_BlankBP"):
         folder = engine / "Templates" / name
+        if name == "TP_Blank":
+            (folder / "Source").mkdir(parents=True, exist_ok=True)
         write(folder / "Config/DefaultEngine.ini", "[x]\n")
         write(folder / "Config/DefaultGame.ini", "[y]\n")
         write(folder / f"{name}.uproject", '{\n\t"FileVersion": 3,\n\t"EngineAssociation": ""\n}\n')
@@ -110,6 +129,21 @@ def make_wheel(source, target, changes=()):
             archive.writestr(f"pawnwire/{name}", dict(changes).get(name, lambda d: d)(data))
         archive.writestr("pawnwire-1.dist-info/RECORD", "")
     return target
+
+
+class EngineDiscoveryTest(unittest.TestCase):
+    def test_only_use_automatic_discovery_for_the_requested_build(self):
+        root = temporary(self)
+        engine = make_engine(root / "target", (5, 8, 4))
+        trial = rehearsal.Rehearsal(root / "trial")
+        trial.state = {"engine": str(engine)}
+        self.assertEqual(trial.association(), "5.8")
+        with patch.object(installer, "registered_engine", return_value=(engine, "registry")) as resolve:
+            self.assertEqual(trial.blueprint_engine_args(), [])
+            resolve.assert_called_once_with("5.8")
+            for other in (root / "another", None):
+                resolve.return_value = (other, None)
+                self.assertEqual(trial.blueprint_engine_args(), ["--engine", str(engine)])
 
 
 class Offline(rehearsal.Rehearsal):
@@ -213,6 +247,84 @@ class StepsTest(unittest.TestCase):
         self.assertIn("checkout: changed: cli/clips.py", said)
         self.assertIn("checkout: new: cli/new.py", said)
 
+    def test_frozen_resume(self):
+        engine = self.root / "frozen-engine"
+        shutil.copytree(self.engine, engine)
+        templates = engine / "Templates"
+        write(templates / "TP_Blank/TP_Blank.uproject", '{"Modules":[{"Name":"TP_Blank"}]}')
+        write(templates / "TP_Blank/Source/TP_Blank/TP_Blank.Build.cs", "// rules")
+        write(engine / "Engine/Config/Windows/Windows_SDK.json", "{}")
+        write(engine / "Engine/Binaries/Win64/UnrealEditor.exe", "fixture")
+        for plugin in ("ChaosVehiclesPlugin", "GameplayAbilities", "CommonUI"):
+            write(engine / f"Engine/Plugins/{plugin}.uplugin", "{}")
+        for name in ("TP_ThirdPersonBP", "TP_TopDownBP", "TP_VehicleAdvBP"):
+            write(templates / name / f"{name}.uproject", "{}")
+            write(templates / name / "Config/DefaultEngine.ini", "[x]")
+        for level in ("TP_ThirdPersonBP/Content/ThirdPerson/Lvl_ThirdPerson.umap",
+                      "TP_VehicleAdvBP/Content/VehicleTemplate/Maps/Lvl_VehicleBasic.umap",
+                      "TemplateResources/Standard/Variant_Combat/Content/Lvl_Combat.umap",
+                      "TemplateResources/Standard/Variant_Strategy/Content/LVL_Strategy.umap"):
+            write(templates / level, "level")
+        run = self.root / "frozen"
+        args = ["--destination", run]
+        freeze = ["freeze", *args, "--engine", engine, "--wheel", self.wheel, "--source", self.source, "--earlier"]
+        with patch.object(installer, "registered_engine", return_value=(engine, None)), \
+                patch.object(installer, "find_compiler", return_value={"ok": True}), \
+                patch.object(Offline, "blueprint_engine_args", return_value=["--engine", str(engine)]), \
+                patch.dict(os.environ, {"UE_SDKS_ROOT": "x"}):
+            self.assertIn("same file", call(*freeze, self.wheel)[1])
+            (templates / level).unlink()
+            self.assertIn("LVL_Strategy", call(*freeze, self.earlier)[1])
+            self.assertFalse(run.exists())
+            write(templates / level, "level")
+            code, said = call(*freeze, self.earlier)
+            self.assertEqual(code, 0, said)
+            with Offline(run).exclusive_run():
+                self.assertIn("run.lock", call("run", *args)[1])
+            self.assertIn("another --engine", call("run", *args, "--engine", self.engine)[1])
+            self.assertIn("another --wheel", call("run", *args, "--wheel", self.earlier)[1])
+            code, said = call("run", *args, "cpp-install")
+            self.assertEqual(code, 0, said)
+            self.assertIn("cpp-update", call("list", *args)[1])
+            for path in (next((run / "logs").glob("*editor.log")), run / "cpp-before-install.json",
+                         next((run / "Cpp game").glob("*.uproject")), engine / "Engine/Build/Build.version",
+                         next((run / "Local/PawnWire").rglob("*.json")), run / "state.json", self.wheel):
+                original = path.read_bytes()
+                try:
+                    path.unlink()
+                    self.assertEqual(call("run", *args, "cpp-update")[0], 2, path)
+                finally:
+                    path.write_bytes(original)
+            broken = self.root / "interrupted"
+            shutil.copytree(run, broken)
+            partial = broken / "Cpp game/Content/partial.txt"
+
+            def interrupt():
+                write(partial, "interrupted")
+                raise KeyboardInterrupt
+
+            with patch.object(Offline, "step_cpp_update", side_effect=interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    call("run", "--destination", broken, "cpp-update")
+            self.assertTrue(partial.exists())
+            with patch.object(Offline, "pw") as installer_call:
+                self.assertIn("unfinished mutation", call("run", "--destination", broken)[1])
+                installer_call.assert_not_called()
+            code, said = call("run", *args, "cpp-update")
+            self.assertEqual(code, 0, said)
+            self.assertIn("finish cpp-shipping", call("run", *args, "cpp-bridge")[1])
+            code, said = call("run", *args, *list(rehearsal.STEPS)[2:])
+            self.assertEqual(code, 0, said)
+            self.assertEqual(call("run", *args)[0], rehearsal.OPEN)
+            code, said = call("run", *args, "shipping-adapters")
+            self.assertEqual(code, 0, said)
+            self.assertEqual(call("list", *args)[0], 0)
+            state = rehearsal.load(run / "state.json")
+            self.assertEqual([a["step"] for a in state["attempts"] if a["status"] == "passed"],
+                             [*rehearsal.STEPS, *rehearsal.EXTRA])
+            next((run / "Prebuilt").rglob("*.dll")).unlink()
+            self.assertIn("evidence changed", call("run", *args)[1])
+
     def test_a_missing_step_and_a_missing_earlier_wheel_are_open(self):
         folder = self.root / "open"
         code, said = call("run", "--destination", folder, "--wheel", self.wheel, "--engine", self.engine, "cpp-install")
@@ -258,9 +370,60 @@ class StepsTest(unittest.TestCase):
         self.assertEqual(code, 0, said)
         # A project without an adapter gets one in the copy, and the editor is then built once more.
         project, cook = folder / "BP game", self.root / "cook-bp"
-        code, said = script("Test-Shipping.ps1", "-EngineRoot", self.engine, "-Project", project, "-Destination", cook)
+        code, said = script("Test-Shipping.ps1", "-EngineRoot", self.engine, "-Project", project, "-Destination", cook,
+                            "-CompilerVersion", "14.50.35732")
         self.assertEqual(code, 0, said)
         self.assertIn("PASS Shipping cook", said)
+        self.assertIn("Shipping MSVC 14.50.35732", said)
+        self.assertIn("Editor adapter MSVC 14.50.35732", said)
+        code, said = script("Test-Shipping.ps1", "-EngineRoot", self.engine, "-Project", project,
+                            "-Destination", self.root / "not-a-control", "-UnscopedControl")
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("requires an unscoped", said)
+        self.assertTrue((cook / "Plugins/WireCombat/Binaries/Win64/UnrealEditor-WireCombat.dll").is_file())
+        self.assertIn("-ubtargs=-CompilerVersion=14.50.35732",
+                      (self.engine / "Engine/cook-arguments.txt").read_text(encoding="utf-8"))
+        path = next(project.glob("*.uproject"))
+        original = path.read_bytes()
+        descriptor = rehearsal.load(path)
+        next(p for p in descriptor["Plugins"] if p["Name"] == "WireCombat").pop("TargetAllowList")
+        try:
+            rehearsal.save(path, descriptor)
+            refused = self.root / "unrestricted"
+            code, said = script("Test-Shipping.ps1", "-EngineRoot", self.engine, "-Project", project,
+                                "-Destination", refused)
+            self.assertNotEqual(code, 0, said)
+            self.assertIn("explicit editor-only", said)
+            self.assertFalse(refused.exists())
+        finally:
+            path.write_bytes(original)
+        silent = self.engine / "Engine/silent.txt"
+        write(silent, "x")
+        try:
+            code, said = script("Test-Shipping.ps1", "-EngineRoot", self.engine, "-Project", project,
+                                "-Destination", self.root / "cook-silent", "-CompilerVersion", "14.50.35732")
+            self.assertNotEqual(code, 0, said)
+            self.assertIn("No Shipping toolchain reported", said)
+        finally:
+            silent.unlink()
+        stock = self.engine / "Engine/stock.txt"
+        write(stock, "x")
+        try:
+            code, said = script("Test-Shipping.ps1", "-EngineRoot", self.engine, "-Project", project,
+                                "-Destination", self.root / "cook-stock")
+            self.assertNotEqual(code, 0, said)
+            self.assertIn("staged game differs", said)
+        finally:
+            stock.unlink()
+        wrong = self.engine / "Engine/wrong-compiler.txt"
+        write(wrong, "x")
+        try:
+            code, said = script("Test-Shipping.ps1", "-EngineRoot", self.engine, "-Project", project,
+                                "-Destination", self.root / "cook-wrong", "-CompilerVersion", "14.50.35732")
+            self.assertNotEqual(code, 0, said)
+            self.assertIn("Unexpected Shipping toolchain 14.51.36246", said)
+        finally:
+            wrong.unlink()
         self.assertTrue((cook / "Plugins/WireCombat/WireCombat.uplugin").is_file())
         self.assertNotIn("-skipbuildeditor", (self.engine / "Engine/cook-arguments.txt").read_text(encoding="utf-8"))
         self.assertEqual((cook / "TP_BlankBP.uproject").read_bytes(), (project / "TP_BlankBP.uproject").read_bytes())
@@ -313,6 +476,43 @@ def receipt(*paths, plugins=()):
 
 
 class JudgeTest(unittest.TestCase):
+    def test_manual_commands_cannot_modify_a_frozen_rehearsal(self):
+        folder = temporary(self)
+        rehearsal.save(folder / "state.json", {"freeze": "pinned"})
+        with patch.object(subprocess, "Popen") as launch:
+            for command in ("editor", "pw"):
+                code, said = call(command, "--destination", folder, "cpp", "--", "uninstall")
+                self.assertEqual(code, 2)
+                self.assertIn("separate verified copy", said)
+            launch.assert_not_called()
+
+    def test_project_disables_only_present_stock_tools(self):
+        root = temporary(self)
+        engine = make_engine(root / "UE", (5, 8, 4))
+        write(engine / "Templates/T/T.uproject", '{"Plugins":[{"Name":"AllToolsets","Enabled":true}]}')
+        write(engine / "Engine/Plugins/Experimental/ModelContextProtocol.uplugin", "{}")
+        runner = rehearsal.Rehearsal(root)
+        runner.state = {"engine": str(engine), "projects": {}}
+        folder = runner.new_project("cpp", "T")
+        project = json.loads((folder / "T.uproject").read_text(encoding="utf-8"))
+        self.assertEqual(project["EngineAssociation"], "5.8")
+        plugins = project["Plugins"]
+        self.assertEqual(plugins, [{"Name": "ModelContextProtocol", "Enabled": False}])
+
+    def test_blueprint_template_omits_only_empty_modules_before_install(self):
+        root = temporary(self)
+        engine = make_engine(root / "UE", (5, 8, 4))
+        runner = rehearsal.Rehearsal(root)
+        runner.state = {"engine": str(engine), "projects": {}}
+        template = engine / "Templates/TP_BlankBP/TP_BlankBP.uproject"
+        for key, modules in (("bp", []), ("prebuilt", [{"Name": "Game"}])):
+            write(template, json.dumps({"Modules": modules}))
+            folder = runner.new_project(key, "TP_BlankBP")
+            original = json.loads(runner.state["projects"][key]["uproject"])
+            self.assertEqual(original, rehearsal.load(folder / template.name))
+            self.assertEqual(original.get("Modules"), modules or None)
+            self.assertEqual(rehearsal.load(template)["Modules"], modules)
+
     def test_only_observed_collection_directories_are_editor_outputs(self):
         project = temporary(self)
         (project / "Content").mkdir()

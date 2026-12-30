@@ -208,7 +208,7 @@ FObject ActionStep(const FObject& Q,bool Dry)
     const auto Listener=FBlueprintCoreDelegates::OnScriptException.AddLambda(
         [&ScriptError](const UObject*,const FFrame&,const FBlueprintExceptionInfo& Info)
         {
-            if (IsInGameThread() && LexBlueprintExceptionType(Info.GetType())) ScriptError=true;
+            if (IsInGameThread() && PawnWireScriptFault(Info.GetType())) ScriptError=true;
         });
     Pin.Dispatch(Fn);
     FBlueprintCoreDelegates::OnScriptException.Remove(Listener);

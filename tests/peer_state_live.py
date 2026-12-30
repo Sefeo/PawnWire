@@ -24,10 +24,10 @@ OTHERS = {"listen": ["@c2"], "dedicated": ["@c1", "@c2"]}
 
 def push_model(pid, on):
     command(pid, "play", "stop", "--any")
-    said = editor_python(stock(), "import unreal\n"
-                         f"unreal.SystemLibrary.execute_console_command(None, 'Net.IsPushModelEnabled {on}')\n"
-                         "str(unreal.SystemLibrary.get_console_variable_int_value('Net.IsPushModelEnabled'))")
-    assert str(on) in str(said), said
+    with session(pid) as call:
+        result = check(call("fixture", command=f"access_push_{on}"), "ok")
+        if on != "restore":
+            assert result["push"] == on, result
 
 
 def fixtures(call, owner="@c2"):
@@ -610,8 +610,7 @@ def verify(pid, only=()):
         # Run only when named: one dedicated match on Iris with Push Model on, which every check shares.
         if "iris" in only:
             from .peer_tools_live import iris_match
-            editor_python(stock(), "import unreal\nunreal.SystemLibrary.execute_console_command("
-                                   "None, 'Net.IsPushModelEnabled 1')")
+            push_model(pid, 1)
             iris_match(pid, on_iris)
             iris_match(pid, fixed_on_iris)    # A match of its own, as the fixes move and replace things.
             only = tuple(n for n in only if n != "iris") or ("none",)
@@ -649,9 +648,10 @@ def verify(pid, only=()):
             with session(pid) as call:
                 fixed(call)
     finally:
-        push_model(pid, 0)
-        # One player again, so that tests.warm finds this editor next time.
-        command(pid, "play", "restart", "--any", "--single")
+        try:
+            push_model(pid, "restore")
+        finally:
+            command(pid, "play", "restart", "--any", "--single")
     assert not failed, failed
 
 
