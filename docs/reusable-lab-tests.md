@@ -52,7 +52,7 @@ Run the main variant again in that same Play session, this time with a separate 
 ./pw.cmd case examples/lab/crate.pw.json --lab-setup examples/lab/crate.setup.json --allow-setup --variant main --output changed-start.json
 ```
 
-Expect `lab_mismatch`, an `INCONCLUSIVE` verdict and exit code 1. The setup requires 100 steam and the game has 90. No crate should be allocated and no case input should be sent. This refusal is the expected result of this third check.
+Expect `lab_mismatch`, an `INCONCLUSIVE` verdict and exit code 1. The setup requires 100 steam and the game has 90. No crate should be allocated and no case input should be sent. This refusal is the expected result of this third check. Scripts should read the receipt’s `verdict` because both `FAIL` and `INCONCLUSIVE` return exit code 1.
 
 To repeat the original comparison, stop Play, start again and confirm the starting conditions. If the game saved the spent steam, restore the intended test save first. Keep the control first so it leaves the required steam available for the main run.
 
@@ -60,7 +60,7 @@ To repeat the original comparison, stop Play, start again and confirm the starti
 
 Start with one fact that would invalidate the test if it were wrong. An [adapter](adapters.md) exposes a fact as a named read of game state. In the Workshop example, the triple `["workshop.inventory", "steam", 100]` means the inventory read must report exactly 100 steam.
 
-With Lab mode enabled, inspect the project before writing the file.
+With Lab mode enabled, inspect the project before writing the file. If you installed PawnWire in your project, open PowerShell in the project root, replace `./pw.cmd` with `./Plugins/PawnWire/CLI/pw.cmd` and use paths relative to that folder.
 
 ```powershell
 ./pw.cmd describe --json
@@ -71,7 +71,9 @@ Use the project's exact name and the map name without the Play prefix such as `U
 
 ### Check a starting state without creating an actor
 
-If gameplay already provides everything you need, use an empty `create` list and omit `after`. For example, save this as `inventory.setup.json` in the checkout root.
+**Even with `"create": []`, you still need Play and control, Lab mode and `--allow-setup`.** An empty list skips actor creation. Omit `after` in this case.
+
+If you ran the crate example, restart Play first. The hit left only 90 steam, and creating a crate marked that session as modified. For Workshop, save the following as `inventory.setup.json` in the source checkout root.
 
 ```json
 {
@@ -100,7 +102,7 @@ Pair it with a case that works with the original two objects. Save this as `inve
 ./pw.cmd case inventory.pw.json --lab-setup inventory.setup.json --allow-setup --output inventory-result.json
 ```
 
-This case reads the original objects without intervening. A guard alone can leave a clean Play clean. The original crate case needs a third object, so it still needs the crate setup.
+This case reads the original objects without intervening. Expect `"clean_pass": true` if this case passes in an unmodified Play session with known history. An empty `create` list cannot clear a previous modification. The original crate case needs a third object, so it still needs the crate setup.
 
 ### Create temporary actors
 
@@ -116,14 +118,34 @@ Use the [complete crate setup](../examples/lab/crate.setup.json) as a starting p
 
 If a condition must still hold immediately before input, include it in `ready`. A failed readiness check stops the run immediately. A wait in the case body runs too late to fix it.
 
-**Choose what to reuse.** Use variants when the cases share most steps. In the crate case, `{"main": "key F --ticks 3"}` runs only in the main variant, and the control supplies its own checks. For a different sequence, write a second `.pw.json` file and pass the same `--lab-setup` path. Give each run its own receipt. Never carry an actor handle from one run into another.
+### Reuse the steps or just the setup
+
+Use variants when the runs share most steps. Here are the `variants` and `steps` fields from the [crate case](../examples/lab/crate.pw.json).
+
+```json
+{
+  "variants": {
+    "main": {},
+    "control": {"checks": [["seen.selected", "==", true], ["seen.health", "==", 100], ["seen.steam", "==", 100]]}
+  },
+  "steps": [
+    "key T --ticks 3", "key T --ticks 3", "key T --ticks 3", "key E --ticks 3",
+    {"main": "key F --ticks 3"},
+    "bind seen workshop.inventory"
+  ]
+}
+```
+
+Both variants run the plain strings. Only `main` presses F. The `control` variant skips that step. Its checks replace the top-level checks, so it expects 100 HP instead of 75.
+
+For a different sequence, write a second `.pw.json` file and pass the same `--lab-setup` path. Give each run its own receipt. Never carry an actor handle from one run into another.
 
 ## Read the result and recover safely
 
 - **Did gameplay pass?** Read the overall `verdict` and the individual `checks`. A passing check alone cannot certify the run.
 - **Did input start?** Look for `first_input` and `lab_failure_phase`. A mismatch in `before` points to the starting state. A failure in `ready` or `input_check` points to the prepared state.
 - **Was cleanup confirmed?** Check `cleanup`, `lab_objects` and `lab_cleanup_error`. If cleanup is unconfirmed, stop Play and verify the next start. If the reply was lost, collect the original request by ID before considering another submission.
-- **Can a player reach this state unaided?** Creating an actor marks Play as modified. Even a successful cleanup leaves that mark. For a reachability claim, run a separate player-only case in fresh Play and check `clean_pass`.
+- **Can a player reach this state unaided?** Creating an actor marks Play as modified. Even a successful cleanup leaves that mark. For a reachability claim, run a separate player-only case in fresh Play and require `"clean_pass": true`.
 
 ## Scope and related tools
 
