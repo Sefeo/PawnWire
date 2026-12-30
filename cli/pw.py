@@ -591,6 +591,56 @@ def apply_duration(args, options, state):
         options["hold_s"] = args.hold_s
 
 
+PAD_AXES = {"Gamepad_" + side + axis for side in ("Left", "Right") for axis in ("X", "Y", "TriggerAxis")}
+INPUT_BUTTONS = {"W", "A", "S", "D", "E", "Q", "R", "F", "SpaceBar", "LeftShift"} | {
+    "Gamepad_" + suffix for suffix in (
+        "LeftShoulder", "RightShoulder", "LeftThumbstick", "RightThumbstick",
+        "FaceButton_Bottom", "FaceButton_Top", "FaceButton_Left", "FaceButton_Right",
+        "DPad_Up", "DPad_Down", "DPad_Left", "DPad_Right")}
+INPUT_TIMING = ("inputs uses --ticks 1..300. In --ticks 36 --axis 'Gamepad_RightX=-0.6@6+20' "
+                "the offset is 6, the duration is 20 ticks (6 through 25), and release is at 26. "
+                "Simulation ticks have no fixed seconds conversion.")
+
+
+def input_schedule(args):
+    if not .05 <= args.timeout <= 30:
+        raise ValueError("timeout must be between 0.05 and 30 seconds")
+    if not 1 <= args.ticks <= 300:
+        raise ValueError(INPUT_TIMING)
+    controls = []
+    if not 1 <= len(args.button) + len(args.axis) <= 16:
+        raise ValueError("inputs requires 1..16 --button or --axis intervals")
+    for axis, specs in ((False, args.button), (True, args.axis)):
+        for spec in specs:
+            pair, timed, span = spec.partition("@")
+            key, equals, raw = pair.partition("=")
+            if key not in (PAD_AXES if axis else INPUT_BUTTONS):
+                raise ValueError(f"unsupported control {key[:64]!r}. Triggers use --axis Gamepad_LeftTriggerAxis "
+                                 "or Gamepad_RightTriggerAxis in [0,1]. Digital triggers are unsupported.")
+            start, ticks = 0, args.ticks
+            if timed:
+                if not re.fullmatch(r"[0-9]{1,3}\+[0-9]{1,3}", span):
+                    raise ValueError(INPUT_TIMING)
+                start, ticks = map(int, span.split("+"))
+            if not ticks or start + ticks > args.ticks:
+                raise ValueError(INPUT_TIMING)
+            if any(c["key"] == key and start < c["start"] + c["ticks"] and c["start"] < start + ticks
+                   for c in controls):
+                raise ValueError(f"overlapping inputs for {key}")
+            item = dict(key=key, start=start, ticks=ticks)
+            if axis:
+                if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", raw):
+                    raise ValueError(f"use --axis {key}=VALUE with a finite decimal")
+                value = float(raw)
+                if not (0 if key.endswith("TriggerAxis") else -1) <= value <= 1:
+                    raise ValueError(f"{key} expects [-1,1] for sticks or [0,1] for triggers")
+                item["value"] = value
+            elif equals:
+                raise ValueError(f"use --button {key} without a value")
+            controls.append(item)
+    return controls
+
+
 def stroke_values(path, ticks=None, total=False):
     coords = []
     for segment in path.split("/"):
@@ -881,7 +931,7 @@ def engine_plan(call, args, commands, state):
             if (read["status"]!="ok" or len(read.get("values", []))!=len(args.state)
                     or any("value" not in v for v in read["values"])):
                 return dict(status="baseline_unavailable", evidence=read)
-        raw = any(s["cmd"] in ("key","mouse","stroke") for s in steps)
+        raw = any(s["cmd"] in ("key","inputs","mouse","stroke") for s in steps)
         return dict(status="ok", input_sent=False, bindings="partial" if raw else "checked",
                     unresolved=["raw input route and key"] if raw else [], runtime="unverified")
     args.batch_id = submission["id"]
@@ -1097,7 +1147,7 @@ def _compile_plan(args, *, case=False):
         if words == ["input"] and hasattr(args, "direct"):
             commands.append(args.direct)
             continue
-        if not words or words[0] not in ("if", "else", "end", "await", "walk", "traverse", "click", "key", "do", "mouse", "stroke", "shot", "wait", "until", "track", "shape", "read", "surfaces", "object", "state"):
+        if not words or words[0] not in ("if", "else", "end", "await", "walk", "traverse", "click", "key", "inputs", "do", "mouse", "stroke", "shot", "wait", "until", "track", "shape", "read", "surfaces", "object", "state"):
             command = words[0] if words else "(empty)"
             hint = {"tap": "use key KEY", "look": "use mouse X Y"}.get(command, "see plan --help")
             if command in ("press", "down", "up", "release"):
@@ -1109,6 +1159,8 @@ def _compile_plan(args, *, case=False):
         if any(w.split("=")[0] in ("--target", "--id", "--pid") for w in words):
             raise WireError("plan_owns_identity")
         step = parse(words)
+        if step.cmd == "inputs" and (not args.engine or getattr(args, "workflow", "") in ("experiment", "explore")):
+            raise WireError("inputs requires an engine plan or a version 1 case")
         if step.cmd == "plan":
             raise WireError("--observe and stroke --restore-view are standalone options")
         if step.cmd == "shot" and step.output:
@@ -1552,7 +1604,7 @@ def client_plan(call, args, commands, state):
                 rows.append(dict(step=i+1, cmd=step.cmd, **result))
                 return dict(status=result["status"], step=i+1, rows=rows)
         # Mirror the engine batch guard across separate client submissions.
-        if aim_blocked and (step.cmd in ("key", "do", "stroke") or (step.cmd == "mouse" and step.hold)):
+        if aim_blocked and (step.cmd in ("key", "inputs", "do", "stroke") or (step.cmd == "mouse" and step.hold)):
             result = dict(status="aim_blocked")
         else:
             result = execute(bound, step)
@@ -1652,7 +1704,7 @@ _STATE = ("read '@s/pawn(@c1)' for positions, read '@s/pawn(@c1):PROPERTY' for s
           "'pawn(@c1):PROPERTY' for every machine; a lane waits with until '@s/pawn(@c1):PROPERTY<1'")
 _SEARCH = "motion scan --peer @c1 --class NAME finds one replicated actor"
 _ALTERNATIVES = {
-    **dict.fromkeys(("do", "jump", "key", "mouse", "stroke", "probe", "plan", "experiment", "explore",
+    **dict.fromkeys(("do", "jump", "key", "inputs", "mouse", "stroke", "probe", "plan", "experiment", "explore",
                      "gesture", "traverse"), _DRIVE),
     **dict.fromkeys(("state", "until", "object", "observe", "discover", "checkpoint"), _STATE),
     **dict.fromkeys(("find", "track", "shape", "surfaces", "visuals", "scene", "view"), _SEARCH),
@@ -2094,6 +2146,14 @@ def dispatch(call, args):
                     **{"class": args.kind})
     if args.cmd == "object":
         return call("read", query="object", actor=args.actor)
+    if args.cmd == "inputs":
+        state = call("describe")
+        if state["status"] != "ok":
+            return state
+        if state.get("capabilities", {}).get("inputs") is not True:
+            raise WireError("inputs requires an updated single-player Bridge with drive access")
+        return submit(call, args.id, args.target or state["target"], test="inputs", ticks=args.ticks,
+                      controls=args.controls, timeout=args.timeout)
     if args.cmd in ("key", "traverse"):
         if args.cmd == "traverse" and (args.key == "" or args.use == "" or args.jump_key == "" or args.jump == ""):
             raise WireError("empty binding")
@@ -2446,6 +2506,15 @@ def _parser():
     menu.add_parser("key").add_argument("key", help="Up Down Left Right Tab Enter Space, or a gamepad DPad or FaceButton")
     click = sub.add_parser("click")
     click.add_argument("button")
+    inputs = sub.add_parser("inputs", help="schedule simultaneous gameplay controls in simulation ticks",
+                            description=INPUT_TIMING, epilog="Buttons " + ", ".join(sorted(INPUT_BUTTONS)) +
+                            ". Axes " + ", ".join(sorted(PAD_AXES)) +
+                            ". Sticks accept [-1,1], triggers [0,1]. Digital triggers are unsupported.")
+    inputs.allow_abbrev = False
+    inputs.add_argument("--ticks", type=int, required=True, help="total simulation ticks, 1..300")
+    inputs.add_argument("--axis", action="append", default=[], metavar="KEY=VALUE[@START+DURATION]")
+    inputs.add_argument("--button", action="append", default=[], metavar="KEY[@START+DURATION]")
+    inputs.add_argument("--timeout", type=float, default=10)
     key = sub.add_parser("key")
     key.add_argument("key")
     key.add_argument("--scroll", type=int, metavar="NOTCHES",
@@ -2518,7 +2587,7 @@ def _parser():
                         help="restore-view look action only (default -1). Raw stroke deltas are unchanged")
     for cmd in (key, mouse, stroke, action):
         cmd.add_argument("--observe", action="store_true", help="run in a guarded batch and report visual changes")
-    for cmd in (jump_cmd, action, wait, key, plan, click, mouse, stroke):
+    for cmd in (jump_cmd, action, wait, key, plan, click, mouse, stroke, inputs):
         cmd.add_argument("--id")
         cmd.add_argument("--target", help="require this exact target token")
     for cmd in (action, wait, jump_cmd):
@@ -2611,6 +2680,11 @@ def parse(argv=None):
     command = next((i for i, word in enumerate(plain) if not word.startswith("-")
                     and (not i or plain[i-1] not in ("--pid", "--world", "--round"))), len(plain))
     name = plain[command] if command < len(plain) else None
+    if name == "inputs" and any(sum(w.split("=")[0] == opt for w in plain) > 1
+                                for opt in ("--ticks", "--timeout", "--target", "--id")):
+        parser.error("repeat only --axis and --button in inputs")
+    if name == "inputs" and any(w.split("=")[0] == "--seconds" for w in plain):
+        parser.error(INPUT_TIMING)
     if name in PLAN_ONLY and name not in parser.commands:
         parser.error(f"{name} is a step inside a plan: plan '{name} …'")
     if name == "plan" and "--allow-setup" in plain[command+1:]:
@@ -2620,6 +2694,11 @@ def parse(argv=None):
     if plain[command:command+1] == ["find"] and command+1 < len(plain) and not plain[command+1].startswith("-"):
         parser.error("use find --name TEXT or find --material TEXT for surfaces")
     args = parser.parse_args(plain)
+    if args.cmd == "inputs":
+        try:
+            args.controls = input_schedule(args)
+        except ValueError as error:
+            parser.error(str(error))
     brief = getattr(args, "brief", False)
     if args.cmd in ("stroke", "mouse", "gesture") and args.hold and re.search(r"[+,\s]", args.hold):
         parser.error(DRAG_HINT)
@@ -2938,7 +3017,7 @@ def missed_aim(rows, args):
 ASK_ADAPTER = ("No adapter here. Before more input, find how inspect or state reads each value that decides "
                "this task, including values your action will create. A number in a picture is not read. If one "
                "cannot be read, ask the user now about adding an adapter, and send no input until they answer.")
-INPUT_ROWS = ("key", "mouse", "stroke", "do", "jump", "traverse", "probe", "click")
+INPUT_ROWS = ("key", "inputs", "mouse", "stroke", "do", "jump", "traverse", "probe", "click")
 
 
 def no_adapters(reply):
@@ -2965,7 +3044,7 @@ def adapter_moment(args, result):
     if args.cmd == "case":
         return ""
     done = result.get("status") in ("completed", "ok", "delivered", "matched", "landed", "aimed", "requested")
-    if (args.cmd in ("key", "mouse", "stroke", "do", "jump", "traverse", "click") or getattr(args, "ui_action", None)) and done:
+    if (args.cmd in ("key", "inputs", "mouse", "stroke", "do", "jump", "traverse", "click") or getattr(args, "ui_action", None)) and done:
         return "input"
     ran = {row.get("cmd") for row in result.get("rows", [])}
     # A motion row does not say what it did: follow and engage send input, the other motion steps only watch.
@@ -3287,7 +3366,7 @@ def _value(value):
 _GAPS = ("binding_lost", "scan_partial", "truncated", "more_fx", "more_at_close", "more_spawned", "no_render")
 _SHOWN = {"owner", "scope", "fx_owner", "fx_class", "fx_filter", "animation_bound",
           "components", "events", "first_seen_at_close", "sim_s", "spawn_watch"}
-INPUT = {"key", "do", "mouse", "stroke", "traverse"}
+INPUT = {"key", "inputs", "do", "mouse", "stroke", "traverse"}
 
 
 def art_lines(art, rows=()):
@@ -4543,7 +4622,7 @@ def main():
         result = {"error": str(error)[:250], **getattr(error, "details", {}), "stage": stage}
         if args.cmd == "doctor" or stage == "connect" or code in ("response_timeout", "capture_timeout", "disconnected", "editor_blocked"):
             result["local"] = local_health(args.pid)
-        if args.cmd in ("key", "mouse", "stroke", "do", "jump", "plan", "case", "traverse", "click") or getattr(args, "ui_action", None):
+        if args.cmd in ("key", "inputs", "mouse", "stroke", "do", "jump", "plan", "case", "traverse", "click") or getattr(args, "ui_action", None):
             result.update(delivery=delivery, retry_safe=delivery == "not_sent" and stage in ("connect", "select"))
         if hasattr(args, "capture_id") and stage in ("shot", "collect"):
             result.update(id=args.capture_id, recovery="collect "+args.capture_id)

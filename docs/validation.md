@@ -6,6 +6,16 @@ Each section names its source records under its heading; a point which comes fro
 
 **Words used here:** an *adapter* is a project's own add-on which reports facts from its game, a *clip* is a saved recording, a *case* is a repeatable check, and *stock MCP* is Unreal's own MCP server without PawnWire. `Recorder`, `Bridge` and `Both` name [what is installed](install.md#choices). A *test host* is a throwaway project with test fixtures.
 
+## Pawn and input checks in 1.2 RC1
+
+On 30 December 2026 we tested the Windows x64 candidate `pawnwire-1.2.0rc1-py3-none-any.whl`. Its SHA-256 is `46c49d362ce4993964b48c1f62e100f9d9a5d41b6ff68adf4fad7eb901567ed8`. Fresh checkouts with Git line ending conversion enabled and disabled produced identical wheels.
+
+- **UE 5.7.4, 5.8.4 and 5.9.0.** Live tests covered possession changes, vehicle movement, the MoverExamples character, simultaneous inputs and release after interruption. The vehicle and simulated gamepad checks detected planted faults. We did not test physical controllers or hot-plug behavior.
+- **Installation.** Fresh installs, `doctor`, clip reading and removal passed on all three patches. The 1.1 RC1 Reader refused a schema 2 clip. The updated Reader read both schemas.
+- **UE 5.9.0 only.** The release rehearsal included updating from 1.1 RC1, rollback and Shipping exclusion.
+
+Sources include the pawn input validation record and the 1.2 RC1 release closeout.
+
 ## Engine compatibility in 1.1 RC1
 
 On 29 December 2026 we prepared `1.1.0-rc.1` for Windows x64. The local wheel is `pawnwire-1.1.0rc1-py3-none-any.whl`, SHA-256 `c390a9250912558788c4a01bde1eb005cb11b6fe6689414be99aaf58d4a8b265`. We used Windows 11, MSVC 14.50.35732 and Windows SDK 10.0.26100.0.

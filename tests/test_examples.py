@@ -236,6 +236,14 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(project["EngineAssociation"], "5.8")
         self.assertEqual([p["Name"] for p in project["Plugins"]], ["ControlRig"])
         self.assertIn(b"ModelContextProtocol", host("missing", "-WithMCP"))
+        self.assertIn(b"L_CharacterMovementBasics", host("missing-map", "-WithMover"))
+        mover = plugins / "Experimental/MoverExamples/Content/Maps"
+        mover.mkdir(parents=True)
+        (mover / "L_CharacterMovementBasics.umap").touch()
+        self.assertIn(b"MoverExamples", host("missing-mover", "-WithMover"))
+        (mover.parents[1] / "MoverExamples.uplugin").touch()
+        trial = host("mover", "-WithMover")
+        self.assertIn({"Name": "MoverExamples", "Enabled": True}, trial["Plugins"])
         for name in ("ModelContextProtocol", "AllToolsets", "AIAssistant"):
             (plugins / (name + ".uplugin")).touch()
 

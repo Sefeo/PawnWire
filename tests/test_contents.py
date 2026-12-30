@@ -188,7 +188,7 @@ class StagingTest(unittest.TestCase):
         shutil.copytree(self.base / "host", host)
         self.assertEqual(only_for_tests(host), [], "staging alone adds no fixture")
         self.ok(ROOT / "tools/Add-TestFixtures.ps1", "-Plugin", host)
-        expected = []
+        expected = ["Source/PawnWire/Private/TestHost.marker"]
         for feature in ("Bridge", "Recorder"):
             names = [p.name for p in files(ROOT / "tests/native" / feature)]
             expected += [f"Source/PawnWire{feature}/Private/{n}"

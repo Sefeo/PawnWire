@@ -197,10 +197,15 @@ void FRecorder::Seal(double Now)
     if (Enabled())
     {
         Current = MakeShared<FChunk>();
+        Current->Possession=Possession;
+        Current->NoBody=!CapturedBody.IsValid();
+        Current->Generic=CapturedBody.IsValid() && !Player.IsValid();
         Current->Rows.Reserve(512);
         Current->Start = Now;
         Current->Held = Held;
         Current->Keys = Probes.Held;
+        for (const auto& Axis:Probes.Previous)
+            if (Axis.Value!=0) Current->Pad.Add(Axis.Key,Axis.Value);
     }
     Evict(Now);
 }
@@ -253,6 +258,11 @@ void FRecorder::Hooks(bool Enable)
 
 void FRecorder::Enter(UWorld* W, const FString& Id, ACharacter* Pawn, int64 FrameNumber)
 {
+    EnterBody(W,Id,Pawn,FrameNumber,false);
+}
+
+void FRecorder::EnterBody(UWorld* W,const FString& Id,APawn* Body,int64 FrameNumber,bool Changed)
+{
     if (W != World.Get() || World.IsStale())
     {
         Leave();
@@ -260,6 +270,7 @@ void FRecorder::Enter(UWorld* W, const FString& Id, ACharacter* Pawn, int64 Fram
         Clear();
         World = W;
         Generation = Id;
+        Possession=0;
         Map = W->GetMapName();
         bPaused = false;
     }
@@ -273,7 +284,33 @@ void FRecorder::Enter(UWorld* W, const FString& Id, ACharacter* Pawn, int64 Fram
         Hooks(true);
         Mark(TEXT("begin"));
     }
-    if (Player.Get() != Pawn || Player.IsStale()) { Probes.Flush(*this,TEXT("possession")); Seal(Clock()); Bind(Pawn); Current->Held.Reset(); Current->Keys.Reset(); }
+    auto* Walker=Cast<ACharacter>(Body);
+    if (Walker && !Walker->GetCharacterMovement()) Walker=nullptr;
+    if ((!Possession && W->GetNetMode()==NM_Standalone) || CapturedBody.Get()!=Body ||
+        CapturedBody.IsStale() || Player.Get()!=Walker || Player.IsStale())
+    {
+        Probes.Flush(*this,TEXT("possession"));
+        Seal(Clock());
+        Bind(Walker);
+        CapturedBody=Body;
+        Current->Possession=++Possession;
+        Current->NoBody=!Body;
+        Current->Generic=Body && !Walker;
+        Current->Held.Reset();
+        Current->Keys.Reset();
+        Current->Pad.Reset();
+        if (!Body) Add(Make(TEXT("motion"),TEXT("unpossessed"),TEXT("possession")));
+    }
+    else if (Changed && Possession)
+    {
+        Held.Reset();
+        Probes.Held.Reset();
+        Probes.Previous.Reset();
+        Probes.Axes.Reset();
+        if (bKeys) Add(Make(TEXT("keys"),TEXT("reset"),TEXT("mapping")));
+        Add(Make(TEXT("actions"),TEXT("reset"),TEXT("mapping")));
+    }
+    if (!Body && Possession) InputFocus(PrivateInput());
 }
 
 void FRecorder::Leave()
@@ -533,6 +570,7 @@ void FRecorder::Unbind()
     Systems.Reset();
     Anim.Reset();
     Player.Reset();
+    CapturedBody.Reset();
     Held.Reset();
     Blocker.Reset();
     RecentContacts.Reset();
@@ -795,17 +833,21 @@ void FRecorder::SampleLocalFacts(APawn& Pawn,const FString& Id,const FString& Se
 
 void FRecorder::Frame(ACharacter* Pawn, APlayerController* PC, const FCatalog& Catalog, int64 FrameNumber)
 {
-    if (!Current || Ended || !Listener.IsValid()) return;
+    if (Pawn) BodyFrame(*Pawn,PC,Catalog,FrameNumber);
+}
+
+void FRecorder::BodyFrame(APawn& Body,APlayerController* PC,const FCatalog& Catalog,int64 FrameNumber)
+{
+    if (!Current || Ended || !Listener.IsValid() || CapturedBody.Get()!=&Body) return;
+    auto* Pawn=Player.Get();
+    if (Pawn && !Pawn->GetCharacterMovement()) return;
     const double Now = Clock();
     Tick = FrameNumber;
     Probes.Sample(*this,PC,Now);
-    if (Pawn)
-    {
-        if (FullCapture() && !CaptureReports().IsEmpty())
-            ObserveReports(*Pawn,Generation,TEXT("standalone"),Tick,Probes.bPrivate);
-        SampleLocalFacts(*Pawn,Generation,TEXT("standalone"),Tick);
-    }
-    if (Now - LastBind > .25)
+    if (FullCapture() && !CaptureReports().IsEmpty())
+        ObserveReports(Body,Generation,TEXT("standalone"),Tick,Probes.bPrivate);
+    SampleLocalFacts(Body,Generation,TEXT("standalone"),Tick);
+    if (Pawn && Now - LastBind > .25)
     {
         LastBind = Now;
         Probes.Components(*this);
@@ -850,12 +892,31 @@ void FRecorder::Frame(ACharacter* Pawn, APlayerController* PC, const FCatalog& C
             Effect(FX,FX->IsActive() ? TEXT("already_active") : TEXT("bound"));
         }
     }
-    if (!Probes.bPrivate && Catalog.Owner.IsValid())
+    if (PC->PlayerInput!=Catalog.Owner.Get() && (Catalog.Owner.IsValid() || !Held.IsEmpty()))
     {
+        Held.Reset();
+        Add(Make(TEXT("actions"),TEXT("reset"),TEXT("owner_changed")));
+        Drop(TEXT("actions"));
+    }
+    else if (!Probes.bPrivate && Catalog.Owner.IsValid())
+    {
+        const auto& Duplicates=Catalog.AmbiguousNames;
+        const bool Lost=!Held.IsEmpty() && Catalog.Actions.ContainsByPredicate([&](const FBinding& B){
+            return B.Asset.IsValid() && !Held.FindRef(B.Asset->GetFName()).IsNearlyZero() &&
+                !Catalog.Owner->FindActionInstanceData(B.Asset.Get());
+        });
+        if (Lost)
+        {
+            Held.Reset();
+            Add(Make(TEXT("actions"),TEXT("reset"),TEXT("instance_lost")));
+            Drop(TEXT("actions"));
+        }
+        if (!Duplicates.IsEmpty()) Drop(TEXT("actions"));
         for (const auto& B : Catalog.Actions)
         {
             if (!B.Asset.IsValid()) continue;
             const FName Name = B.Asset->GetFName();
+            if (Duplicates.Contains(Name) || !Catalog.Owner->FindActionInstanceData(B.Asset.Get())) continue;
             const FVector Value = Catalog.Owner->GetActionValue(B.Asset.Get()).Get<FVector>();
             if (Held.FindRef(Name).Equals(Value, .0001)) continue;
             if (Held.Num() >= 64 && !Held.Contains(Name)) { Drop(TEXT("actions")); continue; }
@@ -871,33 +932,23 @@ void FRecorder::Frame(ACharacter* Pawn, APlayerController* PC, const FCatalog& C
     FVector Eye;
     FRotator Rotation;
     PC->GetPlayerViewPoint(Eye, Rotation);
-    const FVector Pos = Pawn->GetActorLocation(), Look = Rotation.Vector();
-    if (FullCapture() || Now - LastSample >= .2 || !Pos.Equals(LastPos,.5) || !Look.Equals(LastLook,.002))
+    const FVector Pos = Body.GetActorLocation(), Look = Rotation.Vector();
+    if (FullCapture() || !LastSample || Now - LastSample >= .2 || !Pos.Equals(LastPos,.5) || !Look.Equals(LastLook,.002))
     {
         auto E = Make(TEXT("motion"), TEXT("sample"), TEXT("tick_end"));
         E.Position = LastPos = Pos;
         E.Look = LastLook = Look;
         E.Eye = Eye;
         E.Fov = PC->PlayerCameraManager ? PC->PlayerCameraManager->GetFOVAngle() : 0;
-        E.Velocity = Pawn->GetVelocity();
-        E.Grounded = Pawn->GetCharacterMovement()->IsMovingOnGround();
+        E.HasVelocity=ReadPawnVelocity(Body,E.Velocity);
+        E.HasGround=Pawn!=nullptr;
+        if (Pawn) E.Grounded = Pawn->GetCharacterMovement()->IsMovingOnGround();
         Add(MoveTemp(E));
         LastSample = Now;
     }
     const double Time = (Clock()-Now)*1e6;
     Peak = FMath::Max(Peak,Time);
     Cost[Samples++ % 256] = Time;
-}
-
-// Vehicles, camera pawns and the like. Their movement, animation, effects and action values are not recorded.
-void FRecorder::OtherPawn(APawn& Pawn, int64 FrameNumber)
-{
-    if (!Current || Ended || !FullCapture() || (CaptureReports().IsEmpty() && FAdapters::Capabilities().IsEmpty())) return;
-    const double Now = Clock();
-    Tick = FrameNumber;
-    ObserveReports(Pawn,Generation,TEXT("standalone"),Tick,PrivateInput());
-    SampleLocalFacts(Pawn,Generation,TEXT("standalone"),Tick);
-    PeerCost((Clock()-Now)*1e6);
 }
 
 void FRecorder::Snapshot(UObject* O, FName Reason, int64 Related)
@@ -1203,7 +1254,8 @@ void FRecorder::LoadLibrary()
         double Seconds = 0, Loss = 0;
         if (ReadJson(Text,Data) && Field(Data,TEXT("project")) == FApp::GetProjectName() &&
             Field(Data,TEXT("id"))==Id && Data->HasTypedField<EJson::Array>(TEXT("blocks")) &&
-            Data->HasTypedField<EJson::Number>(TEXT("schema")) && Data->GetNumberField(TEXT("schema"))==1 &&
+            Data->HasTypedField<EJson::Number>(TEXT("schema")) &&
+            (Data->GetNumberField(TEXT("schema"))==1 || Data->GetNumberField(TEXT("schema"))==2) &&
             Data->TryGetNumberField(TEXT("duration"),Seconds) && Data->TryGetNumberField(TEXT("drops"),Loss))
         {
             FDateTime Saved;

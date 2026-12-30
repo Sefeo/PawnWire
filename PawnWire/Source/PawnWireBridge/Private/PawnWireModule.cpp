@@ -45,6 +45,7 @@
 #include "Interfaces/IPluginManager.h"
 #include "WireMotion.h"
 #include "WireNeeds.h"
+#include "GameplayInputs.h"
 #include "WireSetupValues.h"
 #if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
 void PawnWireValueFault(UWorld* World,const TCHAR* Phase,ENetMode& Mode,int32& Games);
@@ -123,6 +124,7 @@ class FPawnWireBridgeModule final : public IBridgeModule, private TPlaySource<FP
         TSharedPtr<FStateCondition> State;    // A path condition, in place of Until.
         bool StateLost = false;
         TOptional<FTraversal> Plan;
+        TOptional<FGameplayInputs> Inputs;
         TWeakObjectPtr<const UInputAction> Action;
         FVector Value = FVector::ZeroVector;
         int32 Remaining = 0;
@@ -237,6 +239,13 @@ public:
         FBlueprintCoreDelegates::OnScriptException.RemoveAll(this);
         UnbindEditor();
         CloseAccess(TEXT("shutdown"));
+        // Access may already be off with an axis still awaiting player evaluation.
+        // No further world tick can drain it or detach the possession listener.
+        if (Run.Active && Run.Inputs)
+        {
+            EndBatch(TEXT("shutdown"));
+            Finish(TEXT("shutdown"));
+        }
         for(auto Id:TestHelpers)UnregisterFixture(Id);
         Peers.Stop(TEXT("shutdown"));
         Disconnect();
@@ -468,11 +477,13 @@ private:
     }
 
     // Why a condition or read field cannot be measured now. Empty when it can.
-    FString Unmeasured(const FString& Name) const
+    FString Unmeasured(const FString& Name,const FSample* CurrentSample=nullptr) const
     {
         const ENeed Need=FieldNeed(Name);
         const FString Reason=Missing(Need);
         if (Need==ENeed::Character && Reason==TEXT("requires_character") && Body.IsValid()) return TEXT("unsupported_field");
+        if (Reason.IsEmpty() && FSample::NeedsVelocity(Name) &&
+            !(CurrentSample ? CurrentSample->HasVelocity : FSample(Body.Get()).HasVelocity)) return TEXT("velocity_unavailable");
         return Reason;
     }
 
@@ -541,8 +552,29 @@ private:
         if (Run.Active && Run.Plan && (Key==EKeys::MouseX || Key==EKeys::MouseY)) ++Run.Plan->AxisEvents;
 
     }
+    void ScalarObserved(FViewport* Port,int32 Id,FKey Key,float Value) override
+    {
+        if (Run.Inputs && (Run.Active || Run.Inputs->Expected.IsValid()))
+            Run.Inputs->Observe(Port,Id,Key,IE_Axis,Value,Tick);
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+        if (RevokeDuringAxis && Run.Active && Run.Inputs && Run.Inputs->Expected==Key && Value!=0)
+        {
+            RevokeDuringAxis=false;
+            SetAccess(EAccess::Off);
+            AccessStep({EAccess::Drive},0,1.f);
+        }
+#endif
+    }
     void KeyObserved(const FInputKeyEventArgs& Args) override
     {
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+        // Drop just the first key's callback evidence. Unreal still receives the release.
+        if (Run.Inputs && Args.Key==EKeys::W && Args.Event==IE_Released &&
+            Body.IsValid() && Body->ActorHasTag(TEXT("PawnWireTrialMissRelease"))) return;
+#endif
+        if (Run.Inputs && (Run.Active || Run.Inputs->Expected.IsValid()))
+            Run.Inputs->Observe(Args.Viewport,Args.InputDevice==Run.Inputs->Device ? Args.ControllerId : INDEX_NONE,
+                Args.Key,Args.Event,0,Tick);
         if (Motion.Pending)
         {
             auto& M=Motion.Input;
@@ -670,13 +702,16 @@ private:
     void Finish(const FString& Reason)
     {
         if (!Run.Active) return;
+        if (Run.Inputs && Run.Inputs->RequestStop(Reason)) return;
         Run.Active = false;
+        if (Run.Inputs) Run.Inputs->Close(Run.Receipt,Tick);
 
         Sink().OnEvidence=nullptr;
         Release();
         if (Run.Plan) Run.Plan->Finalize();
         auto& R = Run.Receipt;
-        R->SetStringField(TEXT("status"), Reason==TEXT("matched") && Run.Plan && Run.Plan->Button.IsValid() &&
+        R->SetStringField(TEXT("status"), Run.Inputs ? Run.Inputs->StopReason :
+            Reason==TEXT("matched") && Run.Plan && Run.Plan->Button.IsValid() &&
             !Run.Plan->Released ? TEXT("release_unobserved") : Reason);
         if (Run.Jump) R->SetNumberField(TEXT("rise_cm"), FMath::RoundToInt(Run.MaxRise));
         R->SetNumberField(TEXT("end_tick"), Tick);
@@ -692,8 +727,16 @@ private:
         return FPlatformTime::Seconds() >= Run.Deadline || World->GetTimeSeconds() >= Run.SimDeadline;
     }
 
-    void Before(UWorld* Current, ELevelTick, float)
+    void Before(UWorld* Current, ELevelTick, float Delta)
     {
+        // Revocation can run inside a viewport callback. Keep only the release
+        // path alive until the original player has processed the queued sample.
+        if (!Live && Run.Active && Run.Inputs && !Run.Inputs->StopReason.IsEmpty())
+        {
+            if (Current==Run.Inputs->World.Get() && !Run.Inputs->AwaitingEvaluation())
+                Run.Inputs->Drain(++Tick,Delta);
+            return;
+        }
         if ((!Live && !Sink().Enabled()) || !Current->IsGameWorld()) return;
         const double BeforeStart=FPlatformTime::Seconds();
         Refresh();
@@ -707,6 +750,7 @@ private:
         }
         if (World.Get() != Current || Current->IsPaused()) return;
         ++Tick;
+        Sink().BeginInputTick(Tick);
         Adapters.Tick=Tick;
         if (Motion.Active())
         {
@@ -728,6 +772,11 @@ private:
             Motion.Drive(Player.Get(),Catalog.Owner.Get());
         }
         if (!Run.Active) return;
+        if (Run.Inputs && !Run.Inputs->StopReason.IsEmpty())
+        {
+            if (!Run.Inputs->AwaitingEvaluation()) Run.Inputs->Drain(Tick,Delta);
+            return;
+        }
         if (Expired()) { Finish(TimeoutCode()); return; }
         if (!Run.Guard.IsEmpty())
         {
@@ -742,6 +791,17 @@ private:
             if (R->HasField(TEXT("down_handled"))) Batch.Dispatch(Tick);
             Run.Receipt->SetObjectField(TEXT("pointer"),R);
             Finish(Field(R,TEXT("status")));
+            return;
+        }
+        if (Run.Inputs)
+        {
+            if (!bDrive) return Finish(TEXT("interrupted"));
+            if (!Pipe->Connected()) return Finish(TEXT("disconnected"));
+            if (PrivateField(World.Get())) return Finish(TEXT("private_input"));
+            Run.Started=true;
+            const FString Why=Run.Inputs->Step(Tick,Delta,[this]{ Batch.Dispatch(Tick); });
+            // Never add zero to an axis sample that has not been evaluated yet.
+            if (!Why.IsEmpty()) Run.Inputs->RequestStop(Why);
             return;
         }
         if (Run.Plan)
@@ -790,6 +850,12 @@ private:
 
     void After(UWorld* Current, ELevelTick Kind, float Delta)
     {
+        if (!Live && Run.Active && Run.Inputs && Current==Run.Inputs->World.Get() && Run.Inputs->Draining)
+        {
+            Run.Inputs->After();
+            Finish(Run.Inputs->StopReason);
+            if (Batch.Child) EndBatch(Run.Inputs->StopReason);
+        }
         ObserveHold();
         if (PendingValue && Current==World.Get() && Kind==LEVELTICK_All && Delta>0 &&
             Tick>ValueTick && !Current->IsPaused()) VerifyValue();
@@ -825,6 +891,15 @@ private:
         ObservePlayer();
         const FSample State(Body.Get());
         if (!Run.Active || !Run.Started) return;
+        if (Run.Inputs)
+        {
+            if (!Run.Inputs->StopReason.IsEmpty() && !Run.Inputs->Draining) return;
+            const FString Why=Run.Inputs->After();
+            if (Run.Inputs->Draining) return Finish(Run.Inputs->StopReason);
+            if (!Why.IsEmpty()) Finish(Why);
+            else if (Expired()) Finish(TimeoutCode());
+            return;
+        }
         if (Expired()) { Finish(TimeoutCode()); return; }
         if (Run.Plan)
         {
@@ -871,6 +946,7 @@ private:
             return;
         }
         double Value;
+        if (!State.HasVelocity && FSample::NeedsVelocity(Run.Until.Key)) return Finish(TEXT("velocity_unavailable"));
         if (Run.Until.Match(State, Value))
         {
             Run.Receipt->SetStringField(TEXT("field"), Run.Until.Key);
@@ -910,6 +986,7 @@ private:
                 if (!Body.IsValid()) return Status(TEXT("requires_pawn"));
                 const FSample Sample(Body.Get());
                 for (const auto* Name:{TEXT("pos"),TEXT("velocity"),TEXT("grounded")}) Sample.Write(Part,Name);
+                if (!Sample.HasVelocity) Part->SetStringField(TEXT("velocity_unavailable"),TEXT("missing_or_invalid_source"));
             }
             else if (K==TEXT("camera"))
             {
@@ -1033,6 +1110,7 @@ private:
             Caps->SetBoolField(TEXT("enhanced_input"), Catalog.Owner.IsValid());
             Caps->SetBoolField(TEXT("viewport_observer"), Viewport.IsValid());
             Caps->SetBoolField(TEXT("viewport_key"),Viewport.IsValid() && bDrive);
+            Caps->SetBoolField(TEXT("inputs"),bDrive && Missing(ENeed::Pawn).IsEmpty());
             Caps->SetBoolField(TEXT("traverse"),Catalog.Owner.IsValid() && bDrive && Missing(ENeed::Character).IsEmpty());
             Caps->SetBoolField(TEXT("cursor_visible"),Player.IsValid() && Player->bShowMouseCursor);
             Caps->SetBoolField(TEXT("movement"), Missing(ENeed::Character).IsEmpty());
@@ -1240,7 +1318,7 @@ private:
                 FSample::Vector(R, TEXT("eye"), Eye);
                 FSample::Vector(R, TEXT("look"), Rotation.Vector());
             }
-            else if (const FString Reason=Unmeasured(Name); !Reason.IsEmpty()) return Status(Reason);
+            else if (const FString Reason=Unmeasured(Name,&State); !Reason.IsEmpty()) return Status(Reason);
             else if (!State.Write(R, Name)) return Status(TEXT("unknown_field"));
         }
         Reads.Delta(Q,R,Names);
@@ -1265,9 +1343,13 @@ private:
         }
         Next.Jump = Test == TEXT("jump");
         Next.Wait = Test == TEXT("until");
+        if (Test==TEXT("inputs")) Next.Inputs.Emplace();
+        if ((Q->HasField(TEXT("controls")) && !Next.Inputs) ||
+            (Q->HasField(TEXT("cmd")) && (Field(Q,TEXT("cmd"))==TEXT("inputs"))!=bool(Next.Inputs)))
+            return Status(TEXT("invalid_inputs"));
         if (Test==TEXT("key") || Test==TEXT("traverse")) Next.Plan.Emplace();
         if (Test==TEXT("click")) Next.Click=Field(Q,TEXT("button"));
-        if (Next.Click.IsEmpty() && !Next.Plan && !Next.Jump && !Next.Wait && Test != TEXT("action")) return Status(TEXT("unsupported_test"));
+        if (Next.Click.IsEmpty() && !Next.Plan && !Next.Inputs && !Next.Jump && !Next.Wait && Test != TEXT("action")) return Status(TEXT("unsupported_test"));
         if (!Next.Wait && !bDrive) return Status(TEXT("read_only"));
         if (const FString Reason=Missing(CommandNeed(Test)); !Reason.IsEmpty()) return Status(Reason);
         const FSample State(Body.Get());
@@ -1285,13 +1367,20 @@ private:
         else if (Next.Wait || Movement)
         {
             if (!Next.Click.IsEmpty() || Next.Plan || Next.Jump) return Status(TEXT("invalid_condition"));
-            if (const FString Reason=Unmeasured(Field(Q,TEXT("field"))); !Reason.IsEmpty()) return Status(Reason);
+            if (const FString Reason=Unmeasured(Field(Q,TEXT("field")),&State); !Reason.IsEmpty()) return Status(Reason);
             if (!Next.Until.Parse(Q, State)) return Status(TEXT("invalid_condition"));
         }
         Next.Id = Id;
         Next.Receipt = Status(TEXT("running"));
         auto R = Next.Receipt;
-        if (!Next.Click.IsEmpty()) R->SetStringField(TEXT("route"),TEXT("pointer"));
+        if (Next.Inputs)
+        {
+            if (PrivateField(World.Get())) return Status(TEXT("private_input"));
+            const FString Why=Next.Inputs->Prepare(Q,Player.Get(),Viewport.Get());
+            if (!Why.IsEmpty()) return Status(Why);
+            R->SetStringField(TEXT("route"),TEXT("gameplay_viewport"));
+        }
+        else if (!Next.Click.IsEmpty()) R->SetStringField(TEXT("route"),TEXT("pointer"));
         else if (Next.Plan)
         {
             auto Reason=Next.Plan->Prepare(Q,Reads,Catalog,Validate && PendingWatch,Pawn.Get());
@@ -1389,6 +1478,17 @@ private:
         Next.Active = true;
         if (Validate) return Status(TEXT("ok"));
         Run = MoveTemp(Next);
+        if (Run.Inputs)
+        {
+            // Stock Possess broadcasts unpossession before installing the new pawn.
+            // Stop here while the original player's viewport can still take releases.
+            Run.Inputs->PawnChange=Player->GetOnNewPawnNotifier().AddLambda([this](APawn* NewPawn)
+            {
+                if (!Run.Active || !Run.Inputs || NewPawn) return;
+                Run.Inputs->RequestStop(TEXT("target_changed"));
+                if (!Run.Inputs->Dispatching && !Run.Inputs->Closing) Run.Inputs->ReleaseOwned(Tick);
+            });
+        }
         if (Run.Plan && Run.Plan->Goal.IsValid() && !Sink().Enabled())
             Run.Plan->Result->SetStringField(TEXT("callback_evidence"),TEXT("unavailable"));
         if (Run.Plan && Run.Plan->Goal.IsValid() && Sink().Enabled())
@@ -1416,6 +1516,12 @@ private:
     void EndBatch(const FString& Code)
     {
         if (!Batch.Result) return;
+        if (Batch.Child && Run.Inputs && (Run.Inputs->Dispatching || Run.Inputs->Closing ||
+            (Code!=TEXT("world_ended") && Code!=TEXT("shutdown") && Run.Inputs->AwaitingEvaluation())))
+        {
+            Run.Inputs->RequestStop(Code);
+            return;
+        }
         // A new target says what the player holds now. Appending the last row can close the plan, so say it first.
         if (Batch.Target!=Target) Batch.Result->SetObjectField(TEXT("subject"),SubjectRow());
         if (Motion.Pending) Motion.Done(Code);
@@ -1863,7 +1969,7 @@ private:
             // Plain mouse movement can correct the aim. A drag presses its button before moving.
             const bool MouseInput=Cmd==TEXT("mouse") && (Q->HasField(TEXT("key")) ||
                 Q->HasField(TEXT("overlay")) || Q->HasField(TEXT("modifiers")) || Q->HasField(TEXT("stroke")));
-            if (Batch.AimBlocked && (Cmd==TEXT("key") || Cmd==TEXT("do") || Cmd==TEXT("stroke") || MouseInput))
+            if (Batch.AimBlocked && (Cmd==TEXT("key") || Cmd==TEXT("inputs") || Cmd==TEXT("do") || Cmd==TEXT("stroke") || MouseInput))
             {
                 Batch.Append(Status(TEXT("aim_blocked")));
                 return;
@@ -1877,7 +1983,7 @@ private:
             }
             // until sends no input, so it must not hide the event it follows.
             if (Cmd==TEXT("traverse")) RememberTarget(Q);
-            if (Cmd==TEXT("key") || Cmd==TEXT("do") || Cmd==TEXT("mouse") || Cmd==TEXT("stroke") || Cmd==TEXT("click"))
+            if (Cmd==TEXT("key") || Cmd==TEXT("inputs") || Cmd==TEXT("do") || Cmd==TEXT("mouse") || Cmd==TEXT("stroke") || Cmd==TEXT("click"))
                 Batch.Acted=true;
             if (Cmd!=TEXT("until"))
             {
@@ -2600,6 +2706,12 @@ private:
     {
         const double PollStart=FPlatformTime::Seconds();
         CheckPendingPlay();
+        if (!Live && Run.Active && Run.Inputs && !Run.Inputs->StopReason.IsEmpty())
+        {
+            if (Run.Inputs->ReleaseRoute() && FPlatformTime::Seconds()<Run.Deadline) return true;
+            Finish(TEXT("world_ended"));
+            if (Batch.Child) EndBatch(Run.Inputs->StopReason);
+        }
         if (Live || Sink().Enabled()) Refresh();
         else if(World.IsValid() || NetworkPlay)
         {
@@ -2607,7 +2719,7 @@ private:
             Peers.Nodes.Reset();
             Peers.Seats.Reset();
             Peers.Serial=0;
-            if (Viewport.IsValid()) { Viewport->OnInputKey().RemoveAll(this); Viewport->OnInputAxis().RemoveAll(this); }
+            DetachViewport();
             Adapters.Reset();
             Viewport.Reset();
             World.Reset();
@@ -2617,7 +2729,13 @@ private:
         MeasurePeers(PollStart);
         if (!Live) return true;
         const double Now = FPlatformTime::Seconds();
-        if (Run.Active && Expired()) Finish(TimeoutCode());
+        if (Run.Active && Expired())
+        {
+            // If the player never processed the pending scalar, a second
+            // sample would accumulate. End with explicitly unconfirmed cleanup.
+            if (Run.Inputs && Run.Inputs->AwaitingEvaluation()) Run.Inputs->Draining=true;
+            Finish(TimeoutCode());
+        }
         const bool WasConnected = Pipe->Connected();
         FString Message;
         const bool Ready = Pipe->Poll(Message);
@@ -2634,7 +2752,9 @@ private:
         else if (Ready)
         {
             FObject Q;
-            FObject R = ReadJson(Message, Q) ? Request(Q) : Status(TEXT("bad_json"));
+            const bool Parsed=ReadJson(Message,Q);
+            const bool Unique=Parsed && (Field(Q,TEXT("op"))!=TEXT("submit") || FInputSchedule::UniqueFields(Message));
+            FObject R = Unique ? Request(Q) : Status(TEXT("bad_json"));
             if (!PendingCollect && !PeerCollect && !AwaitingCapture && !Menu) Reply(R);
         }
         if (Batch.Result)

@@ -63,9 +63,20 @@ void FRecorder::Axis(FKey Key,float Delta)
     InputFocus(PrivateInput());
     if (Probes.bPrivate) return;
     if (Probes.Axes.Num() >= 32 && !Probes.Axes.Contains(Key.GetFName())) { Drop(TEXT("keys")); return; }
-    float& V = Probes.Axes.FindOrAdd(Key.GetFName());
-    if (Key.IsGamepadKey()) V = Delta;
-    else V += Delta;
+    if (!Key.IsGamepadKey()) { Probes.Axes.FindOrAdd(Key.GetFName()) += Delta; return; }
+    // A stick reports an absolute state. Never strand a neutral edge in the mouse accumulator.
+    const FName Name=Key.GetFName();
+    if (Probes.Previous.Num()>=32 && !Probes.Previous.Contains(Name)) { Drop(TEXT("keys")); return; }
+    if (const auto* Last=Probes.Previous.Find(Name))
+    {
+        if (*Last==Delta || (*Last!=0 && Delta!=0 && FMath::IsNearlyEqual(*Last,Delta,.0001f))) return;
+    }
+    else if (Delta==0) return;
+    auto E=Make(TEXT("keys"),TEXT("axis"),TEXT("viewport"));
+    E.PadAxis=true;
+    E.Action=Name;
+    E.Position.X=Delta;
+    if (Add(MoveTemp(E))!=INDEX_NONE) Probes.Previous.Add(Name,Delta);
 }
 
 void FProbes::Start(FRecorder& R)
@@ -388,9 +399,7 @@ void FProbes::Sample(FRecorder& R,APlayerController* PC,double Now)
         NextAxis = Now + (Full ? .016 : .05);
         for (const auto& Pair : Axes)
         {
-            const bool Stick = FKey(Pair.Key).IsGamepadKey();
-            if (FMath::IsNearlyEqual(Stick ? Previous.FindRef(Pair.Key) : 0.f,Pair.Value,.0001f)) continue;
-            if (Stick) Previous.Add(Pair.Key,Pair.Value);
+            if (FMath::IsNearlyZero(Pair.Value,.0001f)) continue;
             auto E = R.Make(TEXT("keys"),TEXT("axis"),TEXT("viewport"));
             E.Action = Pair.Key;
             E.Position.X = Pair.Value;
@@ -398,6 +407,7 @@ void FProbes::Sample(FRecorder& R,APlayerController* PC,double Now)
         }
         Axes.Reset();
     }
+    if (!R.Player.IsValid()) return;
     if (bDiscover)
     {
         bDiscover = false;

@@ -144,7 +144,7 @@ def read_options(read, motion=False):
     read.add_argument("--after", type=seconds, default=.55)
 
 
-SCHEMA = 1      # The clip format this reader knows. See WireVersions.h.
+SCHEMA = 2      # Newest format. Stable Character and peer clips can still use 1.
 TRACKS = set("diagnostics objects anim fx markers contacts input actions motion keys state actors "
              "aim environment gas visuals adapters peers peer_input".split())
 
@@ -203,8 +203,8 @@ class Clip:
         self.share.setdefault("revision", "legacy")
         self.info = load(self.base / "manifest.json")
         found = self.info.get("schema")
-        if type(found) is not int or found != SCHEMA:
-            raise UnknownFormat(f"clip_format: this clip has format {json.dumps(found)[:20]}, but this CLI reads format {SCHEMA}. "
+        if type(found) is not int or found not in (1, SCHEMA):
+            raise UnknownFormat(f"clip_format: this clip has format {json.dumps(found)[:20]}, but this CLI reads formats 1 and {SCHEMA}. "
                                 "Use the CLI of the PawnWire version that saved the clip, or a newer one.")
         if self.info.get("id") != key:
             raise ValueError("clip ID mismatch: the clip's folder and its manifest.json name different clips")
@@ -457,8 +457,21 @@ class Clip:
                 if a.object and "objects" in block and a.object not in block["objects"]:
                     continue
                 payload = self.payload(block)
-                if payload.get("held") and not a.at and start <= block["from"] <= end:
-                    batch.append(dict(t=block["from"], seq=-1, event="baseline", held=payload["held"], track=track))
+                identity = {}
+                if self.info["schema"] == 2 and track in ("motion", "actions", "keys", "input"):
+                    if "possession" in payload:
+                        identity = dict(possession=payload["possession"], body_kind=payload.get("body_kind"))
+                        if (type(identity["possession"]) is not int or identity["possession"] < 1 or
+                                identity["body_kind"] not in ("character", "pawn", "none")):
+                            raise ValueError("invalid clip possession")
+                    elif track in ("motion", "actions"):
+                        raise ValueError("missing clip possession")
+                axes = payload.get("axes") if track == "keys" and self.info["schema"] == 2 else None
+                if (payload.get("held") or axes) and not a.at and start <= block["from"] <= end:
+                    baseline = dict(t=block["from"], seq=-1, event="baseline", held=payload.get("held", {}), track=track, **identity)
+                    if axes:
+                        baseline["axes"] = axes
+                    batch.append(baseline)
                 for row in payload["rows"]:
                     t, data = row["t"], row.get("data", {})
                     if travel and (row["event"].lower() != "travel" or
@@ -476,12 +489,12 @@ class Clip:
                         continue
                     if a.at and seq and seq not in (row["seq"], data.get("related")):
                         continue
-                    item = dict(row, track=track)
+                    item = dict(row, track=track, **identity)
                     if selected:
                         item = {k: v for k, v in item.items()
-                                if k in ("t", "seq", "event", "source", "tick", "track") or k.lower() in selected}
+                                if k in ("t", "seq", "event", "source", "tick", "track", "possession", "body_kind") or k.lower() in selected}
                         item["data"] = {k: v for k, v in data.items() if k.lower() in selected}
-                        missing = selected - {k.lower() for k in [*row, *data]}
+                        missing = selected - {k.lower() for k in [*row, *data, *identity]}
                         if missing:
                             item["missing"] = sorted(missing)
                     if anchor is not None:
@@ -554,7 +567,9 @@ class Clip:
         times = [row["sim"] for b in self.blocks if b["track"] == "markers"
                  for row in self.payload(b)["rows"] if "sim" in row]
         # Paused throughout, or shorter than one tick. Then nobody's movement could be sampled.
-        return "game_time_stood_still" if len(times) > 1 and len(set(times)) == 1 else "no_walking_character_sampled"
+        if len(times) > 1 and len(set(times)) == 1:
+            return "game_time_stood_still"
+        return "no_pawn_sampled" if self.info["schema"] == 2 else "no_walking_character_sampled"
 
     def coverage(self):
         m = self.info
@@ -566,6 +581,8 @@ class Clip:
             "environment": "floor_volume", "gas": "sampled_specs_tags",
             "anim": "montages", "fx": "tracked_components" if current else "player_only",
             "diagnostics": "filtered_logs", "markers": "recorder"}
+        if m["schema"] == 2:
+            descriptions["motion"] = "possessed_pawn_camera"
         if "network" in m:
             descriptions.update(peers="replicated_pawn_roots",peer_input="local_action_changes",
                                 keys="per_player_buttons_axes")
@@ -590,6 +607,10 @@ class Clip:
                 row["status"] = "disabled"
             else:
                 count = m["counts"].get(track, 0)
+                if track == "motion" and m["schema"] == 2:
+                    count = m.get("motion_samples")
+                    if type(count) is not int or not 0 <= count <= m["counts"].get(track, 0):
+                        raise ValueError("invalid motion sample count")
                 lost = m.get("gaps", {}).get(track, 0)
                 row.update(status="loss" if lost else "observed" if count else "unobserved",
                            scope=scope, count=count)
@@ -641,9 +662,14 @@ class Clip:
         moving = flagged = False
         animations = []
         wheel = None
+        possession = None
         for _, row in self.rows(query):
             t, event = row["t"], row["event"].lower()
             track, data = row["track"], row.get("data", {})
+            if "possession" in row and row["possession"] != possession:
+                possession = row["possession"]
+                last = stall = None
+                moving = flagged = False
             out = dict(t=round(t, 3), id=f"e{row['seq']}", event=event)
             if wheel and (t-wheel["end"]>.3 or (track=="keys" and event=="down" and row.get("key")!=wheel["key"])):
                 yield 0, wheel
@@ -676,6 +702,10 @@ class Clip:
                 continue
             if track == "motion" and event == "sample":
                 pos = row["pos"]
+                if last and self.info["schema"] == 2 and ("velocity" not in row or "velocity" not in last or
+                             ("sim" in row and "sim" in last and row["sim"] <= last["sim"]) or
+                             self.info.get("gaps", {}).get("motion")):
+                    last = stall = None
                 if last:
                     dt = t - last["t"]
                     distance = math.dist(pos, last["pos"])

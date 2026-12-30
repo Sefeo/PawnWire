@@ -133,7 +133,10 @@ def case_files(call, folder):
         assert line.startswith("case_host_mismatch: ") and repr(wrong[key]) in line and repr(here[key]) in line, line
         print(line)
     write(version=1, name="here", steps=["wait .1"], checks=[], **here)
-    print("matching case:", pw.execute(call, pw.parse(["case", str(path)]))["verdict"])
+    result = pw.execute(call, pw.parse(["case", str(path), "--output", str(folder / "observed.json")]))
+    # This legacy case deliberately has no checks.
+    assert result["verdict"] == "OBSERVED" and result["cleanup"], result
+    print("matching case:", result["verdict"])
     write(hello=1)
     line = said(call, "case", str(path))
     assert line.startswith("not_a_case"), line

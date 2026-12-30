@@ -4,7 +4,7 @@
 // Standalone acceptance test, no IPC, gameplay profile or asset changes.
 void FRecorder::Smoke()
 {
-    if (FParse::Param(FCommandLine::Get(),TEXT("PawnWirePawnTrial"))) return PawnTrial(*this);
+    if (FParse::Param(FCommandLine::Get(),TEXT("PawnWirePawnTrial"))) return PawnTrial();
     static FRegistrations Fixtures;
     static int Calls=0;
     static double Start = 0;
@@ -371,6 +371,7 @@ void FRecorder::Smoke()
 FData FRecorder::Test(const FString& Command)
 {
     if (Command == TEXT("keys")) SetKeys(true);
+    else if (Command == TEXT("keys_off")) SetKeys(false);
     else if (Command == TEXT("suppression"))
     {
         InputFocus(true);

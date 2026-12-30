@@ -29,12 +29,20 @@ EXAMPLES = (*(f"examples/{name}/{source}" for name, (source, _) in installer.EXA
             "examples/strategy/select.pw.json")
 
 
+def wheel_sources(root):
+    for entry in (*PRODUCT, *EXAMPLES):
+        for path in files(root / entry):
+            # Unreal BuildPlugin writes this ignored template into a used checkout.
+            if path.relative_to(root).as_posix() != "PawnWire/Config/FilterPlugin.ini":
+                yield path
+
+
 def problems(wheel, root=ROOT):
     """What is wrong with a wheel's file list, compared with the product and example files of `root`."""
     with zipfile.ZipFile(wheel) as archive:
         names = [n for n in archive.namelist() if not n.endswith("/")]
     inside = {n.removeprefix("pawnwire/") for n in names if n.startswith("pawnwire/")}
-    wanted = {p.relative_to(root).as_posix() for entry in (*PRODUCT, *EXAMPLES) for p in files(root / entry)}
+    wanted = {p.relative_to(root).as_posix() for p in wheel_sources(root)}
     outside = {n for n in names if not n.startswith("pawnwire/") and not re.match(r"pawnwire-[^/]+\.dist-info/", n)}
     return sorted([f"missing: {n}" for n in wanted - inside] + [f"not product: {n}" for n in inside - wanted | outside])
 
@@ -48,9 +56,8 @@ def build(root, out):
 
 
 def copy_product(root):
-    for entry in (*PRODUCT, *EXAMPLES, "pyproject.toml"):
-        for path in files(ROOT / entry):
-            write(root / path.relative_to(ROOT), path.read_bytes())
+    for path in (*wheel_sources(ROOT), ROOT / "pyproject.toml"):
+        write(root / path.relative_to(ROOT), path.read_bytes())
     return root
 
 
@@ -69,6 +76,16 @@ class WheelTest(unittest.TestCase):
 
     def test_the_wheel_is_the_product(self):
         self.assertEqual(problems(self.wheel), [])
+
+    def test_generated_plugin_filter_is_local_only(self):
+        source = copy_product(self.root / "used")
+        name = "PawnWire/Config/FilterPlugin.ini"
+        write(source / name, "[FilterPlugin]")
+        self.assertEqual(problems(self.wheel, source), [])
+        extra = shutil.copy(self.wheel, self.root / "extra.whl")
+        with zipfile.ZipFile(extra, "a") as archive:
+            archive.writestr("pawnwire/" + name, "[FilterPlugin]")
+        self.assertEqual(problems(extra, source), ["not product: " + name])
 
     def test_a_development_file_and_a_missing_product_file_are_found(self):
         found = problems(self.planted)
@@ -91,11 +108,22 @@ class WheelTest(unittest.TestCase):
             scripts = configparser.ConfigParser()
             scripts.read_string(archive.read(info).decode())
             self.assertEqual(dict(scripts["console_scripts"]), {"pw": "pawnwire.cli.pw:main", "pawnwire": "pawnwire.cli.pw:main"})
+            for path in archive.namelist():
+                if path.startswith("pawnwire/") and not path.endswith((".png", ".cmd")):
+                    self.assertNotIn(b"\r\n", archive.read(path), f"CRLF in wheel member {path}")
             launcher = archive.read("pawnwire/pw.cmd")
             self.assertEqual(launcher.count(b"\n"), launcher.count(b"\r\n"), "cmd.exe can lose a label without CRLF")
         name = json.loads((ROOT / "PawnWire/PawnWire.uplugin").read_text(encoding="utf-8"))["VersionName"]
         # Python writes a candidate in its own way: 1.0.0-rc.1 becomes 1.0.0rc1.
         self.assertEqual(self.wheel.name, f"pawnwire-{name.replace('-rc.', 'rc')}-py3-none-any.whl")
+
+    def test_inputs_help_from_the_wheel(self):
+        done = subprocess.run([UV, "tool", "run", "--from", str(self.wheel), "pw", "inputs", "--help"],
+                              cwd=self.root, capture_output=True, text=True, timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        help_text = " ".join(done.stdout.split())
+        for value in ("@6+20", "6 through 25", "Gamepad_RightTriggerAxis", "Digital triggers"):
+            self.assertIn(value, help_text)
 
     def test_a_dry_run_from_the_wheel_alone(self):
         engine = make_engine(self.root / "UE")

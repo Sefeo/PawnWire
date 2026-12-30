@@ -129,6 +129,20 @@ class Cases(unittest.TestCase):
         args = pw.parse(["case",str(self.case),"--output",str(self.receipt),*flags])
         return pw.execute(self.call,args)
 
+    def test_inputs_case_evidence(self):
+        steps = ["inputs --ticks 6 --button W", "bind start game.fact"]
+        self.state["capabilities"]["inputs"] = True
+        for label, detail, verdict in (("sent", dict(cleanup=True), "PASS"),
+                                       ("missing", {}, "INCONCLUSIVE"),
+                                       ("uncertain", dict(cleanup=False), "INCONCLUSIVE")):
+            self.receipt = self.case.with_name(label + ".json")
+            self.extra = dict(inherited_modified=False, after_input=False,
+                              first_input=dict(step=1, tick=49, cmd="inputs"),
+                              rows=[dict(step=1, cmd="inputs", status="delivered", **detail),
+                                    dict(step=2, cmd="bind", fields=dict(x=1))])
+            result = self.execute(steps, checks=[["start.x", "==", 1]])
+            self.assertEqual(result["verdict"], verdict, result)
+
     def test_case_pins_player_before_submit(self):
         multiplayer = Path(__file__).resolve().parents[1] / "docs/examples/replica-motion.pw.json"
         with self.assertRaisesRegex(ValueError, "version 1"):

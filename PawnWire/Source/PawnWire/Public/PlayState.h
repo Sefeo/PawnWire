@@ -111,6 +111,7 @@ struct FCatalog
     };
     TArray<FEntry> Entries;
     TArray<FBinding> Actions;
+    TSet<FName> AmbiguousNames;
     TWeakObjectPtr<UEnhancedPlayerInput> Owner;
     // A multiplayer seat keeps an action's handle through a respawn or a new mapping.
     bool Stable = false;
@@ -129,6 +130,8 @@ struct FCatalog
         Entries.Reset();
         const TArray<FBinding> Before = MoveTemp(Actions);
         Actions.Reset();
+        AmbiguousNames.Reset();
+        TSet<FName> Names;
         for (const auto& M : View)
         {
             const auto* Asset = M.Action.Get();
@@ -137,6 +140,8 @@ struct FCatalog
             auto* B = Actions.FindByPredicate([Asset](const FBinding& Row) { return Row.Asset.Get() == Asset; });
             if (!B)
             {
+                if (Names.Contains(Asset->GetFName())) AmbiguousNames.Add(Asset->GetFName());
+                Names.Add(Asset->GetFName());
                 const auto* Kept = Stable ? Before.FindByPredicate([Asset](const FBinding& Row) { return Row.Asset.Get() == Asset; }) : nullptr;
                 B = &Actions.Add_GetRef(FBinding{Asset, Kept ? Kept->Handle : LiveId(TEXT("a")), {}, Asset->ValueType});
             }
@@ -146,6 +151,8 @@ struct FCatalog
     }
 };
 
+PAWNWIRE_API bool ReadPawnVelocity(const APawn& Pawn,FVector& Out);
+
 struct FSample
 {
     // What the possessed pawn allows. Anything without one has no position, and only a Character has a floor state.
@@ -153,14 +160,19 @@ struct FSample
     FVector Velocity=FVector::ZeroVector;
     bool Grounded=false;
     bool Falling=false;
-    bool Placed=false, Walks=false;
+    bool Placed=false, Walks=false, HasVelocity=false;
+
+    static bool NeedsVelocity(const FString& Key)
+    {
+        return Key==TEXT("velocity") || Key==TEXT("speed") || Key==TEXT("vx") || Key==TEXT("vy") || Key==TEXT("vz");
+    }
 
     explicit FSample(const APawn* Pawn)
     {
         if (!Pawn) return;
         Placed=true;
         Pos=Pawn->GetActorLocation();
-        Velocity=Pawn->GetVelocity();
+        HasVelocity=ReadPawnVelocity(*Pawn,Velocity);
         const auto* Character=Cast<ACharacter>(Pawn);
         if (const auto* Movement=Character ? Character->GetCharacterMovement() : nullptr)
         {
@@ -172,7 +184,7 @@ struct FSample
 
     bool Get(const FString& Key, double& Out) const
     {
-        if (!Placed) return false;
+        if (!Placed || (!HasVelocity && NeedsVelocity(Key))) return false;
         if (Key == TEXT("grounded") && Walks) Out = Grounded;
         else if (Key == TEXT("falling") && Walks) Out = Falling;
         else if (Key == TEXT("speed")) Out = Velocity.Size();
@@ -196,7 +208,7 @@ struct FSample
     {
         double V = 0;
         if (Key == TEXT("pos") && Placed) Vector(R, Key, Pos);
-        else if (Key == TEXT("velocity") && Placed) Vector(R, Key, Velocity);
+        else if (Key == TEXT("velocity") && HasVelocity) Vector(R, Key, Velocity);
         else if (Key == TEXT("grounded") && Walks) R->SetBoolField(Key, Grounded);
         else if (Key == TEXT("falling") && Walks) R->SetBoolField(Key, Falling);
         else if (Get(Key, V)) R->SetNumberField(Key, V);

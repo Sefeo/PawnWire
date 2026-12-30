@@ -22,7 +22,7 @@ FVector LocalExtent(const UPrimitiveComponent* Component)
 void FLiveDelta::Sample(APawn* Pawn,APlayerController* PC,UGameViewportClient* V,bool Scene,const FLiveDelta* Baseline)
 {
     Position=Pawn->GetActorLocation();
-    Velocity=Pawn->GetVelocity();
+    HasVelocity=ReadPawnVelocity(*Pawn,Velocity);
     // Only a Character has a floor state and a known mesh.
     const auto* Character=Cast<ACharacter>(Pawn);
     const auto* Movement=Character ? Character->GetCharacterMovement() : nullptr;
@@ -169,7 +169,12 @@ bool FLiveDelta::Compare(const FLiveDelta& Before,FLiveReads* Reads,const FObjec
     if (!Position.Equals(Before.Position,2)) Add(TEXT("move_cm ")+(Position-Before.Position).ToCompactString());
     if (Ground!=Before.Ground) Add(Ground ? TEXT("grounded") : TEXT("airborne"));
     if (!View.Equals(Before.View,.3)) Add(TEXT("view ")+(View-Before.View).GetNormalized().ToCompactString());
-    if (!Velocity.Equals(Before.Velocity,10)) Add(TEXT("velocity ")+Velocity.ToCompactString());
+    if (!HasVelocity || !Before.HasVelocity)
+    {
+        Row->SetBoolField(TEXT("velocity_unavailable"),true);
+        Row->SetBoolField(TEXT("delta_incomplete"),true);
+    }
+    else if (!Velocity.Equals(Before.Velocity,10)) Add(TEXT("velocity ")+Velocity.ToCompactString());
 
     // Prioritize appearance and material changes over background motion.
     int Remembered=0;

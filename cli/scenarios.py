@@ -505,6 +505,8 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
         return finalize(dict(status="single_player_only",
                              alternative="write a version 2 case, or pw play start --single"), [], verify=True)
     requirements = ["scenario", "batch", *doc.get("requires", [])]
+    if any(step.cmd == "inputs" for step in compiled.commands):
+        requirements.append("inputs")
     if args.frames:
         requirements.append("frame_capture")
     if operations:
@@ -595,7 +597,9 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
         result["execution_status"] = result["status"]
         if state.get("setup"):
             result.setdefault("setup", state["setup"])
-        if any(row.get("release_unavailable") or row.get("cleanup") is False for row in rows):
+        if any(row.get("release_unavailable") or row.get("cleanup") is False or
+               (row.get("cmd") == "inputs" and not row.get("skipped") and row.get("cleanup") is not True)
+               for row in rows):
             result["cleanup"] = False
         gap = None
         if len(rows) != len(compiled.commands) or any(row.get("step") != i or not row.get("cmd")

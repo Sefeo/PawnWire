@@ -6,6 +6,7 @@ CharacterMovement, a physics pawn and no pawn. All rows share one Play session a
 """
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -13,6 +14,8 @@ import tempfile
 import time
 
 from tests.live import check, command, session, token
+from tests.record import rec, wait
+from cli import clips, pw
 
 BRIDGE = Path(__file__).resolve().parents[1] / "PawnWire/Source/PawnWireBridge/Private"
 MOTION = ("x", "y", "z", "vx", "vy", "vz", "speed", "pos", "velocity")
@@ -30,7 +33,7 @@ def known():
     queries = names("PawnWireModule.cpp", r'Query==TEXT\("(\w+)"\)')
     steps = names("WireBatch.h", r'Cmd[=!]=TEXT\("(\w+)"\)')
     tests = names("PawnWireModule.cpp", r'Test\s*[=!]=\s*TEXT\("(\w+)"\)') - {"batch"}
-    player = names("WireNeeds.h", r'\{TEXT\("(\w+)"\),ENeed::Player\}')
+    player = names("WireNeeds.h", r'\{TEXT\("(\w+)"\),ENeed::(?:Player|Pawn)\}')
     assert len(queries) >= 13 and len(steps) >= 21 and len(tests) >= 6, (queries, steps, tests)
     # describe is a request of its own.
     unknown = player - queries - steps - tests - {"describe"}
@@ -63,6 +66,7 @@ def plans():
         "stable": [track, dict(cmd="stable", seconds=.1, timeout=.5)],
         "mouse": [dict(cmd="mouse", **press)], "stroke": [dict(cmd="stroke", **press)],
         "key": [dict(cmd="key", **press)],
+        "inputs": [dict(cmd="inputs", test="inputs", ticks=2, controls=[dict(key="E", start=0, ticks=2)])],
         "click": [dict(cmd="click", test="click", button="ReleaseProbe")],
         "do": [dict(cmd="do", test="action", action="none", ticks=1, value=[1])],
         "until": [dict(cmd="until", test="until", field="speed", cmp="<", threshold=1)],
@@ -402,8 +406,12 @@ def pawns(call):
     assert nearby["actors"] and "origin" not in nearby, nearby
     print("custom APawn PASS", custom["subject"])
 
+    fixture(call, "coverage_pawn")
+    twin = describe(call, "pawn", custom)
+    assert twin["subject"] == custom["subject"] and twin["target"] != custom["target"]
+    command(call, "until", "speed<1", "--timeout", "4s")
     fixture(call, "coverage_stiff")
-    stiff = describe(call, "pawn", custom)
+    stiff = describe(call, "pawn", twin)
     assert stiff["subject"]["class"] == "Character", stiff["subject"]
     command(call, "key", "W", "--seconds", ".2", expected="delivered")
     without_floor_state(call, stiff)
@@ -503,6 +511,7 @@ def character_only(call, state):
 def without_pawn(call, state):
     """Every way of asking for a movement value names what is missing."""
     target = state["target"]
+    check(plan(call, target, plans()["inputs"]), "requires_pawn")
     for field in ("grounded", "falling"):
         check(call("read", fields=field), "requires_character")
         check(plan(call, target, [dict(cmd="read", fields=field)]), "requires_character")
@@ -515,15 +524,47 @@ def without_pawn(call, state):
     print("no pawn: movement values refuse PASS")
 
 
+def possession_clip(call, key):
+    wait(call)
+    root = Path(os.environ["LOCALAPPDATA"]) / "PawnWire/Clips"
+    rec(call, "share")
+    try:
+        clip = clips.Clip(root, key)
+        assert clip.info["schema"] == 2 and not clip.info["drops"], clip.info
+        bodies = {}
+        for _, row in clip.rows(pw.parse(["clip", "read", key, "--tracks", "motion"])):
+            if row["event"] not in ("sample", "unpossessed"):
+                continue
+            generation = row["possession"]
+            kind = row["body_kind"]
+            assert bodies.setdefault(generation, kind) == kind
+            if kind == "none":
+                assert row["event"] == "unpossessed"
+            else:
+                assert ("grounded" in row) == (kind == "character")
+        print("Recorded generations", bodies)
+        assert list(bodies.values()) == ["character", "pawn", "pawn", "pawn", "pawn", "none"], bodies
+        assert list(bodies) == sorted(bodies)
+    finally:
+        rec(call, "withdraw")
+
+
 def verify(pid):
     with session(pid) as call:
         state = check(call("describe"), "ok")
         assert state["benchmark_remaining_s"] > 60
         try:
             game_state(call)
-            physics = pawns(call)
-            destroyed(call, physics)
-            nothing = menu(call, physics)
+            key = rec(call, "record")["id"] if state["recorder"] else None
+            try:
+                physics = pawns(call)
+                destroyed(call, physics)
+                nothing = menu(call, physics)
+            finally:
+                if key:
+                    assert rec(call, "record")["id"] == key
+            if key:
+                possession_clip(call, key)
             character_only(call, nothing)
             without_pawn(call, nothing)
         finally:

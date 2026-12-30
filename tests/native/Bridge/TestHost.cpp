@@ -366,10 +366,10 @@ namespace
     }
 
     // Stimuli for the private input rule: a focused text box, or an open console.
-    void FocusBenchText(UGameViewportClient* View)
+    void FocusBenchText(UGameViewportClient* View,bool Password=false)
     {
         if (!View || BenchText.IsValid()) return;
-        BenchText=SNew(SEditableTextBox);
+        BenchText=SNew(SEditableTextBox).IsPassword(Password);
         View->AddViewportWidgetContent(BenchText.ToSharedRef());
         FSlateApplication::Get().SetKeyboardFocus(BenchText,EFocusCause::SetDirectly);
     }
@@ -793,6 +793,8 @@ bool PawnWireRevokeOnDestroy(UWorld* W,FSimpleDelegate Revoke)
     return true;
 }
 
+#include "PawnInputTrial.inl"
+
 FString PawnWireFixture(UWorld* World, const FString& Command)
 {
     const bool Attended=FParse::Param(FCommandLine::Get(), TEXT("PawnWireAttended"));
@@ -802,6 +804,11 @@ FString PawnWireFixture(UWorld* World, const FString& Command)
     auto* View = World->GetGameViewport();
     if (Command == TEXT("done")) {bDone = true; Round=0; PeerErrors=0; RemoveErrorKey(); ClearBenchTimers(World); ClearBenchPrivate(World); RemoveBenchKey();}
     else if (Command==TEXT("compare_mappings")) return CheckResolvedMappings(PC) ? TEXT("ok") : TEXT("failed");
+    else if (Command.StartsWith(TEXT("pawn_trial_")) && !Attended && PC && PC->GetPawn() && View && View->Viewport &&
+        FParse::Param(FCommandLine::Get(),TEXT("PawnWireFaultTests")) &&
+        FParse::Param(FCommandLine::Get(),TEXT("PawnWireDrive")) &&
+        FParse::Param(FCommandLine::Get(),TEXT("PawnWireBenchmark")))
+        return PawnInputTrial(PC,View,Command.Mid(11));
     else if (Command==TEXT("private_off")) ClearBenchPrivate(World);
     else if (Command==TEXT("flag_probe") || Command==TEXT("flag_probe_faulty")) RegisterFlagProbe(Command==TEXT("flag_probe_faulty"));
     else if (Command==TEXT("flag_probe_off")) FlagProbe.Reset();
@@ -854,6 +861,7 @@ FString PawnWireFixture(UWorld* World, const FString& Command)
     {
         ClearBenchPrivate(World);
         if (Command==TEXT("private_text")) FocusBenchText(View);
+        else if (Command==TEXT("private_password")) FocusBenchText(View,true);
         else if (Command==TEXT("private_text_delayed"))
             World->GetTimerManager().SetTimer(BenchTextTimer,FTimerDelegate::CreateWeakLambda(View,
                 [View]() { FocusBenchText(View); }),0.15f,false);
@@ -1720,6 +1728,12 @@ FString PawnWireWarmControl(const FString& Command)
     if (Command==TEXT("access_warm_start")) WarmLevel=FString();
     else if (Command==TEXT("access_warm_third")) WarmLevel=FString(TEXT("/Game/ThirdPerson/Lvl_ThirdPerson"));
     else if (Command==TEXT("access_warm_vehicle")) WarmLevel=FString(TEXT("/Game/VehicleTemplate/Maps/Lvl_VehicleBasic"));
+    else if (Command==TEXT("access_warm_mover"))
+    {
+        const FString Map=TEXT("/MoverExamples/Maps/L_CharacterMovementBasics");
+        if (!FPackageName::DoesPackageExist(Map)) return TEXT("missing_mover_map");
+        WarmLevel=Map;
+    }
     else if (Command==TEXT("access_warm_combat")) WarmLevel=FString(TEXT("/Game/Variant_Combat/Lvl_Combat"));
     else return TEXT("unknown_fixture_command");
     WarmFailure.Reset();

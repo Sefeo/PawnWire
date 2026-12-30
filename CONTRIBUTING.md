@@ -66,6 +66,8 @@ The test project gets the test fixtures from `tests/native/`. A plugin built thi
 
 Start with [Versioning PawnWire](docs/dev/versioning.md) to choose the release number, check compatibility and match the tag to the wheel. Follow the same guide when proposing a change to a supported interface.
 
+Build from a fresh checkout. The root `.gitattributes` keeps text at LF and Windows command launchers at CRLF. An existing working tree may still contain files written before those rules. Verify the wheel with `py -3 -m tests.offline test_install_wheel` and compare the final SHA-256 with the rehearsed artifact.
+
 These scripts check the exact files before they are published. All but the first block need Unreal Engine. Set `$engine` to its folder, and use new folders outside the repository.
 
 [Test-Distribution.ps1](tools/Test-Distribution.ps1) installs the release wheel into new C++ and Blueprint projects, then updates it, changes its modules and removes it. It needs [uv](https://docs.astral.sh/uv/), an earlier wheel for the update, and 15 GB free. Each step can be run on its own with `-Step`, so that you can check something in Unreal between two steps. A step that did not run is open, never passed.

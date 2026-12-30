@@ -33,7 +33,7 @@ struct FLiveDelta
     FVector Position=FVector::ZeroVector, Velocity=FVector::ZeroVector;
     FRotator View=FRotator::ZeroRotator;
     FString Montage;
-    bool Ground=false, Cursor=false, Partial=false;
+    bool Ground=false, Cursor=false, Partial=false, HasVelocity=false;
     int32 Visited=0, Eligible=0, Comparable=0, Sampled=0, SampleLimit=0;
     FString ScanLimit;
     void Report(const FObject& Row) const;

@@ -7,7 +7,7 @@ Read the part for what you want to do before you rely on a result. The words use
 - **Refused:** PawnWire says no.
 - **Never tried:** it may work or not.
 
-The [validation record](validation.md#engine-compatibility-in-11-rc1) distinguishes 1.1 RC1 checks from earlier tests on Windows 11 with Unreal Engine 5.9.0. Most checks used Epic templates and test projects.
+The [validation record](validation.md#pawn-and-input-checks-in-12-rc1) covers 1.2 RC1 and earlier tests. Most checks used Epic templates and test projects.
 
 ## Your project
 
@@ -15,7 +15,7 @@ The [validation record](validation.md#engine-compatibility-in-11-rc1) distinguis
 
 **Visible editor startup.** On the test machine, Unreal reported graphics device loss shortly after Play began in 3 of 11 visible automated starts. Ten later starts at the original timing completed without device loss. The cause is unknown. If the editor crashes, keep its log and check the game state before repeating an action. See [the startup checks](validation.md#pre-freeze-verification-on-27-december-2026).
 
-**1.1 RC1 targets** Win64 Unreal Editor 5.7, 5.8 and 5.9, Play in Editor, a possessed Character and Enhanced Input.
+**1.2 RC1 targets** Win64 Unreal Editor 5.7, 5.8 and 5.9, Play in Editor, a possessed pawn and Enhanced Input. Walking checks need Character Movement. Gamepad tests used simulated input. Physical controllers and hot-plug behavior remain unverified.
 
 **Refused:** packaged games. PawnWire's modules are excluded from Shipping builds, and that exclusion was checked at startup and registration, not by playing a packaged game.
 
@@ -33,7 +33,7 @@ UE 5.7 game UI inspection expects the standard viewport layer. A missing or ambi
 
 **Never tried:**
 
-- A project built on the Mover system.
+- A production game using Mover. Development tests used the MoverExamples character.
 - A real project without Enhanced Input. One test pawn with direct key bindings was tried.
 - A spectator, or a real title menu that never possesses a pawn.
 - A new user's first try on a game that someone else maintains.
@@ -114,7 +114,9 @@ See [record a bug](recording.md).
 
 **Refused:** packaged games, and recording without Editor Play.
 
-**A car or other pawn that is not a walking Character, in single-player:** the clip holds only keys, log warnings and what your [adapters](adapters.md#record-state-in-clips) record. Adapter data needs **Full** history or **Record**. The clip holds no movement, aim, state, animation, effects or action values. If you need its position or speed, report them in an adapter.
+**Single-player pawn recordings** follow possession. A car or custom pawn can supply position, reported velocity, view and mapped action values. Ground state and Character-specific probes still require a walking Character. Missing velocity is unknown. On UE 5.7, a pawn without a standard velocity provider can use an active Mover component's native velocity. The Mover example does not establish navigation or prediction support. Game-specific [adapter reports](adapters.md#record-state-in-clips) require **Full** history or **Record**.
+
+The [simultaneous controls](cases.md#simultaneous-controls) command requires drive access and one possessed local pawn. It sends gameplay viewport events. Physical controller discovery, hot-plugging and UI focus navigation are outside this check.
 
 **Never tried, or not finished:**
 

@@ -15,7 +15,7 @@ Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 | Version | What you will be able to do |
 |---|---|
 | [**v1.1**](#v11--engine-compatibility) | Use one source wheel on Unreal Engine 5.7, 5.8 and 5.9 (RC1) |
-| [**v1.2**](#v12--works-in-your-project) | Use gamepads and simultaneous inputs, record vehicles and custom pawns, and check Mover compatibility |
+| [**v1.2**](#v12--works-in-your-project) | Use gamepads and simultaneous inputs, record vehicles and custom pawns, and check Mover compatibility (RC1) |
 | [**v1.3**](#v13--extended-lab-mode) | Reuse Lab setups and create and remove test objects with project approval |
 | [**v1.4**](#v14--turn-a-bug-into-a-test) | Turn a recorded bug into a test that runs without you |
 | [**v1.5**](#v15--recordings-that-survive-a-crash) | See what led up to a crash |
@@ -31,11 +31,9 @@ The [compatibility results](validation.md#engine-compatibility-in-11-rc1) cover 
 
 ## v1.2 · Works in your project
 
-- **Recordings of any pawn.** In single player, a recording follows a walking Character. For a car, a ship or your own pawn class it should also hold movement and input.
-- **Gamepad, and several inputs held together.** Sprint, steer and aim at the same time, as a player does.
-- **More kinds of projects.** Projects built on Unreal's Mover system have never been tested. They either work or are refused with a clear reason.
+**1.2.0-rc.1** follows possession changes in single-player recordings. Use [`inputs`](cases.md) to hold buttons and gamepad axes together or start them on different ticks.
 
-**Done when** a car and a gamepad each pass one real example and catch one planted fault. Test a Mover pawn too. It must pass an example or give a clear reason for refusing it.
+[Tests on all three engines](validation.md#pawn-and-input-checks-in-12-rc1) covered a vehicle, simulated gamepad input and the MoverExamples character. Physical controller testing remains open. Walking checks still need Character Movement.
 
 ## v1.3 · Extended Lab mode
 

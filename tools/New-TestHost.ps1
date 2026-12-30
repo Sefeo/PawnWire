@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$EngineRoot,
     [Parameter(Mandatory)][string]$Destination,
     [switch]$WithMCP,
-    [switch]$Full
+    [switch]$Full,
+    [switch]$WithMover
 )
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $Destination) { throw 'Use a new, empty destination path.' }
@@ -16,6 +17,7 @@ $project | Add-Member -Force NoteProperty EngineAssociation $association
 $optional = 'ModelContextProtocol','AllToolsets','AIAssistant'
 $required = @()
 if ($Full) { $required = 'ChaosVehiclesPlugin','GameplayAbilities','CommonUI' }
+if ($WithMover) { $required += 'MoverExamples' }
 $plugins = @($project.Plugins | Where-Object { $_ -and $_.Name -notin $optional -and $_.Name -notin $required })
 $available = @(Get-ChildItem -LiteralPath "$EngineRoot/Engine/Plugins" -Filter '*.uplugin' -Recurse -File |
     Where-Object { $_.BaseName -in $optional -or $_.BaseName -in $required } | Select-Object -ExpandProperty BaseName)
@@ -30,6 +32,9 @@ foreach ($name in $optional) {
 }
 $project | Add-Member -Force NoteProperty Plugins $plugins
 $needed = @("$template/Content/ThirdPerson/Lvl_ThirdPerson.umap","$template/Config/DefaultEngine.ini")
+if ($WithMover) {
+    $needed += "$EngineRoot/Engine/Plugins/Experimental/MoverExamples/Content/Maps/L_CharacterMovementBasics.umap"
+}
 foreach ($pack in 'Characters','LevelPrototyping','Input') {
     $needed += "$templates/TemplateResources/High/$pack/Content/*"
 }

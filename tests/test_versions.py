@@ -16,6 +16,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
+import zlib
 
 from cli import clips, installer, peers, pw, scenarios
 
@@ -40,7 +41,7 @@ def declarations():
 class Numbers(unittest.TestCase):
     def test_both_sides_agree(self):
         self.assertIn(f"constexpr int32 Protocol = {pw.PROTOCOL};", text("PawnWire/Public/WireVersions.h"))
-        self.assertIn(f'SetNumberField(TEXT("schema"), {clips.SCHEMA});', text("PawnWireRecorder/Private/WireClip.cpp"))
+        self.assertIn(f'SetNumberField(TEXT("schema"), C->NeedsPawnSchema ? {clips.SCHEMA} : 1);', text("PawnWireRecorder/Private/WireClip.cpp"))
         self.assertIn(f'GetNumberField(TEXT("schema"))=={clips.SCHEMA}', text("PawnWireRecorder/Private/WireRecorder.cpp"))
 
     def test_a_changed_adapter_header_needs_a_new_version(self):
@@ -185,15 +186,31 @@ class Handshake(unittest.TestCase):
         clip.mkdir(parents=True)
         (clip / "shared.json").write_text('{"note":"","exclude":""}')
         (clip / "manifest.json").write_text(json.dumps(dict(
-            id=key, schema=clips.SCHEMA, blocks=[], counts=dict(peers=1), drops=0, saved_utc="2026-12-25T10:00:00Z",
+            id=key, schema=1, blocks=[], counts=dict(peers=1), drops=0, saved_utc="2026-12-25T10:00:00Z",
             map="M", duration=1, save=1, mode="Full", events={}, network={"@s": dict(transport="local")})))
         plugin = self.root / "Game/Plugins/PawnWire"
         plugin.mkdir(parents=True)
         (plugin.parents[1] / "Game.uproject").write_text("{}")
         (plugin / "install.json").write_text(json.dumps(dict(state="complete")))
+        second = "b" * 16
+        pawn = clip.with_name(second)
+        pawn.mkdir()
+        shutil.copyfile(clip / "shared.json", pawn / "shared.json")
+        raw = json.dumps(dict(possession=2, body_kind="pawn", rows=[
+            dict(seq=1, t=.1, sim=.1, event="sample", pos=[1, 2, 3], velocity=[1, 0, 0])])).encode()
+        (pawn / "00000.json").write_bytes(raw)
+        block = {"file": "00000.json", "crc": f"{zlib.crc32(raw):08x}", "track": "motion",
+                 "from": 0, "to": 1, "n": 1, "first": 1, "last": 1}
+        (pawn / "manifest.json").write_text(json.dumps(dict(
+            id=second, schema=2, blocks=[block], counts=dict(motion=1), drops=0, motion_samples=1,
+            saved_utc="2026-12-25T10:00:00Z", map="M", duration=1, save=1, mode="Full", events={})))
         for folder, command in ((plugin / "CLI", "./Plugins/PawnWire/CLI/pw"), (self.root / "Reader", "./pw.cmd")):
             found = self.cli("clip", "show", key, "--multiplayer", "--json", pw_path=reader(folder), code=0)
             self.assertEqual(found["next_command"], f"{command} clip read {key} --tracks peers")
+            page = self.cli("clip", "read", second, "--tracks", "motion", "--json",
+                            pw_path=folder / "cli/pw.py", code=0)
+            row, = page["rows"]
+            self.assertEqual((row["possession"], row["body_kind"], row["pos"]), (2, "pawn", [1, 2, 3]))
 
     def test_nothing_open(self):
         self.assertTrue(self.cli("doctor")["error"].startswith("no_session: live access is off"))
@@ -383,7 +400,7 @@ class Messages(unittest.TestCase):
     def test_clip_format(self):
         good = self.clip("a" * 16, schema=clips.SCHEMA)
         self.assertEqual(clips.execute(good, self.root)["map"], "M")
-        for key, fields, said in (("b" * 16, dict(schema=2), "has format 2, but this CLI reads format 1"),
+        for key, fields, said in (("b" * 16, dict(schema=3), "has format 3, but this CLI reads formats 1 and 2"),
                                   ("c" * 16, {}, "has format null"), ("d" * 16, dict(schema=True), "has format true")):
             with self.assertRaisesRegex(ValueError, "clip_format: this clip " + said):
                 clips.execute(self.clip(key, **fields), self.root)

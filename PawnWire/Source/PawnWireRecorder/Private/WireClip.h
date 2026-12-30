@@ -94,12 +94,16 @@ struct FLossWindow
 
 struct FChunk
 {
+    int64 Possession=0;
+    bool NoBody=false;
+    bool Generic=false;
     FCaptureCharge Charge;
     int64 Cost() const { return Bytes + Rows.GetAllocatedSize() + 8192; }
     double Start = 0, End = 0;
     TArray<FObservation> Rows;
     TMap<FName,FVector> Held;
     TSet<FName> Keys;
+    TMap<FName,float> Pad;
     int32 Bytes = 0;
     TMap<FName,int32> Lost;
     TMap<FName,FLossWindow> LossWindows;
@@ -125,6 +129,9 @@ struct FClip
     TMap<FName,int32> Highlights;
     int32 Mouse=0, WheelUp=0, WheelDown=0;
     bool bCreated = false;
+    int64 FirstPossession=0;
+    int64 MotionSamples=0;
+    bool NeedsPawnSchema=false;
     int64 Size = 0;
     FString Error;
 };

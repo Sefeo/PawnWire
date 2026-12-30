@@ -174,6 +174,16 @@ class Investigation(unittest.TestCase):
             self.execute(args, True)
         self.assertEqual(self.sent, [args.batch_id])
 
+    def test_missing_velocity_is_visible_in_brief_and_json(self):
+        result = dict(status="completed", rows=[
+            dict(cmd="observe", values=dict(pawn=dict(pos=[1, 2, 3], velocity_unavailable="invalid_source"))),
+            dict(cmd="key", delta=[], delta_incomplete=True, velocity_unavailable=True)])
+        for as_json in (False, True):
+            text = receipts.render(result, as_json=as_json)
+            self.assertIn("invalid_source", text)
+            self.assertIn("delta_incomplete", text)
+            self.assertIn("velocity_unavailable", text)
+
     def test_receipt_views(self):
         result = self.execute(self.plan())
         self.assertEqual(receipts.summary(result)["motion"][0]["excursion_cm"],100)

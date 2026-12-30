@@ -33,7 +33,7 @@ def batch_gap(result, state):
             if (row["cmd"] != "setup" or row["operation"] in ("save", "inspect")
                     or row.get("tick") != mark["tick"]):
                 return "missing_evidence"
-        elif row["cmd"] not in ("key", "stroke", "mouse", "do", "traverse", "motion", "click"):
+        elif row["cmd"] not in ("key", "inputs", "stroke", "mouse", "do", "traverse", "motion", "click"):
             return "missing_evidence"
         elif row["cmd"] == "key" and row.get("press_tick", mark["tick"]) != mark["tick"]:
             return "missing_evidence"

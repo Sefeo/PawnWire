@@ -141,13 +141,14 @@ static FData Row(const FObservation& E, double Start)
     if (E.Track == TEXT("motion") && E.Kind == TEXT("sample"))
     {
         FSample::Vector(R, TEXT("pos"), E.Position);
-        FSample::Vector(R, TEXT("velocity"), E.Velocity);
+        if (E.HasVelocity) FSample::Vector(R, TEXT("velocity"), E.Velocity);
+        else R->SetStringField(TEXT("velocity_unavailable"),TEXT("missing_or_invalid_source"));
         FSample::Vector(R, TEXT("eye"), E.Eye);
         FSample::Vector(R, TEXT("look"), E.Look);
         R->SetNumberField(TEXT("fov"), E.Fov);
-        R->SetBoolField(TEXT("grounded"), E.Grounded);
+        if (E.HasGround) R->SetBoolField(TEXT("grounded"), E.Grounded);
     }
-    if (E.Track == TEXT("actions")) FSample::Vector(R, TEXT("value"), E.Position);
+    if (E.Track == TEXT("actions") && E.Kind==TEXT("value")) FSample::Vector(R, TEXT("value"), E.Position);
     if (E.Track == TEXT("keys") && !E.Action.IsNone())
     {
         R->RemoveField(TEXT("action"));
@@ -163,7 +164,7 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
 {
     PW_SPAN(Worker);
     PW_RECORDER_MEMORY();
-    if (!C.Error.IsEmpty() || Block.End < C.Start) return;
+    if (!C.Error.IsEmpty() || Block.End < C.Start || Block.Start > Through) return;
     if (Used < 0)
     {
         Used = 0;
@@ -187,6 +188,7 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
         C.LossWindows.FindOrAdd(Pair.Key).Include(Pair.Value.Reason, Pair.Value.First, Pair.Value.Last);
     auto Held = Block.Held;
     auto Keys = Block.Keys;
+    auto Pad = Block.Pad;
     TMap<FName,FValues> Tracks;
     TMap<FName,TSet<FString>> Objects;
     // Group identical warnings only after window filtering. Never modify a shared history block.
@@ -200,7 +202,12 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
             {
                 if (E.Kind == TEXT("down")) Keys.Add(E.Action);
                 if (E.Kind == TEXT("up")) Keys.Remove(E.Action);
-                if (E.Kind == TEXT("reset")) Keys.Reset();
+                if (E.Kind == TEXT("reset")) {Keys.Reset(); Pad.Reset();}
+                if (E.PadAxis)
+                {
+                    if (E.Position.X==0) Pad.Remove(E.Action);
+                    else Pad.Add(E.Action,float(E.Position.X));
+                }
             }
             if (E.Track == TEXT("actions"))
             {
@@ -240,6 +247,9 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
             Group=Encoded=Row(E,C.Start);
         }
         else Encoded=Row(E,C.Start);
+        if (E.Track==TEXT("motion") && E.Kind==TEXT("sample")) ++C.MotionSamples;
+        if (E.Track==TEXT("motion") && (E.Kind==TEXT("unpossessed") || !E.HasVelocity))
+            C.NeedsPawnSchema=true;
         // A post-roll boundary may cut a run. Never extrapolate a tick from wall time.
         if (E.Track==TEXT("adapters") && E.Kind==TEXT("snapshot") && E.Last>E.Time)
         {
@@ -282,13 +292,31 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
             }
         }
     }
-    if (Keys.Num()) Tracks.FindOrAdd(TEXT("keys"));
-    if (!Held.IsEmpty()) Tracks.FindOrAdd(TEXT("actions"));
+    // A block touching the cut contributes only its retained events, never an expired baseline.
+    if (Block.End==C.Start && Block.Start<C.Start) { Held.Reset(); Keys.Reset(); Pad.Reset(); }
+    if (Keys.Num() || Pad.Num()) Tracks.FindOrAdd(TEXT("keys"));
+    for (const auto& H : Held)
+        if (!H.Value.IsNearlyZero()) { Tracks.FindOrAdd(TEXT("actions")); break; }
     for (const auto& Pair : Tracks)
     {
         if (C.Index.Num() >= 12000 || Used >= Quota) { C.Error = TEXT("quota"); return; }
         auto Payload = MakeShared<FJsonObject>();
+        if (Block.Possession && (Pair.Key==TEXT("actions") || Pair.Key==TEXT("motion") ||
+            Pair.Key==TEXT("input") || Pair.Key==TEXT("keys")))
+        {
+            if (!C.FirstPossession) C.FirstPossession=Block.Possession;
+            C.NeedsPawnSchema |= Block.Generic || Block.NoBody || C.FirstPossession!=Block.Possession;
+            Payload->SetNumberField(TEXT("possession"),Block.Possession);
+            Payload->SetStringField(TEXT("body_kind"),Block.NoBody ? TEXT("none") : Block.Generic ? TEXT("pawn") : TEXT("character"));
+        }
         Payload->SetArrayField(TEXT("rows"), Pair.Value);
+        if (Pair.Key==TEXT("keys") && Pad.Num())
+        {
+            auto Base=MakeShared<FJsonObject>();
+            for (const auto& Axis:Pad) Base->SetNumberField(Axis.Key.ToString(),Axis.Value);
+            Payload->SetObjectField(TEXT("axes"),Base);
+            C.NeedsPawnSchema=true;
+        }
         if (Pair.Key == TEXT("actions"))
         {
             auto Base = MakeShared<FJsonObject>();
@@ -417,7 +445,8 @@ void FClipWriter::Finish(TSharedPtr<FClip> C, double End, int64 Lost, double P95
         PW_SPAN(Worker);
         PW_RECORDER_MEMORY();
         auto M = MakeShared<FJsonObject>();
-        M->SetNumberField(TEXT("schema"), 1);
+        M->SetNumberField(TEXT("schema"), C->NeedsPawnSchema ? 2 : 1);
+        if (C->NeedsPawnSchema) M->SetNumberField(TEXT("motion_samples"),C->MotionSamples);
         if(C->Network) M->SetObjectField(TEXT("network"),C->Network);
         M->SetBoolField(TEXT("viewport_keys"),C->bKeys || C->Totals.Contains(TEXT("keys")));
         M->SetBoolField(TEXT("every_tick_requested"), C->bEveryTickRequested);

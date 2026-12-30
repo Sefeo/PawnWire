@@ -30,6 +30,18 @@ Start Play, then run it from your project's folder. The result file must be new 
 
 A case can also run named variants, such as one that casts a spell and one that only waits, so you can show that the effect needs the input. The full syntax, which your agent reads, is in the [case reference](../skills/pawnwire/references/cases.md). Two working examples are [panel.pw.json](../examples/cases/panel.pw.json) and [projectile.pw.json](../examples/cases/projectile.pw.json), made for the PawnWire test project.
 
+## Simultaneous controls
+
+In 1.2 RC1 with the `inputs` capability, use the same command alone, in a plan or as one version 1 case step. Check the game's bindings with `describe` first.
+
+```powershell
+./pw.cmd inputs --ticks 36 --button Gamepad_LeftShoulder --axis Gamepad_LeftY=0.8 --axis 'Gamepad_RightX=-0.6@6+20'
+```
+
+The shoulder and left stick are active for 36 simulation ticks. The right stick starts at tick 6 and lasts 20 ticks, through tick 25. It returns to zero at 26. The clock starts at 0. Use 1–300 ticks and up to 16 intervals. A control can have several intervals if they do not overlap. Use `inputs --help` for supported buttons and axes. Sticks take values from −1 to 1. Triggers take 0 to 1 on the analog axes only. A digital-only trigger binding needs a different mapping.
+
+A delivered schedule confirms raw input processing. Check movement or game state separately. If cleanup is false, check that the controls have returned to neutral before any further run.
+
 ## Read the verdict
 
 | Verdict | Meaning |

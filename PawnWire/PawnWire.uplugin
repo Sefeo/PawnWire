@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 11,
-  "VersionName": "1.1.0-rc.1",
+  "Version": 12,
+  "VersionName": "1.2.0-rc.1",
   "FriendlyName": "PawnWire",
   "Description": "Local, opt-in gameplay observation and input tests.",
   "Category": "Testing",

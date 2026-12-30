@@ -4,6 +4,27 @@
     TArray<TSharedPtr<FJsonValue>> AccessSeen;
     FRegistrations OptionalProbe;
     bool CaptureSuspended=false;
+    bool RevokeDuringAxis=false, CheckAxisBeforeOpen=false;
+    FDelegateHandle TrialEnd;
+    bool TestedShutdown=false;
+
+    void TrialShutdown(UWorld* Current,ELevelTick,float)
+    {
+        if (Live || !Run.Active || !Run.Inputs || Run.Inputs->World.Get()!=Current ||
+            Run.Inputs->StopReason!=TEXT("access_off") || Run.Inputs->Dispatching ||
+            Run.Inputs->AwaitingEvaluation() || !Run.Inputs->Valid()) return;
+        FWorldDelegates::OnWorldTickEnd.Remove(TrialEnd);
+        TrialEnd.Reset();
+        // Exercise the same terminal path as shutdown without unloading a module in Play.
+        TestedShutdown=Run.Inputs->Player->IsInputKeyDown(EKeys::W) &&
+            Run.Inputs->Owner->GetRawKeyValue(EKeys::Gamepad_RightX)==.75f;
+        for (int32 Attempt=0;Attempt<2;++Attempt)
+        {
+            EndBatch(TEXT("shutdown"));
+            Finish(TEXT("shutdown"));
+        }
+        TestedShutdown &= !Run.Active;
+    }
     bool CancelNextStart=false;
     int32 SavedPlayers=0;
     EPlayNetMode SavedNetMode=PIE_Standalone;
@@ -15,10 +36,14 @@
             // What the game held just before this step, then what the step left behind.
             const auto* PC=GEditor->PlayWorld ? GEditor->PlayWorld->GetFirstPlayerController() : nullptr;
             const bool Held=PC && PC->IsInputKeyDown(EKeys::W);
+            const bool CheckAxis=CheckAxisBeforeOpen && PC && PC->PlayerInput;
+            const float Axis=CheckAxis ? PC->PlayerInput->GetRawKeyValue(EKeys::Gamepad_RightX) : 0;
+            CheckAxisBeforeOpen=false;
             SetAccess(Levels[Index]);
             auto Row=MakeShared<FJsonObject>();
             Row->SetStringField(TEXT("level"),Access()==EAccess::Off ? TEXT("off") : Access()==EAccess::Read ? TEXT("read") : TEXT("drive"));
             Row->SetBoolField(TEXT("held_before"),Held);
+            if (CheckAxis) Row->SetNumberField(TEXT("axis_before"),Axis);
             Row->SetNumberField(TEXT("workers"),FLocalPipe::Workers.load());
             Row->SetBoolField(TEXT("manifest"),FPaths::FileExists(FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA")) /
                 FString::Printf(TEXT("PawnWire/Sessions/%u.json"),FPlatformProcess::GetCurrentProcessId())));
@@ -195,6 +220,39 @@
             if (SavedPlayers) { Settings->SetPlayNumberOfClients(SavedPlayers); Settings->SetPlayNetMode(SavedNetMode); }
             SavedPlayers=0;
         }
+        else if (Command==TEXT("access_input_state"))
+        {
+            if (!bDrive || !FApp::IsUnattended() || !FParse::Param(Line,TEXT("PawnWireFaultTests")))
+                return Status(TEXT("denied"));
+            const auto* PC=GEditor->PlayWorld ? GEditor->PlayWorld->GetFirstPlayerController() : nullptr;
+            if (!PC || !PC->PlayerInput) return Status(TEXT("no_player"));
+            auto State=Status(TEXT("ok"));
+            State->SetBoolField(TEXT("held"),PC->IsInputKeyDown(EKeys::W));
+            State->SetNumberField(TEXT("axis"),PC->PlayerInput->GetRawKeyValue(EKeys::Gamepad_RightX));
+            return State;
+        }
+        else if (Command==TEXT("access_wrong_device"))
+        {
+            if (!bDrive || !FApp::IsUnattended() || !FParse::Param(Line,TEXT("PawnWireFaultTests")) ||
+                !Run.Active || !Run.Inputs || !Run.Inputs->Valid()) return Status(TEXT("denied"));
+            // A copy keeps the real assignment and all original cleanup state intact.
+            auto Probe=*Run.Inputs;
+            Probe.Device=FInputDeviceId::CreateFromInternalId(Probe.Device.GetId()==0 ? 1 : 0);
+            bool Sent=false;
+            const FString Why=Probe.Step(Tick,.016f,[&Sent]{Sent=true;});
+            return Status(!Sent && Why==TEXT("input_route_lost") ? TEXT("ok") : TEXT("unexpected_route"));
+        }
+        else if (Command==TEXT("access_axis_revoke") || Command==TEXT("access_axis_shutdown"))
+        {
+            if (!bDrive || Launch!=EAccess::Drive || !FApp::IsUnattended() ||
+                !FParse::Param(Line,TEXT("PawnWireFaultTests"))) return Status(TEXT("denied"));
+            AccessSeen.Reset();
+            if (TrialEnd.IsValid()) return Status(TEXT("busy"));
+            TestedShutdown=false;
+            if (Command==TEXT("access_axis_shutdown"))
+                TrialEnd=FWorldDelegates::OnWorldTickEnd.AddRaw(this,&FPawnWireBridgeModule::TrialShutdown);
+            RevokeDuringAxis=CheckAxisBeforeOpen=true;
+        }
         else if (Command==TEXT("access_cycle")) { AccessSeen.Reset(); AccessStep({EAccess::Off,Launch},0,2.f); }
         else if (Command==TEXT("access_five"))
         {
@@ -216,6 +274,7 @@
         R->SetStringField(TEXT("label"),AccessLabel().ToString());
         R->SetBoolField(TEXT("lab"),LabEnabled());
         R->SetArrayField(TEXT("steps"),AccessSeen);
+        R->SetBoolField(TEXT("shutdown_tested"),TestedShutdown);
         R->SetNumberField(TEXT("workers"),FLocalPipe::Workers.load());
         int32 Players=0; FString NetMode;
         ReadPlayers(*Settings,Players,NetMode);

@@ -45,6 +45,27 @@ def judge(folder):
     recorded = clip.get("adapters", [])
     adapters = [r for r in recorded if r["data"]["name"] in ("test.pawn", "test.body")]
     summary = {}
+    history = store / re.search(r"PW_PAWN_HISTORY ([0-9a-f]{16})", log)[1]
+    if clips.load(history / "manifest.json")["schema"] != 2 or not rows(history).get("motion"):
+        faults.append("rolling save lost the mixed possession history")
+    cuts = re.findall(r"PW_PAWN_CUT ([123]) ([0-9a-f]{16})", log)
+    if [n for n, _ in cuts] != ["1", "2", "3"]:
+        faults.append("missing rolling cuts")
+    for n, name in cuts:
+        path = store / name
+        info = clips.load(path / "manifest.json")
+        sample = rows(path)
+        summary["cut_" + n] = info["schema"]
+        if info["schema"] != (1 if n == "3" else 2) or len(sample.get("motion", [])) != 1:
+            faults.append(f"cut {n}: wrong schema or missing Character")
+        actions = [clips.load(path / b["file"], b["crc"]) for b in info["blocks"] if b["track"] == "actions"]
+        if n == "1" and len(sample.get("actions", [])) != 1:
+            faults.append("first cut lost the throttle edge")
+        if n == "2" and (len(actions) != 1 or actions[0]["rows"] or
+                         actions[0]["held"] != {"IA_Throttle": [1, 0, 0]} or actions[0]["body_kind"] != "pawn"):
+            faults.append("second cut lost the held throttle")
+        if n == "3" and actions:
+            faults.append("expired car baseline")
     for (name, begin, pawn), (_, end, _) in zip(seen[:4], seen[1:5]):
         # One frame may still belong to the neighbouring phase.
         inside = [r for r in adapters if begin + .05 < r["sim"] < end - .05]
@@ -81,12 +102,19 @@ def judge(folder):
     summary["motion"] = {}
     for (name, begin, _), (_, end, _) in zip(seen[:-1], seen[1:]):
         track = (bare if name.startswith("bare") else clip).get("motion", [])
-        summary["motion"][name] = sum(begin + .05 < r["sim"] < end - .05 for r in track)
+        if name == "stop":
+            continue
+        inside = [r for r in track if r["event"] == "sample" and begin + .05 < r["sim"] < end - .05]
+        summary["motion"][name] = len(inside)
+        if not inside:
+            faults.append(f"{name}: missing motion samples")
+        elif any("pos" not in r or "velocity" not in r for r in inside):
+            faults.append(f"{name}: incomplete motion samples")
     summary["bare_tracks"] = {track: len(found) for track, found in sorted(bare.items())}
     return faults, summary
 
 
-def run(engine, project, level):
+def run(engine, project, level, recorder_only=False):
     project = Path(project).resolve()
     folder = project.parent / "Saved" / f"PawnTrial-{time.strftime('%H%M%S')}"
     folder.mkdir(parents=True)
@@ -99,13 +127,35 @@ def run(engine, project, level):
         command.append("-DisablePlugins=AIAssistant,ModelContextProtocol,AllToolsets")
     env = dict(os.environ, LOCALAPPDATA=str(folder), UE_SKIP_UBT_SDK_SETUP="1")
     preserve_engine_caches(env)
-    game = subprocess.Popen(command, env=env)
+    game = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL)
     try:
+        if recorder_only:
+            deadline = time.monotonic() + 150
+            checked = False
+            while game.poll() is None:
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command, 150)
+                if (folder / f"PawnWire/Sessions/{game.pid}.json").exists():
+                    raise RuntimeError("unexpected Bridge ticket")
+                if not checked and log.exists() and "PW_PAWN_PHASE" in log.read_text(errors="ignore"):
+                    modules = subprocess.check_output(
+                        ["powershell.exe", "-NoProfile", "-Command", f"(Get-Process -Id {game.pid}).Modules.ModuleName"],
+                        timeout=10, stdin=subprocess.DEVNULL).lower()
+                    if b"unrealeditor-pawnwirerecorder.dll" not in modules or b"unrealeditor-pawnwirebridge.dll" in modules:
+                        raise RuntimeError("wrong recorder module set")
+                    checked = True
+                time.sleep(.2)
+            if not checked:
+                raise RuntimeError(f"unable to verify the Recorder Only module set, see {log}")
         code = game.wait(150)
     except subprocess.TimeoutExpired:
         game.kill()
         game.wait(timeout=30)
         raise SystemExit(f"the game did not finish in 150 s, see {log}") from None
+    finally:
+        if recorder_only and game.poll() is None:
+            game.kill()
+            game.wait(timeout=30)
     if code:
         raise SystemExit(f"the game exited with code {code}, see {log}")
     print(folder)
@@ -114,6 +164,7 @@ def run(engine, project, level):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--recorder-only", action="store_true")
     parser.add_argument("--engine")
     parser.add_argument("--project")
     parser.add_argument("--judge", type=Path)
@@ -121,7 +172,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.judge and not (args.engine and args.project):
         parser.error("name --engine and --project, or --judge")
-    faults, summary = judge(args.judge or run(args.engine, args.project, args.map))
+    faults, summary = judge(args.judge or run(args.engine, args.project, args.map, args.recorder_only))
     for key, value in summary.items():
         print(key, value)
     print("FAIL " + "; ".join(faults) if faults else "PASS")

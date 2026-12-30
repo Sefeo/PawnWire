@@ -17,7 +17,8 @@
 
 **Act** · [playtests](playtest.md)
 
-- Press a key: `key E`. Mapped action: `do IA_NAME`. Drag on a mesh: `gesture`. With Shift held: `stroke --overlay`
+- Press a key with `key E`. Use `do IA_NAME` for a mapped action, `gesture` to drag on a mesh or `stroke --overlay` for a drag with Shift held.
+- For simultaneous gameplay controls, check `describe` for the `inputs` capability and the pawn's mappings. Example for single-player drive access only — `inputs --ticks 36 --button W --axis Gamepad_RightX=-0.6@6+20`. W stays down for 36 ticks, right X runs from tick 6 through 25. Use `inputs --help` for the supported keys. Verify the in-game effect separately. If cleanup is false, stop and check neutral state.
 - Go to a place or an actor: `walk X,Y,Z`, `traverse ACTOR`
 - The press must hit one object: first `aim --mesh HANDLE --require-hit`
 

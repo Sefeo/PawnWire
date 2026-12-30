@@ -17,6 +17,7 @@ inline ENeed CommandNeed(const FString& Name)
         {TEXT("shot"),ENeed::Player},
         {TEXT("wait"),ENeed::Player},
         {TEXT("key"),ENeed::Player},
+        {TEXT("inputs"),ENeed::Pawn},
         {TEXT("mouse"),ENeed::Player},
         {TEXT("stroke"),ENeed::Player},
         {TEXT("do"),ENeed::Player},

@@ -196,9 +196,9 @@ class Offline(unittest.TestCase):
                 else:
                     smoke.verify_ticks(self.key)
 
-    def block(self, track, start, rows):
+    def block(self, track, start, rows, **metadata):
         path = self.folder / f"{len(self.meta['blocks']):05d}.json"
-        raw = json.dumps({"rows": rows}).encode()
+        raw = json.dumps({"rows": rows, **metadata}).encode()
         path.write_bytes(raw)
         self.meta["blocks"].append(dict(file=path.name, crc=f"{zlib.crc32(raw):08x}", track=track,
             to=start+2, n=len(rows), first=rows[0]["seq"], last=rows[-1]["seq"], **{"from":start}))
@@ -223,6 +223,48 @@ class Offline(unittest.TestCase):
         result = clips.execute(pw.parse(["clip",op,self.key,*args]), self.root)
         self.assertTrue(clips.fits(result))
         return result
+
+    def test_possession_boundaries_and_missing_velocity(self):
+        self.meta.update(schema=2, viewport_keys=False, motion_samples=4, counts={"motion":4, "actions":1}, blocks=[])
+        def sample(i, x, **extra):
+            return dict(t=i/20, sim=i/20, seq=i, event="sample", pos=[x,0,0], **extra)
+        self.block("motion", 0, [sample(1,0,grounded=True,velocity=[0]*3)],
+                   possession=1, body_kind="character")
+        self.block("motion", .1, [sample(2,1000,velocity=[0]*3), sample(3,2000,velocity=[0]*3),
+                   sample(4,3000,velocity_unavailable="missing_or_invalid_source")],
+                   possession=2, body_kind="pawn")
+        self.block("actions", .1, [dict(t=.2, seq=5, event="reset")],
+                   possession=2, body_kind="pawn", held={"IA_Move":[0,1,0]})
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        rows = self.read("--tracks", "motion,actions")["rows"]
+        self.assertEqual([r["possession"] for r in rows if r["event"]=="sample"], [1,2,2,2])
+        self.assertEqual(next(r for r in rows if r["event"]=="baseline")["body_kind"], "pawn")
+        self.assertNotIn("grounded", next(r for r in rows if r.get("seq")==2))
+        events = self.query("summarize","--tracks","motion,actions")["rows"]
+        self.assertEqual([r["id"] for r in events if r["event"]=="teleport_candidate"], ["e3"])
+        coverage = self.query("coverage")["rows"]
+        self.assertEqual(next(r for r in coverage if r["track"]=="motion")["scope"], "possessed_pawn_camera")
+
+    def test_unpossessed_boundary_is_not_motion(self):
+        self.meta.update(schema=2, viewport_keys=False, motion_samples=0, counts={"motion":1}, blocks=[])
+        self.block("motion", 0, [dict(t=.05, seq=1, event="unpossessed")], possession=2, body_kind="none")
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        row = next(r for r in self.query("coverage")["rows"] if r["track"]=="motion")
+        self.assertEqual((row["status"], row["count"], row["reason"]), ("unobserved", 0, "no_pawn_sampled"))
+
+    def test_missing_action_identity_and_hidden_pad_baseline(self):
+        self.meta.update(schema=2, viewport_keys=True, motion_samples=0, counts={"actions":1,"keys":1}, blocks=[])
+        self.block("actions", 0, [dict(t=.1, seq=1, event="reset")], held={"IA_Move":[0,1,0]})
+        self.block("keys", 0, [dict(t=.2, seq=2, event="axis", key="Gamepad_RightX", value=0)],
+                   possession=1, body_kind="pawn", axes={"Gamepad_RightX":.5})
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        with self.assertRaisesRegex(ValueError, "missing clip possession"):
+            self.read("--tracks", "actions")
+        rows = self.read("--tracks", "keys")["rows"]
+        self.assertEqual(rows[0]["axes"], {"Gamepad_RightX":.5})
+        self.policy.write_text('{"revision":"b","note":"","exclude":"keys"}')
+        with self.assertRaisesRegex(ValueError, "track unavailable"):
+            self.read("--tracks", "keys")
 
     def test_key_exclusion_and_baseline(self):
         self.meta["blocks"] = []

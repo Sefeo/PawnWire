@@ -120,8 +120,8 @@ def summary(r, view="show"):
             head["explain"] = r["explain"]
     if "rows" in r and view!="errors":
         head["steps"] = [select(s, "step cmd status reason path value unavailable values delta key action press_tick release_tick "
-                                   "modified operation writes truncated partial cleanup release_unavailable check "
-                                   "skipped taken sent action_tick") for s in r["rows"]
+                                   "modified operation writes truncated partial cleanup release_unavailable check controls last_input_tick "
+                                   "skipped taken sent action_tick delta_incomplete delta_unavailable velocity_unavailable") for s in r["rows"]
                          if view=="show" or s.get("cmd") in ("state","bind","observe","motion")]
         if any(s.get("cmd")=="state" and any("unavailable" in v for v in s.get("values",[]))
                for s in r["rows"]):
@@ -204,6 +204,8 @@ def text(data):
                 step["cm"]=[round(x,3) for x in point]
             if "grounded" in pawn:
                 step["grounded"]=pawn["grounded"]
+            if "velocity_unavailable" in pawn:
+                step["velocity_unavailable"]=pawn["velocity_unavailable"]
             if set(values)-{"pawn"} or not pawn:
                 step["providers"]=values
         elif step.get("cmd")=="state" and isinstance(values,list):

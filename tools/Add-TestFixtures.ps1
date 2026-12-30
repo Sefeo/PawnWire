@@ -6,7 +6,11 @@ $ErrorActionPreference='Stop'
 $stamp=Get-Content -LiteralPath "$Plugin/profile.json" -Raw|ConvertFrom-Json
 if(!$stamp.testHost){throw 'Test fixtures go into a test host only.'}
 foreach($module in $stamp.modules) {
-    if($module -eq 'PawnWire') {continue}
+    if($module -eq 'PawnWire') {
+        $marker="$Plugin/Source/PawnWire/Private/TestHost.marker"
+        if (!(Test-Path $marker)) { Set-Content $marker 'Disposable test host' }
+        continue
+    }
     $feature=$module.Substring(8)
     $private="$Plugin/Source/$module/Private"
     Copy-Item -Force -LiteralPath "$PSScriptRoot/../tests/native/TestRecorder.inl" -Destination "$private/TestRecorder.inl"

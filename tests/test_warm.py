@@ -17,6 +17,20 @@ POWERSHELL = shutil.which("powershell.exe")
 
 
 class MapChangeTest(unittest.TestCase):
+    def test_mover_requires_the_selected_map(self):
+        level = "/MoverExamples/Maps/L_CharacterMovementBasics"
+        with mock.patch.object(warm, "connect") as connect, mock.patch.object(time, "sleep"):
+            call = connect.return_value.__enter__.return_value
+            for name in ("Wrong", "L_CharacterMovementBasics"):
+                call.side_effect = [{"status": "stopped"}, {"status": "ok"}, {"status": "playing"},
+                                    dict(status="ok", world="new", pawn="Hero", map="UEDPIE_0_" + name)]
+                if name == "Wrong":
+                    with self.assertRaisesRegex(RuntimeError, "wrong PIE level"):
+                        warm.local_start(7, "old", level)
+                else:
+                    warm.local_start(7, "old", level)
+                call.assert_any_call("fixture", command="access_warm_mover")
+
     def test_local_failure_is_visible_and_only_reads_retry(self):
         with mock.patch.object(warm, "connect") as connect, mock.patch.object(time, "sleep"):
             call = connect.return_value.__enter__.return_value

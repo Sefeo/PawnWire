@@ -19,10 +19,10 @@ Close the project in Unreal. For the plugin, check Windows x64, a [matching Unre
 
 Install [uv](https://docs.astral.sh/uv/) for `uvx`. The installed command needs Python 3.10 or newer, or uv.
 
-Use PowerShell. Replace `CHOICE` with the user's selection. Replace the example wheel path after `--from` with the quoted path to the local wheel. Use the 1.1 RC1 wheel for UE 5.7, 5.8 or 5.9. Check the [tested patches](install.md#choosing-an-engine) and confirm the detected engine before building. The older 1.0 RC2 supports only 5.9. With a source checkout, substitute its absolute `pw.cmd` path for the whole `uvx --from ... pw` prefix.
+Use PowerShell. Replace `CHOICE` with the user's selection. Replace the example wheel path after `--from` with the quoted path to the local wheel. Use the 1.2 RC1 wheel for UE 5.7, 5.8 or 5.9. Check the [tested patches](install.md#choosing-an-engine) and confirm the detected engine before building. The older 1.0 RC2 supports only 5.9. With a source checkout, substitute its absolute `pw.cmd` path for the whole `uvx --from ... pw` prefix.
 
 ```powershell
-uvx --from "C:\Downloads\pawnwire-1.1.0rc1-py3-none-any.whl" pw install --project . --modules CHOICE --dry-run --json
+uvx --from "C:\Downloads\pawnwire-1.2.0rc1-py3-none-any.whl" pw install --project . --modules CHOICE --dry-run --json
 ```
 
 Read the preview. If the user wants guides and auto-detection found no agent directory, specify the project's skill directory with `--skills` on both commands. Omit it for the reader.
@@ -30,7 +30,7 @@ Read the preview. If the user wants guides and auto-detection found no agent dir
 For plugin builds, set the shell timeout to at least 10 minutes. If the tool has a shorter limit, start the install in the background and monitor it through completion. If the tool times out, check whether the build is still running before retrying.
 
 ```powershell
-uvx --from "C:\Downloads\pawnwire-1.1.0rc1-py3-none-any.whl" pw install --project . --modules CHOICE --json
+uvx --from "C:\Downloads\pawnwire-1.2.0rc1-py3-none-any.whl" pw install --project . --modules CHOICE --json
 ```
 
 Read the status and follow `next`. On failure, resolve the reported cause before retrying. For live installs, follow [After an install](../skills/pawnwire-adapter/SKILL.md#after-an-install) before calling setup complete. Respect a declined adapter and continue verification.

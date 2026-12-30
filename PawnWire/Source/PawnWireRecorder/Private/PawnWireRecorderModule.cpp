@@ -84,7 +84,7 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
         {
             NetworkPlay=false;
             Peers=FRoster();
-            if (Viewport.IsValid()) { Viewport->OnInputKey().RemoveAll(this); Viewport->OnInputAxis().RemoveAll(this); }
+            DetachViewport();
             Adapters.Reset();
             Viewport.Reset();
             World.Reset();
@@ -116,7 +116,11 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
             for(auto& N:Peers.Nodes) if(N.World.Get()==W) ++N.Tick;
             return MeasurePeers(Start);
         }
-        if(World.Get()==W && !W->IsPaused()) Adapters.Tick=++Tick;
+        if(World.Get()==W && !W->IsPaused())
+        {
+            Adapters.Tick=++Tick;
+            Recorder.BeginInputTick(Tick);
+        }
     }
 
     void After(UWorld* W,ELevelTick,float)

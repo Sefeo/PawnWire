@@ -33,6 +33,7 @@ SESSIONS = Path(os.environ["LOCALAPPDATA"]) / "PawnWire/Sessions"
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = Path("Saved/PawnWire/Warm")
 LOCAL_LEVELS = {None: "start", "/Game/ThirdPerson/Lvl_ThirdPerson": "third",
+                "/MoverExamples/Maps/L_CharacterMovementBasics": "mover",
                 "/Game/VehicleTemplate/Maps/Lvl_VehicleBasic": "vehicle", "/Game/Variant_Combat/Lvl_Combat": "combat"}
 local_pid = None
 

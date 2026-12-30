@@ -27,6 +27,7 @@ examples/New-Example.ps1
 examples/cases/
 pw.cmd
 pyproject.toml
+.gitattributes
 .gitignore
 .github/workflows/checks.yml
 .github/ISSUE_TEMPLATE/project.yml

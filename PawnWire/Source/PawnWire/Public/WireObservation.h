@@ -18,7 +18,7 @@ struct FObservation
     FVector Position = FVector::ZeroVector, Velocity = FVector::ZeroVector;
     FVector Eye = FVector::ZeroVector, Look = FVector::ZeroVector;
     float Fov = 0;
-    bool Grounded = false;
+    bool Grounded = false, HasGround = true, HasVelocity = true, PadAxis = false;
     FData Detail;
 };
 
@@ -68,8 +68,18 @@ struct FObservationSink
     virtual void Enter(UWorld*,const FString&,ACharacter*,int64) {}
     virtual void Leave() {}
     virtual void Frame(ACharacter*,APlayerController*,const FCatalog&,int64) {}
-    // A pawn that is not a walking Character: only what project adapters say about it.
     virtual void OtherPawn(APawn&,int64) {}
+    virtual void BeginInputTick(int64) {}
+    virtual void EnterBody(UWorld* W,const FString& Id,APawn* Body,int64 Tick,bool)
+    {
+        Enter(W,Id,Cast<ACharacter>(Body),Tick);
+    }
+    virtual void BodyFrame(APawn& Body,APlayerController* PC,const FCatalog& Catalog,int64 Tick)
+    {
+        auto* Walker=Cast<ACharacter>(&Body);
+        if (Walker && Walker->GetCharacterMovement()) Frame(Walker,PC,Catalog,Tick);
+        else OtherPawn(Body,Tick);
+    }
     virtual void PeerCost(double) {}
     virtual void InputFocus(bool) {}
     virtual void Button(FKey,bool,FName) {}

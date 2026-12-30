@@ -42,10 +42,10 @@ struct TPlaySource
     virtual void ResetReads() {}
     virtual void CheckBinding() {}
     virtual bool WantsAdapters() { return false; }
-    // Only a source that can drive any pawn rebinds when a pawn without a Character changes.
-    virtual bool FollowsBody() const { return false; }
+    virtual bool FollowsBody() const { return true; }
     virtual void KeyObserved(const FInputKeyEventArgs&) {}
     virtual void AxisObserved(FKey) {}
+    virtual void ScalarObserved(FViewport*,int32,FKey,float) {}
     virtual void Event(const TCHAR* Name,const TCHAR* Source,const TCHAR*,const FString& Action={})
     {
         Sink().Signal(Name,Source,FName(*Action),Tick,Sink().NextSeq());
@@ -122,9 +122,15 @@ struct TPlaySource
         };
         Sink().BeginPlay = [this]{Refresh();};
     }
-    void Disconnect()
+    // AddRaw binds the TPlaySource subobject. A module's this pointer may
+    // have a different address under multiple inheritance.
+    void DetachViewport()
     {
         if (Viewport.IsValid()) { Viewport->OnInputKey().RemoveAll(this); Viewport->OnInputAxis().RemoveAll(this); }
+    }
+    void Disconnect()
+    {
+        DetachViewport();
 
         Adapters.Stop();
         Sink().PeerId=nullptr;
@@ -136,15 +142,9 @@ struct TPlaySource
     }
     void ObservePlayer()
     {
-        if (!Pawn.IsValid())
-        {
-            APawn* Other = Player.IsValid() ? Player->GetPawn() : nullptr;
-            const auto* Walker = Cast<ACharacter>(Other);
-            // A Character possessed in this tick waits for Refresh.
-            if (Other && !(Walker && Walker->GetCharacterMovement())) Sink().OtherPawn(*Other,Tick);
-            return;
-        }
-        Sink().Frame(Pawn.Get(), Player.Get(), Catalog, Tick);
+        if (!Player.IsValid() || !Body.IsValid() || Player->GetPawn()!=Body.Get()) return;
+        Sink().BodyFrame(*Body.Get(), Player.Get(), Catalog, Tick);
+        if (!Pawn.IsValid() || !Pawn->GetCharacterMovement()) return;
         const FSample State(Pawn.Get());
         if (!LastGround.IsSet() || *LastGround != State.Grounded)
         {
@@ -188,7 +188,8 @@ struct TPlaySource
         const bool Rebind = World.Get() != Found || World.IsStale() || Player.Get() != PC ||
             Pawn.Get() != Walker || Pawn.IsStale() || Body.Get() != Possessed || Body.IsStale() ||
             Viewport.Get() != View;
-        if (Catalog.Sync(PC ? Cast<UEnhancedPlayerInput>(PC->PlayerInput) : nullptr, Rebind))
+        const bool Changed=Catalog.Sync(PC ? Cast<UEnhancedPlayerInput>(PC->PlayerInput) : nullptr, Rebind);
+        if (Changed)
         {
             Rebinding();
             if (World.Get() != Found || World.IsStale())
@@ -197,7 +198,7 @@ struct TPlaySource
                 NewWorld();
                 Tick = 0;
             }
-            if (Viewport.IsValid()) { Viewport->OnInputKey().RemoveAll(this); Viewport->OnInputAxis().RemoveAll(this); }
+            DetachViewport();
             Viewport = View;
             if (View)
             {
@@ -213,13 +214,14 @@ struct TPlaySource
             LastGround.Reset();
         }
         NetworkPlay=Peers.Sync(Sink());
-        if(!NetworkPlay) Sink().Enter(Found,WorldId,Character,Tick);
+        if(!NetworkPlay) Sink().EnterBody(Found,WorldId,Possessed,Tick,Changed);
         Adapters.Tick=Tick;
         Adapters.Sync(Found,WorldId,Target,Sink(),WantsAdapters());
         CheckBinding();
     }
-    void OnAxis(FViewport*, int32, FKey Key, float Delta, float, int32, bool)
+    void OnAxis(FViewport* Port, int32 Id, FKey Key, float Delta, float, int32, bool)
     {
+        ScalarObserved(Port,Id,Key,Delta);
         AxisObserved(Key);
         if (Sink().bKeys && Sink().Enabled()) Sink().Axis(Key,Delta);
     }

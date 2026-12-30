@@ -260,6 +260,8 @@ struct FWireBatch
             if (V->Type!=EJson::Object) return false;
             auto S=V->AsObject();
             const auto Cmd=Field(S,TEXT("cmd")), Test=Field(S,TEXT("test")), Query=Field(S,TEXT("query"));
+            if ((Cmd==TEXT("inputs"))!=(Test==TEXT("inputs")) ||
+                (S->HasField(TEXT("controls")) && Test!=TEXT("inputs"))) return false;
             Conditional |= Cmd==TEXT("if") || Cmd==TEXT("else") || Cmd==TEXT("end");
             if (S->HasField(TEXT("optional")) && (!S->HasTypedField<EJson::Boolean>(TEXT("optional")) ||
                 (S->GetBoolField(TEXT("optional")) && !CanSkip(S)))) return false;
@@ -356,7 +358,7 @@ struct FWireBatch
             {
                 if (Test!=TEXT("key")) return false;
             }
-            else if (Cmd==TEXT("click")) { if (Test!=Cmd) return false; }
+            else if (Cmd==TEXT("click") || Cmd==TEXT("inputs")) { if (Test!=Cmd) return false; }
             else if (Cmd==TEXT("do") ? Test!=TEXT("action") :
                 (Cmd!=TEXT("until") && Cmd!=TEXT("traverse")) || Test!=Cmd) return false;
         }
@@ -530,6 +532,14 @@ struct FWireBatch
                 Field(Row,TEXT("visibility_reason"))==TEXT("in_way");
         }
         const bool Missed=Skip(Current,Row,Code);
+        bool Clean=false, Skipped=false;
+        Row->TryGetBoolField(TEXT("skipped"),Skipped);
+        if (Command==TEXT("inputs") && !Skipped && (Row->HasField(TEXT("controls")) || Code==TEXT("delivered")) &&
+            (!Row->TryGetBoolField(TEXT("cleanup"),Clean) || !Clean))
+        {
+            Result->SetBoolField(TEXT("cleanup"),false);
+            if (Code==TEXT("delivered")) Code=TEXT("release_unconfirmed");
+        }
         bool Unreleased=false;
         bool Released=true;
         if((Row->TryGetBoolField(TEXT("release_unavailable"),Unreleased) && Unreleased) ||

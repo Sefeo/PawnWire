@@ -7,6 +7,8 @@ public class PawnWire : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         bUseUnity = false;
+        bool testHost = System.IO.File.Exists(System.IO.Path.Combine(ModuleDirectory, "Private", "TestHost.marker"));
+        PrivateDefinitions.Add("PW_TEST_HOST=" + (testHost ? "1" : "0"));
         PrivateDependencyModuleNames.AddRange(new[] {
             "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "Json", "Slate", "SlateCore", "Projects", "GameplayTags"
         });

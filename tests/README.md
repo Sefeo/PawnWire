@@ -49,6 +49,7 @@ Each row covers all methods in the indicated module. The last column identifies 
 | test_lab | Lab access, hold and resume, setup receipts and the Combat example | [lab_live and lab_trial](../docs/dev/playtests.md#lab-mode) |
 | test_resilience | CLI startup, uncertain writes, receipts, heartbeat and shell recovery | live for session lifecycle |
 | test_traversal | Traverse and plan execution, runner choice, no retries, watch loss, receipt gaps and setup | traversal |
+| test_inputs | Simultaneous gameplay input, interval validation, capability refusal and interrupted holds | inputs_live, inputs_bridge_live, inputs_stop_live (Both with setup and fault fixtures) |
 | test_motion | Motion presets, preflight and batch ordering | motion, mesh_live |
 | test_find | Mesh filters, read-only search, nested setup validation | find_setup |
 | test_discovery | Probe expansion, capture limits, delta defaults, counters and receipts | discovery_live, mesh_live |

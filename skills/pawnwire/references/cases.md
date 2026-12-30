@@ -42,7 +42,8 @@ The answer is `PASS`, `FAIL`, `UNAVAILABLE` or `INCONCLUSIVE`. Limits: 48 steps 
 - `expect NAME field=value within=.5` waits up to ten seconds for an exact match. `bind before NAME` keeps a value. `adapter wait NAME` takes an event that has already arrived.
 - Every actor and path is looked up before the first step, so a case cannot name an actor that spawns while it runs. Check such an actor through a fact that reports it, or after the case.
 - Every step holds one instruction. To choose a branch, use the steps `if_fact NAME ready=true`, `key E`, `else`, `wait .1` and `end`.
-- `stroke 0,0,4/1,0,4 --hold LeftMouseButton --overlay 0:LeftShift:3` presses a second key during a stroke: start tick, key and length. Up to 16 overlays.
+- `inputs --ticks 36 --button W --axis Gamepad_RightX=-0.6@6+20` holds W throughout and turns during ticks 6–25. Version 1 only. Require the inputs capability, inspect bindings, then check gameplay separately. Up to 16 nonoverlapping intervals per request across 1–300 ticks. The same control may recur in disjoint intervals. Use analog trigger axes only.
+- `stroke 0,0,4/1,0,4 --hold LeftMouseButton --overlay 0:LeftShift:3` presses a second key during a stroke using start tick, key and length. Up to 16 overlays.
 
 **A path between two objects.** Put `sample NAME` before the trigger and `finish_series` after it, once per plan. The adapter must give a position in cm and a field that stays the same during one flight. In `trajectory`, `where` selects rows, `identity` guards the flight, `last` picks the final fields, `target` names a bound position and `obstacle` names two bound objects with their radii. Lost samples, a changed identity or gaps above 150 ms make the result inconclusive. Clearance is measured from above and is approximate. Only a game event proves a hit.
 

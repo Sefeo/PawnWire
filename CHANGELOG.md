@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0-rc.1
+
+- Record movement and mapped actions across single-player pawn changes, including vehicles and the tested Mover example on UE 5.7.4, 5.8.4 and 5.9.0. Walking-only checks still require Character Movement.
+- Use `inputs` to hold gameplay buttons and gamepad axes together for a fixed number of simulation ticks. Check the result for release confirmation. The command supports analog trigger axes only.
+- Update the plugin, CLI and standalone Reader together. Existing schema 1 clips remain readable. Clips that need possession or pad data use schema 2 and require the new Reader. Live protocol 1 and both case formats remain compatible.
+
 ## 1.1.0-rc.1
 
 This Windows x64 release candidate adds UE 5.7 and 5.8 alongside 5.9. See [tested patches](docs/install.md#choosing-an-engine) and [validation](docs/validation.md#engine-compatibility-in-11-rc1).

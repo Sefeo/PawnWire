@@ -98,7 +98,8 @@ If a save fails, the toolbar says why. In a checkout of this repository, [Inspec
 ## Limits
 
 - Record during Play in the Windows editor. Packaged games are excluded.
-- In single-player, movement, state and aim are sampled only for a walking Character. Of a car or another pawn, a clip holds keys, log warnings and, with **Full** history or **Record**, what your [adapters](adapters.md#record-state-in-clips) record. See [limits](limits.md#recording).
+- In single player, movement and Enhanced Input action values follow the possessed pawn. When comparing samples, stay within one possession. Getting out of a car can change the recorded position instantly. Ground state and specialist Character probes have [limits](limits.md#recording). For vehicle-specific values, use [adapter reports](adapters.md#record-state-in-clips).
+- A save with pawn-specific data, multiple possessions or a held analog baseline can require clip schema 2. Use the matching reader. Older readers reject those clips. The current reader also accepts schema 1.
 - Multiplayer is recorded only in the editor's own multiplayer Play. See [multiplayer](multiplayer.md).
 - A picture of the bug is not kept, and there are no rolling thumbnails. Send a screenshot yourself if the look matters.
 

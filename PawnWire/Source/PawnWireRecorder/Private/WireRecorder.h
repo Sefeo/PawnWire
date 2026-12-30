@@ -57,6 +57,8 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     FProbes Probes;
     TStrongObjectPtr<UCaptureListener> Listener;
     TWeakObjectPtr<ACharacter> Player;
+    TWeakObjectPtr<APawn> CapturedBody;
+    int64 Possession=0;
     TWeakObjectPtr<UAnimInstance> Anim;
     TWeakObjectPtr<UWorld> World;
     TArray<TWeakObjectPtr<UActorComponent>> Systems;
@@ -163,7 +165,9 @@ public:
     void Save();
     void Enter(UWorld* W, const FString& Id, ACharacter* Pawn, int64 Frame);
     void Frame(ACharacter* Pawn, APlayerController* PC, const FCatalog& Catalog, int64 Frame);
-    void OtherPawn(APawn& Pawn, int64 Frame) override;
+    void BeginInputTick(int64 FrameNumber) override { Tick=FrameNumber; }
+    void EnterBody(UWorld*,const FString&,APawn*,int64,bool) override;
+    void BodyFrame(APawn&,APlayerController*,const FCatalog&,int64) override;
     void Signal(FName Name, FName Source, FName Action, int64 Frame, int64 Seq);
     void Update();
     void Leave();
@@ -176,6 +180,7 @@ public:
     int64 TrialPeak() const { return Writer.Budget->Peak.load(); }
     int64 TrialQueue() const { return Writer.Queued(); }
     void Smoke();
+    void PawnTrial();
     FData Test(const FString& Command);
 #endif
 };
