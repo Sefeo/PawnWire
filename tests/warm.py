@@ -95,7 +95,7 @@ def editor(wait, take=False):
         time.sleep(1)
 
 
-def close(pid):
+def close(pid, *, lab=False):
     """Only a benchmark in one-player Play can end itself, so Play is brought back to that first."""
     with connect(pid) as call:
         state = call("describe")
@@ -105,11 +105,33 @@ def close(pid):
         command(pid, "play", "restart", "--any", "--single")
     windows = ctypes.windll.kernel32
     process = windows.OpenProcess(0x100000, False, pid)    # SYNCHRONIZE
-    with connect(pid) as call:
-        print("close", call("finish_benchmark", expected_world=call("describe").get("world"))["status"])
-    # A build needs the files it holds, which are free only when the process is completely gone.
-    if not process or windows.WaitForSingleObject(process, 60000):
-        raise SystemExit(f"editor {pid} is still closing. Wait before you build")
+    if not process:
+        raise SystemExit(f"cannot observe editor {pid} exit")
+    try:
+        with connect(pid) as call:
+            current = call("describe").get("world")
+            try:
+                if lab:
+                    from tests import lab_setup_live
+                    ident = lab_setup_live.arm_close(call, current)
+            finally:
+                # Even a failed arm must close the requested editor.
+                result = call("finish_benchmark", expected_world=current)
+                print("close", result["status"], flush=True)
+                if lab:
+                    live.check(result, "ok")
+            if lab:
+                # The original connection must outlive the held key. Play will
+                # already have ended by the time the terminal receipt arrives.
+                receipt = call("collect", id=ident, block=True)
+    finally:
+        try:
+            if windows.WaitForSingleObject(process, 60000):
+                raise SystemExit(f"editor {pid} is still closing. Wait before you build")
+        finally:
+            windows.CloseHandle(process)
+    if lab:
+        lab_setup_live.verify_close(pid, current, ident, receipt, FOLDER)
 
 
 def launch(engine, project, build, take=False, visible=False, no_setup=False):
@@ -270,6 +292,7 @@ def main():
     parser.add_argument("--map")
     parser.add_argument("--wait", type=float, default=150, help="seconds to wait for an editor that is still starting")
     parser.add_argument("--close", action="store_true")
+    parser.add_argument("--lab-close", action="store_true", help="verify managed input release during --close")
     parser.add_argument("--open", action="store_true", help="close this checkout's test editor and open a new one")
     parser.add_argument("--build", action="store_true", help="with --open, build the C++ first")
     parser.add_argument("--no-setup", action="store_true", help="with --open, omit -PawnWireSetup")
@@ -280,6 +303,8 @@ def main():
     parser.add_argument("--take", action="store_true",
                         help="with --open or --close, also close an editor that another checkout opened")
     args = parser.parse_args()
+    if args.lab_close and (not args.close or args.take):
+        parser.error("--lab-close requires --close on this checkout's editor")
     if args.no_setup and not args.open:
         parser.error("--no-setup needs --open")
     if args.take and (not (args.open or args.close) or args.modules and not args.open or args.map and not args.open):
@@ -300,7 +325,7 @@ def main():
         if args.pid and not args.take:
             check_owner([args.pid])
         pid = args.pid or editor(0 if args.close else args.wait, args.take)
-    local_pid = pid if (args.modules or args.map) and pid in editors("-PawnWireLocalReset") else None
+    local_pid = pid if (args.modules or args.map or args.lab_close) and pid in editors("-PawnWireLocalReset") else None
     folder = FOLDER
     folder.mkdir(parents=True, exist_ok=True)
     failed = []
@@ -313,21 +338,24 @@ def main():
         print(f"level {level} {time.monotonic() - begin:.1f} s")
     for index, module in enumerate(args.modules):
         name, _, only = module.partition(":")
-        log, begin, error, old = folder / (name + ".log"), time.monotonic(), None, world(pid)
+        # Keep each disruptive Lab selector's evidence when a single invocation
+        # spans several fresh Play sessions.
+        stem = name + "-" + only if name == "lab_setup_live" and only.isalpha() else name
+        log, begin, error, old = folder / (stem + ".log"), time.monotonic(), None, world(pid)
         with log.open("w", encoding="utf8") as out, redirect_stdout(out), redirect_stderr(out):
             try:
                 importlib.import_module("tests." + name).verify(pid, *([only.split(",")] if only else []))
             except (Exception, SystemExit) as problem:    # Later tests still run, so one launch shows every failure.
                 traceback.print_exc()
                 error = f"{type(problem).__name__}: {problem}"
-        closing = args.close and index == len(args.modules) - 1
+        closing = args.close and not args.lab_close and index == len(args.modules) - 1
         if not closing and world(pid) == old:    # It stopped early and may have left things in the level.
             reset(pid, old)
         print(f"{'FAIL' if error else 'PASS'} {name} {time.monotonic() - begin:.1f} s", error[:600] if error else "",
               f"log={log}" if error else "", flush=True)
         failed += [name] if error else []
     if args.close:
-        close(pid)
+        close(pid, lab=args.lab_close)
     sys.exit(bool(failed))
 
 

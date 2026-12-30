@@ -560,6 +560,7 @@ void FTraversal::Send(bool Down, bool Jumping)
 {
     auto* V = Route.Get();
     Result->SetStringField(Jumping ? TEXT("jump_key") : TEXT("key"),(Jumping ? JumpButton : Button).ToString());
+    TGuardValue<bool> Dispatch(Sending,true);
     if (Jumping) JumpHeld=Down;
     else Held=Down;
     if (!V || !V->Viewport)
@@ -986,6 +987,7 @@ FString FTraversal::Step(ACharacter* Pawn, APlayerController* PC, UEnhancedPlaye
             if (Button.IsValid())
             {
                 Send(true);
+                if (!IsValid(PC) || !PC->GetWorld()) return TEXT("target_changed");
                 if (!Received) return TEXT("viewport_missed");
             }
         }

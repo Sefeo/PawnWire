@@ -10,13 +10,13 @@ This page shows where PawnWire is going. The most useful work comes first. Nothi
 
 Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 
-**Your reports change the order.** We updated the order on 28 December 2026. We will revisit it after the first month of public use and before each version starts. Priorities after v1.2 are especially open to change. One real project with a problem counts more than an idea on this page.
+**Your reports change the order.** We updated the order on 28 December 2026. We will revisit it after the first month of public use and before each version starts. Priorities after v1.3 are especially open to change. One real project with a problem counts more than an idea on this page.
 
 | Version | What you will be able to do |
 |---|---|
 | [**v1.1**](#v11--engine-compatibility) | Use one source wheel on Unreal Engine 5.7, 5.8 and 5.9 (RC1) |
 | [**v1.2**](#v12--works-in-your-project) | Use gamepads and simultaneous inputs, record vehicles and custom pawns, and check Mover compatibility (RC1) |
-| [**v1.3**](#v13--extended-lab-mode) | Reuse Lab setups and create and remove test objects with project approval |
+| [**v1.3**](#v13--extended-lab-mode) | Reuse Lab setups and create and remove test objects with project approval (RC1) |
 | [**v1.4**](#v14--turn-a-bug-into-a-test) | Turn a recorded bug into a test that runs without you |
 | [**v1.5**](#v15--recordings-that-survive-a-crash) | See what led up to a crash |
 | [**v1.6**](#v16--every-menu) | Let the agent use inventories, lists and menus inside the world |
@@ -47,7 +47,7 @@ The goal is to recreate a difficult situation, try several variations and clean 
 | **Who switches it on** | You grant control in Unreal | You tick Lab mode in Unreal. The existing setup launch flag retains its previous permissions |
 
 - **In RC1**, Lab mode supports checked writes to individual values, deliberate project actions, a pause for inspection and a script that reproduces an encounter. A script runs outside Unreal and remains responsible for its own time limits.
-- **For v1.3**, we will look at reusable setups and ways to create and remove test objects safely. A project may need its own initialization or cleanup code.
+- **1.3.0-rc.1** adds [reusable setups](cases.md#guard-a-starting-state-and-remove-temporary-actors) for standalone Play. A C++ editor module can register temporary actors. Cases check declared facts and report whether cleanup succeeded.
 - **What persists.** Stopping Play ends the session. It cannot undo a save the game wrote. A new Play should check its starting conditions before sending input.
 
 **Done when** a test can prepare the same starting conditions twice, refuse an unexpected state and clean up the test objects it created.

@@ -34,7 +34,9 @@ for source in project.parent.glob("Plugins/*/Source/**/*.cpp"):
 if "-TargetType=Editor" in sys.argv:
     print("Using Visual Studio 14.50.35732 toolchain (path) and Windows SDK")
 if "Shipping" in sys.argv:
-    print("Using Visual Studio 14.50.35732 toolchain (path) and Windows SDK", file=sys.stderr)
+    # The rehearsal may pin a different eligible compiler on the runner.
+    version = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("-CompilerVersion=")), "14.50.35732")
+    print(f"Using Visual Studio {version} toolchain (path) and Windows SDK", file=sys.stderr)
     dependencies = [{"Path": f"$(ProjectDir)/{project.name}", "Type": "UFS"}]
     for plugin in project.parent.glob("Plugins/*/*.uplugin"):
         for reference in json.loads(plugin.read_text(encoding="utf-8")).get("Plugins", []):

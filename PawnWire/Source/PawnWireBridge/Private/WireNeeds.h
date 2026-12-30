@@ -51,7 +51,7 @@ inline bool PauseControl(const FString& Operation)
 
 inline ENeed SetupNeed(const FString& Operation)
 {
-    return PauseControl(Operation) || Operation==TEXT("set") || Operation==TEXT("invoke") ? ENeed::Pawn : ENeed::Character;
+    return Operation==TEXT("prepare") || PauseControl(Operation) || Operation==TEXT("set") || Operation==TEXT("invoke") ? ENeed::Pawn : ENeed::Character;
 }
 
 // A condition or read field. An unknown name needs nothing here, so that its reader can reject it.

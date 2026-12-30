@@ -98,6 +98,7 @@ struct FTraversal
     bool SendOverlay(FOverlay& Item,bool Down);
     void ReleaseOverlays();
     int32 AxisEvents=0;
+    bool Sending=false;
     bool Held = false, Received = false, Released = false, Air = false;
     double Range = 0, Tolerance = 2, PitchSign = 1, Offset = 0, Shift = 0;
     double Best = BIG_NUMBER, ProgressAt = 0, StartZ = 0, Rise = 0;

@@ -769,6 +769,7 @@ def read_adapter(call, args):
 
 
 def engine_plan(call, args, commands, state):
+    managed = getattr(args, "managed_world", None)
     # Reuse action resolution and argument validation without dispatching input.
     steps = []
 
@@ -795,7 +796,9 @@ def engine_plan(call, args, commands, state):
                 raise WireError("scenario host required")
             data = dict(step.scenario)
             if cmd == "setup":
-                if lab_step:
+                if managed and data["operation"] == "prepare":
+                    pass  # Separate Lab registry revision is already in args.
+                elif lab_step:
                     if not caps.get("lab"):
                         raise WireError("lab_disabled", fix=scenarios.LAB_ENABLE)
                     if not caps.get(data["operation"]):
@@ -898,6 +901,8 @@ def engine_plan(call, args, commands, state):
         if "adapter_revision" not in state:
             raise WireError("host has no adapters")
         submission["adapter_revision"] = state["adapter_revision"]
+    if managed:
+        submission.update(expected_world=managed, adapter_revision=state["adapter_revision"])
     submission["delta"] = args.delta
     if getattr(args, "allow_errors", None):
         submission["allow_errors"] = args.allow_errors   # Only a case sets these.
@@ -935,6 +940,8 @@ def engine_plan(call, args, commands, state):
         return dict(status="ok", input_sent=False, bindings="partial" if raw else "checked",
                     unresolved=["raw input route and key"] if raw else [], runtime="unverified")
     args.batch_id = submission["id"]
+    if managed:
+        return managed_receipt(call, submission)
     result = call("submit", **submission)
     if result["status"] in WRONG_TYPE and not {"rows", "row_count"} & result.keys():
         # The plugin checks every step before it runs the first. So nothing has run, and no input can be sent twice.
@@ -967,6 +974,37 @@ def engine_plan(call, args, commands, state):
         if step.cmd == "shot":
             row["label"] = step.label or label or f"step {row['step']}"
     return result
+
+
+def managed_receipt(call, submission):
+    run_id, world = submission["id"], submission["expected_world"]
+
+    def pinned(op, **kw):
+        return call(op, expected_world=world, **kw)
+
+    try:
+        result = call("submit", **submission)
+        if result["status"] == "running":
+            result = pinned("collect", id=run_id, block=True)
+        if not isinstance(result["status"], str) or ("rows" in result and "row_count" in result):
+            raise WireError("invalid_receipt")
+        if "rows" not in result and "row_count" not in result and result["status"] != "completed":
+            result.update(id=run_id, world=world, rows=[], retry_safe=False)
+            result.setdefault("fix", "Check the same run ID and starting state before repeating.")
+            return result
+        if result.get("id") != run_id or result.get("world") != world:
+            raise WireError("wrong_receipt")
+        result = expand_receipt(pinned, result)
+        rows = result.get("rows")
+        if not isinstance(rows, list) or len(rows) > 48 or not all(isinstance(row, dict) for row in rows):
+            raise WireError("invalid_receipt")
+        return result
+    except (WireError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        if str(exc) == "request_too_large":
+            return dict(status="request_too_large", delivery="not_sent", rows=[])
+        reason = "session_changed" if str(exc).startswith("session_changed:") else "receipt_unavailable"
+        return dict(status=reason, id=run_id, world=world, rows=[], retry_safe=False,
+                    fix="Collect the same ID before repeating. Verify cleanup in a fresh Play.")
 
 
 def expand_receipt(call, result):
@@ -1408,7 +1446,7 @@ def _run_plan(call, args, compiled=None):
         join_shots(result, getattr(args, "sheet_dir", None))
     if getattr(args, "join_shots", False):
         keep_pictures(result)
-    if state.get("setup") and not result.get("setup"):
+    if not getattr(args, "managed_world", None) and state.get("setup") and not result.get("setup"):
         result.update(modified=True, setup=state["setup"])
     return result
 
@@ -3728,7 +3766,7 @@ def render_result(pid, result, args):
                     lines.append(clips.fields({k: trial[k] for k in ("world_change", "idle_motion", "edit_tolerance")
                                                if trial.get(k) is not None}))
             return "\n".join(lines)
-        head = {k: result[k] for k in ("status", "held", "paused", "interruption", "recovery", "subject", "delta_unavailable", "step", "id", "failure_receipt", "role", "modified", "setup", "jump_cm", "sheet", "more_sheets", "sheet_error", "batch_ids", "eligible", "replay", "output_error", "hud_avoidance", "frame_recovery", "recovery_status", "recovery_error_deg", "stop_reason", "partial", "truncated", *scenarios.BATCH_EVIDENCE) if k in result}
+        head = {k: result[k] for k in ("status", "held", "paused", "interruption", "recovery", "subject", "delta_unavailable", "step", "id", "failure_receipt", "role", "modified", "setup", "jump_cm", "sheet", "more_sheets", "sheet_error", "batch_ids", "eligible", "replay", "output_error", "hud_avoidance", "frame_recovery", "recovery_status", "recovery_error_deg", "stop_reason", "partial", "truncated", *scenarios.BATCH_EVIDENCE, *scenarios.lab_setup.EVIDENCE) if k in result}
         if "reason" in result:
             head["reason"] = result["reason"]
         # A plan written by the agent keeps its pictures. Another workflow is run for them.
@@ -4409,6 +4447,8 @@ def main():
         if args.cmd == "shell":
             main._warm = False  # Attribute startup imports to the first command in the stream.
             return shell(args)
+        if args.cmd == "case" and args.lab_setup:
+            args._managed = scenarios.prepare_case(args, parse, _compile_plan)
         if args.cmd in ("plan","case") and getattr(args, "validate", False):
             if args.cmd=="case" or args.steps.strip().startswith("parallel "):
                 if __package__:
@@ -4499,21 +4539,35 @@ def main():
             args.profile = True
         stage = "connect"
         connecting = time.perf_counter()
-        with contextlib.nullcontext() if args.cmd == "play" else connect(name) as pipe:
+        # Keep the primary stream in its own context. Only a managed case
+        # can open a second stream to recover an uncertain submission.
+        primary = contextlib.nullcontext() if args.cmd == "play" else connect(name)
+        with primary as pipe, contextlib.ExitStack() as stack:
+            reconnected = False
             connected = time.perf_counter()
             args.connect_ms = (connected - connecting) * 1000
             stage = "execute"
             def call(op, **fields):
-                nonlocal delivery, stage
+                nonlocal delivery, stage, reconnected, pipe
                 stage = op
                 if op == "submit":
                     delivery = "delivery_unknown"
                 try:
                     reply = request(pipe, ticket, op, **fields)
-                except WireError as exc:
+                except (WireError, OSError, ValueError) as exc:
                     if op == "submit" and str(exc) == "request_too_large":
                         delivery = "not_sent"
-                    raise
+                        raise
+                    if not getattr(args, "_managed", None) or reconnected or op not in ("submit", "collect"):
+                        raise
+                    # The old stream may still contain a late reply. Never resubmit.
+                    reconnected = True
+                    pipe.close()
+                    pipe = stack.enter_context(connect(name))
+                    stage = "collect"
+                    recovery = fields if op == "collect" else dict(
+                        id=fields["id"], expected_world=fields["expected_world"], block=True)
+                    reply = request(pipe, ticket, "collect", **recovery)
                 if op == "submit":
                     delivery = "accepted" if reply["status"] == "running" else "completed"
                 elif op == "collect" and reply["status"] != "running":

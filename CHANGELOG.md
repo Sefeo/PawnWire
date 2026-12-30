@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0-rc.1
+
+- Reuse a version 1 case setup with `--lab-setup` in standalone Play on UE 5.7.4, 5.8.4 and 5.9.0. Verify starting facts before input and inspect cleanup separately from the gameplay result.
+- Register temporary actors in a C++ editor module. Lab mode and `--allow-setup` are required. Use gameplay keys, waits and project facts in the case. Direct targeting of a new actor is unsupported.
+- Update the plugin and CLI together. Existing clips, cases and adapter registrations need no migration. The live protocol and clip schemas are unchanged.
+
 ## 1.2.0-rc.1
 
 - Record movement and mapped actions across single-player pawn changes, including vehicles and the tested Mover example on UE 5.7.4, 5.8.4 and 5.9.0. Walking-only checks still require Character Movement.

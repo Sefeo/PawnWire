@@ -6,6 +6,18 @@ Each section names its source records under its heading; a point which comes fro
 
 **Words used here:** an *adapter* is a project's own add-on which reports facts from its game, a *clip* is a saved recording, a *case* is a repeatable check, and *stock MCP* is Unreal's own MCP server without PawnWire. `Recorder`, `Bridge` and `Both` name [what is installed](install.md#choices). A *test host* is a throwaway project with test fixtures.
 
+## Extended Lab in 1.3 RC1
+
+The Windows x64 wheel is `pawnwire-1.3.0rc1-py3-none-any.whl`. Its SHA-256 is `c765763bbe32ae74d57658b5871aa2cfadec5ccc0615bdbfcfaef8a09c453e9d`.
+
+On UE 5.7.4, 5.8.4 and 5.9.0 we exercised the Workshop setup with Both and Bridge Only. Checks covered starting facts, partial creation, removal, interrupted input and real editor shutdown. On shutdown the key was released and actor cleanup remained unconfirmed. We tested the gameplay paths before the version bump. After fixing header dependencies, a provider compiled without a shared precompiled header on all three minors.
+
+On UE 5.9.0 we also tested a separate game's map in a disposable host. The same forward input stopped at a temporary wall and passed when the wall was moved aside. A wrong starting state prevented creation and input. The test used a custom editor module and project facts. It did not target the new actor by handle.
+
+With the release wheel on all three patches, `doctor` reported 1.3.0-rc.1 for both the CLI and plugin, and the installed CLI read a schema 1 clip. The UE 5.9.0 rehearsal covered a C++ update from 1.2 RC1, rollback after a deliberately broken build, Blueprint installation, module changes, Reader, removal and Shipping exclusion. We checked a packaged C++ game with a 20-second launch and separately built Shipping with the example adapters.
+
+**UE 5.7.4 timed exit.** In an unattended, offscreen Third Person editor, letting `-seconds=45` expire during Play caused an access violation on shutdown. We reproduced it in the same template without PawnWire. Stop Play before the editor timer expires.
+
 ## Pawn and input checks in 1.2 RC1
 
 On 30 December 2026 we tested the Windows x64 candidate `pawnwire-1.2.0rc1-py3-none-any.whl`. Its SHA-256 is `46c49d362ce4993964b48c1f62e100f9d9a5d41b6ff68adf4fad7eb901567ed8`. Fresh checkouts with Git line ending conversion enabled and disabled produced identical wheels.

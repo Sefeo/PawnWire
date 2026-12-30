@@ -6,6 +6,7 @@ namespace PawnWire
 {
 struct FLiveAdapters : FAdapters
 {
+    FObject FreshFact(const FString& Name);
     void Arm(const FValues& Steps);
     static void DescribePeers(FObject R,const TArray<FString>& FileErrors);
     static FObject ReadPeer(UWorld& W,const FObject& Q);

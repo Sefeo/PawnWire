@@ -3,6 +3,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "LiveAdapters.h"
 #include "WireFixtures.h"
+#include "WireLab.h"
 #include "Widgets/SViewport.h"
 #include "Engine/Console.h"
 #include "WirePeers.h"
@@ -110,6 +111,7 @@ class FPawnWireBridgeModule final : public IBridgeModule, private TPlaySource<FP
 #include "WireHold.inl"
 #include "WireScenario.inl"
 #include "WireAccess.inl"
+#include "WireLab.inl"
 #include "WireSeats.inl"
 #if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
 #include "AccessFixture.inl"
@@ -246,6 +248,11 @@ public:
             EndBatch(TEXT("shutdown"));
             Finish(TEXT("shutdown"));
         }
+        PumpLab(true);
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+        LabObservers.Reset();
+        if (LabProbeToken) UnregisterLabDefinition(LabProbeToken);
+#endif
         for(auto Id:TestHelpers)UnregisterFixture(Id);
         Peers.Stop(TEXT("shutdown"));
         Disconnect();
@@ -521,7 +528,7 @@ private:
     {
         if (Motion.Active() && Batch.Result) Rebound.Add(Batch.Result);
         if (Run.Active) Rebound.Add(Run.Receipt);
-        if (Motion.Active()) EndBatch(TEXT("target_changed"));
+        if (Lab || Motion.Active()) EndBatch(TEXT("target_changed"));
         Finish(TEXT("target_changed"));
     }
     void ResetReads() override
@@ -590,6 +597,8 @@ private:
         }
         if (Run.Plan && Args.Key==Run.Plan->Button)
         {
+            if (Lab && (!Run.Plan->Sending || !Run.Plan->Route.IsValid() ||
+                Run.Plan->Route->Viewport!=Args.Viewport || Run.Plan->Held!=(Args.Event==IE_Pressed))) return;
             if (Args.Event==IE_Pressed) Run.Plan->Received=true;
             if (Args.Event==IE_Released) Run.Plan->Released=true;
         }
@@ -702,6 +711,8 @@ private:
     void Finish(const FString& Reason)
     {
         if (!Run.Active) return;
+        if (Lab && LabCallback) return StopLab(Reason);
+        TGuardValue<bool> GuardLab(LabCallback,Lab.IsValid());
         if (Run.Inputs && Run.Inputs->RequestStop(Reason)) return;
         Run.Active = false;
         if (Run.Inputs) Run.Inputs->Close(Run.Receipt,Tick);
@@ -807,9 +818,30 @@ private:
         if (Run.Plan)
         {
             Run.Started=true;
-            if (PrivateField(World.Get())) { Finish(TEXT("private_input")); return; }
+            if (PrivateField(World.Get()))
+            {
+                if (Lab) StopLab(TEXT("private_input"));
+                return Finish(TEXT("private_input"));
+            }
             const double Start=FPlatformTime::Seconds();
-            FString Reason=Run.Plan->Step(Pawn.Get(),Player.Get(),Catalog.Owner.Get(),Tick);
+            FString Reason;
+            {
+                TGuardValue<bool> Busy(LabCallback,Lab.IsValid());
+                if (Lab)
+                {
+                    if (!LabSafe()) return StopLab(TEXT("lab_interrupted"));
+                    if (!Lab->CheckedInput)
+                    {
+                        Lab->Phase=TEXT("input_check");
+                        if (!Lab->Prepared(*Current,Adapters,[this]{ return LabSafe(); }))
+                            return StopLab(Lab->Problem);
+                        Lab->CheckedInput=true;
+                        Batch.Result->SetNumberField(TEXT("lab_input_check_tick"),Tick);
+                    }
+                }
+                Reason=Run.Plan->Step(Pawn.Get(),Player.Get(),Catalog.Owner.Get(),Tick);
+            }
+            if (Lab && !Lab->Stop.IsEmpty()) return EndBatch(Lab->Stop);
             Run.Plan->Cost(Start);
             if (!Reason.IsEmpty()) Finish(Reason);
             return;
@@ -1072,6 +1104,8 @@ private:
             DescribeGrants(Caps);
             Caps->SetBoolField(TEXT("hold"),LabEnabled());
             Caps->SetBoolField(TEXT("set"),LabEnabled());
+            Caps->SetBoolField(TEXT("prepare"),LabEnabled() && !NetworkPlay);
+            if (LabEnabled() && !NetworkPlay) R->SetObjectField(TEXT("lab_types"),FLabRun::Describe());
             Caps->SetBoolField(TEXT("invoke"),LabEnabled());
             Caps->SetBoolField(TEXT("resume"),LabEnabled());
             if (Hold.Generation) PauseState(R);
@@ -1516,6 +1550,12 @@ private:
     void EndBatch(const FString& Code)
     {
         if (!Batch.Result) return;
+        if (Lab)
+        {
+            StopLab(Code);
+            if (!LabCallback) Finish(Lab->Stop);
+            return;
+        }
         if (Batch.Child && Run.Inputs && (Run.Inputs->Dispatching || Run.Inputs->Closing ||
             (Code!=TEXT("world_ended") && Code!=TEXT("shutdown") && Run.Inputs->AwaitingEvaluation())))
         {
@@ -1660,12 +1700,13 @@ private:
 
     void AdvanceBatch(double Now)
     {
-        if (!Batch.Result || PendingAction) return;
+        if (!Batch.Result || PendingAction || (Lab && !Lab->Stop.IsEmpty())) return;
         if (!Pipe->Connected()) return EndBatch(TEXT("disconnected"));
         if (!Problem.IsEmpty() || Batch.Target!=Target || !World.IsValid()) return EndBatch(TEXT("target_changed"));
         if (Batch.HasControl() && !HoldIntact()) return EndBatch(TEXT("manual_recovery"));
         if (World->IsPaused() && !(Batch.Resumes && Batch.Rows.IsEmpty())) return EndBatch(PauseCode());
         if (Now>=Batch.Deadline || World->GetTimeSeconds()>=Batch.SimDeadline) return EndBatch(TEXT("plan_timeout"));
+        if (Lab && !LabSafe()) return EndBatch(TEXT("lab_interrupted"));
         if (PendingValue) return;
         if (Batch.Probe)
         {
@@ -1759,6 +1800,20 @@ private:
         }
         if (Cmd==TEXT("adapter"))
         {
+            if (Lab)
+            {
+                TGuardValue<bool> Busy(LabCallback,true);
+                const auto Name=Field(Q,TEXT("name"));
+                auto Data=Adapters.FreshFact(Name);
+                if (!LabSafe()) return StopLab(TEXT("lab_interrupted"));
+                auto Row=Status(Data ? TEXT("ok") : TEXT("probe_unavailable"));
+                Row->SetStringField(TEXT("name"),Name);
+                Stamp(Row,TEXT("adapter"),TEXT("observed"));
+                StampSetup(Row);
+                if (Data) Row->SetObjectField(TEXT("fields"),Data);
+                Batch.Append(Row);
+                return;
+            }
             AdapterStep(Q);
             return;
         }
@@ -1774,6 +1829,7 @@ private:
         }
         if(Cmd==TEXT("setup"))
         {
+            if (Lab) return PrepareLab();
             const auto Receipt=Batch.Result;
             auto Row=RunSetup(Q);
             if (Receipt==Batch.Result && !PendingValue) Batch.Append(Row);
@@ -2379,8 +2435,21 @@ private:
         if (auto* Record = Receipts.Find(Id))
         {
             Q->RemoveField(TEXT("ticket"));
-            if (Op == TEXT("submit") && !FJsonValue::CompareEqual(
-                FJsonValueObject(Q), FJsonValueObject(Record->Submission))) return Status(TEXT("id_conflict"));
+            if (Op == TEXT("submit"))
+            {
+                const bool Same=Record->Result->HasField(TEXT("lab_managed")) ?
+                    FLabRun::SameSubmission(Q,Record->Submission) :
+                    FJsonValue::CompareEqual(FJsonValueObject(Q),FJsonValueObject(Record->Submission));
+                if (!Same) return Status(TEXT("id_conflict"));
+            }
+            if (Lab && Id==Batch.Id)
+            {
+                bool Block=false;
+                if (Op==TEXT("collect") && Q->TryGetBoolField(TEXT("block"),Block) && Block) PendingCollect=true;
+                auto Pending=Status(TEXT("running"));
+                Pending->SetStringField(TEXT("id"),Id);
+                return Pending;
+            }
             if (Op==TEXT("collect") && Batch.Result && Id==Batch.Id)
             {
                 bool Wait=false;
@@ -2446,6 +2515,26 @@ private:
                 }
             }
             if (HasMutation && (BadBranch || InBranch)) { Batch={}; return Status(TEXT("invalid_batch")); }
+            TUniquePtr<FLabRun> Candidate;
+            for (const auto& V:Batch.Steps)
+            {
+                auto S=V->AsObject();
+                if (Field(S,TEXT("cmd"))!=TEXT("setup") || Field(S,TEXT("operation"))!=TEXT("prepare")) continue;
+                if (!LabEnabled()) { Batch={}; return SetupDisabled(); }
+                if (QuarantinedPlay.IsSet() && QuarantinedPlay.GetValue()==LastPlay)
+                { Batch={}; return Status(TEXT("fresh_play_required")); }
+                if (const auto* Why=ValueConflict(TEXT("prepare"),true)) { Batch={}; return Status(Why); }
+                const FObject* Args=nullptr;
+                if (!FLabRun::Program(Q,Batch.Steps) || Field(Q,TEXT("expected_world"))!=WorldId ||
+                    !Q->HasTypedField<EJson::Number>(TEXT("adapter_revision")) || !S->TryGetObjectField(TEXT("args"),Args))
+                { Batch={}; return Status(TEXT("invalid_prepare")); }
+                Candidate=MakeUnique<FLabRun>();
+                Candidate->Play=LastPlay;
+                Candidate->Subject=Target;
+                const FString Why=Candidate->Parse(*Args,*World.Get(),WorldId);
+                if (!Why.IsEmpty()) { Batch={}; return Status(Why); }
+                Batch.Adapter=false;
+            }
             ValuePins.Reset();
             ActionPins.Reset();
             Batch.OnClose=[this]{ CloseValues(); FinishHoldPlan(); AddForm(); };
@@ -2525,6 +2614,7 @@ private:
                 }
                 if(Field(S,TEXT("cmd"))==TEXT("setup"))
                 {
+                    if (Candidate) continue;
                     auto Check=SetupStep(S,true);
                     if(Field(Check,TEXT("status"))!=TEXT("ok")) { Batch={}; return Check; }
                     const auto Operation=Field(S,TEXT("operation"));
@@ -2669,6 +2759,12 @@ private:
             Batch.Result->SetBoolField(TEXT("inherited_modified"),bModified);
             Batch.Result->SetBoolField(TEXT("after_input"),false);
             StampSetup(Batch.Result);
+            if (Candidate)
+            {
+                Lab=MoveTemp(Candidate);
+                Batch.Result->SetBoolField(TEXT("lab_managed"),true);
+                Batch.DeferClose=[this](const FString& Code,int32 Step){ StopLab(Code,Step); };
+            }
             Remember(Q,Id,Batch.Result);
             return Batch.Result;
         }
@@ -2706,6 +2802,7 @@ private:
     {
         const double PollStart=FPlatformTime::Seconds();
         CheckPendingPlay();
+        PumpLab();
         if (!Live && Run.Active && Run.Inputs && !Run.Inputs->StopReason.IsEmpty())
         {
             if (Run.Inputs->ReleaseRoute() && FPlatformTime::Seconds()<Run.Deadline) return true;
@@ -2769,6 +2866,7 @@ private:
                 AdvanceBatch(FPlatformTime::Seconds());
             if (!Batch.Result && Motion.Active()) Motion.Stop();
         }
+        PumpLab();
         if (PendingCollect && !Batch.Result)
         {
             PendingCollect=false;

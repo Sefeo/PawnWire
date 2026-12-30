@@ -16,6 +16,42 @@ from tests import warm
 POWERSHELL = shutil.which("powershell.exe")
 
 
+class ManagedCloseTest(unittest.TestCase):
+    def test_needs_owned_close(self):
+        for words in ([], ["--close", "--take"]):
+            with mock.patch.object(sys, "argv", ["warm", "--lab-close", *words]), \
+                    mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit) as stopped:
+                warm.main()
+            self.assertEqual(stopped.exception.code, 2)
+
+    def test_keep_armed_connection_until_collection_and_verify_after_exit(self):
+        from tests import lab_setup_live
+        initial = dict(world="old", benchmark_remaining_s=20)
+        for lost in (False, True):
+            with (mock.patch.object(warm, "connect") as connect,
+                  mock.patch.object(warm.ctypes, "windll", create=True) as native,
+                  mock.patch.object(lab_setup_live, "arm_close", return_value="id") as arm,
+                  mock.patch.object(lab_setup_live, "verify_close") as verify):
+                windows = native.kernel32
+                windows.WaitForSingleObject.return_value = 0
+                call = connect.return_value.__enter__.return_value
+                receipt = dict(status="world_ended")
+                call.side_effect = [initial, initial, dict(status="ok"), OSError() if lost else receipt]
+                if lost:
+                    with self.assertRaises(OSError):
+                        warm.close(1, lab=True)
+                    verify.assert_not_called()
+                else:
+                    verify.side_effect = lambda *_: windows.WaitForSingleObject.assert_called_once()
+                    warm.close(1, lab=True)
+                    verify.assert_called_once_with(1, "old", "id", receipt, warm.FOLDER)
+                windows.CloseHandle.assert_called_once()
+                arm.assert_called_once_with(call, "old")
+                self.assertEqual(connect.call_count, 2)
+                self.assertEqual(call.call_args_list[-2:], [
+                    mock.call("finish_benchmark", expected_world="old"), mock.call("collect", id="id", block=True)])
+
+
 class MapChangeTest(unittest.TestCase):
     def test_mover_requires_the_selected_map(self):
         level = "/MoverExamples/Maps/L_CharacterMovementBasics"
@@ -177,7 +213,7 @@ class EditorOwnerTest(unittest.TestCase):
     def test_isolated_worker_keeps_the_interpreter_and_caches(self):
         from tools.rehearsal import Rehearsal
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             local = root / "original"
             for place in ("DerivedDataCache", "Zen/Data"):
                 (local / "UnrealEngine/Common" / place).mkdir(parents=True)
@@ -197,7 +233,7 @@ class EditorOwnerTest(unittest.TestCase):
     def test_readiness_uses_pinned_python_without_a_launcher(self):
         from tools.rehearsal import Rehearsal
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             for folder in ("tools", "cli", "Local"):
                 (root / folder).mkdir()
             shutil.copy(warm.ROOT / "tools/Test-PIE.ps1", root / "tools")

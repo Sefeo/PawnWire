@@ -23,6 +23,7 @@ examples/car/
 examples/combat/
 examples/strategy/
 examples/groups/
+examples/lab/
 examples/New-Example.ps1
 examples/cases/
 pw.cmd

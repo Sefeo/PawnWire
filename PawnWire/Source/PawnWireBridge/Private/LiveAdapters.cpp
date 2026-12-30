@@ -132,6 +132,26 @@ FString FLiveAdapters::Validate(FObject Q)
     return {};
 }
 
+// Managed guards require a fresh, query-only snapshot. Never publish the
+// guard values to the recorder or return a cached subscription.
+FObject FLiveAdapters::FreshFact(const FString& Name)
+{
+    const auto* C=ResolveCapability(Name);
+    if (!C || !C->Query || !C->Args.IsEmpty() || C->Kind!=TEXT("fact") || !World.IsValid()) return {};
+    Limits();
+    if (++Calls>8) return {};
+    auto Query=C->Query;
+    const FString Fields=C->Fields;
+    auto Data=Query(*World.Get(),MakeShared<FJsonObject>());
+    if (!Data || !Schema::Matches(Fields,Data)) return {};
+    FString Serialized;
+    FObject Snapshot;
+    if (!FJsonSerializer::Serialize(Data.ToSharedRef(),TJsonWriterFactory<>::Create(&Serialized)) ||
+        FTCHARToUTF8(*Serialized).Length()>1024 ||
+        !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Serialized),Snapshot)) return {};
+    return Snapshot;
+}
+
 FObject FLiveAdapters::Read(FObject Q,TFunction<FObject(UWorld*,const FSubject&)> Live)
 {
     auto Error=Validate(Q);

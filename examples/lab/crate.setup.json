@@ -1,0 +1,9 @@
+{
+  "lab_setup": 1,
+  "project": "WireTest",
+  "map": "Lvl_ThirdPerson",
+  "before": [["workshop.inventory", "count", 2], ["workshop.inventory", "clear", true], ["workshop.inventory", "steam", 100]],
+  "create": [{"type": "workshop.crate", "args": {}}],
+  "ready": [["workshop.inventory", "count", 3], ["workshop.inventory", "health", 100], ["workshop.inventory", "originals", true]],
+  "after": [["workshop.inventory", "count", 2], ["workshop.inventory", "clear", true], ["workshop.inventory", "originals", true]]
+}

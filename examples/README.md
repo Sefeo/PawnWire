@@ -146,6 +146,10 @@ Key **3** then picks the magnet, the coil is the third object, `charge` is in th
 
 The [adapter skill](../skills/pawnwire-adapter/SKILL.md#group-by-kind-of-evidence) has the rules and a companion to start from.
 
+## Temporary Workshop crate
+
+Use [lab/crate.pw.json](lab/crate.pw.json) with [lab/crate.setup.json](lab/crate.setup.json) and the Workshop and LabWorkshop plugins in the disposable Third Person project. The control selects a new crate. The main variant damages it. Both verify removal. See [managed setup](../docs/cases.md#guard-a-starting-state-and-remove-temporary-actors) for the commands and limits.
+
 ## Other files in this folder
 
 **These two do not run on the example projects.** They use no adapter.

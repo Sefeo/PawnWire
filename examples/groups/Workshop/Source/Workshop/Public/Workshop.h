@@ -47,6 +47,10 @@ public:
     const TCHAR* GetPhase() const;                // "ready", or "empty" when the tool lacks its resource.
     TArray<FString> Report() const;               // One line of text for each tool, resource and object.
     FWorkshopDecided OnDecision;
+    // Temporary crates participate in selection and damage like built objects.
+    // The caller owns their lifetime and may withdraw an already broken crate.
+    bool AttachCrate(AActor& Crate,FGuid Token);
+    bool DetachCrate(AActor* Crate,FGuid Token);
 
 private:
     void Bind(const FKey& Key,TFunction<void()> Do);

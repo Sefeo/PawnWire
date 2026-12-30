@@ -87,6 +87,32 @@ void AWorkshop::Spawn(const FWorkshopKind& Kind)
     Objects.Add(Thing);
 }
 
+bool AWorkshop::AttachCrate(AActor& Crate,FGuid Token)
+{
+    const FString Id=Token.ToString();
+    if (&Crate==this || Crate.GetWorld()!=GetWorld() || !Token.IsValid() || Object(Id)) return false;
+    auto& Thing=Objects.AddDefaulted_GetRef();
+    Thing.Id=Id;
+    Thing.Kind=Kinds[0].Name;
+    Thing.Health=Thing.MaxHealth=Kinds[0].Health;
+    Thing.Actor=&Crate;
+    Thing.Home=Crate.GetActorLocation();
+    return true;
+}
+
+bool AWorkshop::DetachCrate(AActor* Crate,FGuid Token)
+{
+    const FString Id=Token.ToString();
+    if (const auto* Thing=Object(Id))
+    {
+        if (Thing->Actor.Get()!=Crate) return false;
+        Objects.RemoveAll([&](const FWorkshopObject& O){ return O.Id==Id; });
+    }
+    if (Selected==Id) Selected.Reset();
+    if (Hovered==Id) Hovered.Reset();
+    return true;
+}
+
 void AWorkshop::Build()
 {
     const FWorkshopObject* Seen=Object(Hovered);

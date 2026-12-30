@@ -81,7 +81,8 @@ def summary(r, view="show"):
                   "failure_receipt step writes setup fixture clean_pass execution_status variant frames sheet sheet_error "
                   "world target pid delivery retry_safe interrupted interruption recovery batch_ids trace_rows "
                   "event_gap events_truncated output_error capture_error input_sent no_input "
-                  "first_input input_unknown last_intervention capture_unavailable seats count")
+                  "first_input input_unknown last_intervention capture_unavailable seats count "
+                  "lab_failure_phase lab_cleanup_error lab_managed lab_objects lab_start_tick lab_input_check_tick lab_observation_tick lab_cleanup_tick case_step")
     if "settle_ms" in r:
         target=r.get("join_ms",0)+r["settle_ms"]
         if (r["status"]!="completed" or "join_ms" not in r or r.get("ran_ms",0)<target or

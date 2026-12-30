@@ -344,6 +344,19 @@ def interrupted(pid, folder):
 
 
 def network(pid, folder):
+    from tests.lab_setup_live import prepare
+    with live.session(pid) as call:
+        if not state(call)["capabilities"]["lab"]:
+            toggle(call, True)
+        origin = state(call)
+        steps = [prepare(origin), key("W")]
+
+    def deny_managed(call, target):
+        options = dict(test="batch", target=target, steps=steps, timeout=3,
+                       adapter_revision=origin["adapter_revision"])
+        check(call("submit", id=token(), **options), "single_player_only")
+        check(call("submit", id=token(), expected_world=origin["world"], **options), "session_changed")
+
     play(pid, "restart", "--any", "--players", "2", "--server", "dedicated")
     with live.session(pid) as call:
         s = state(call)
@@ -373,6 +386,7 @@ def network(pid, folder):
         check(call("submit", test="batch", target=s["target"], steps=[setup("face", yaw=30)],
                    timeout=3, id=token()), "single_player_only")
         check(call("teleport"), "single_player_only")
+        deny_managed(call, s["target"])
         ident = token()
         check(call("submit", id=ident, **params), "running")
         stopped = check(call("control", id=ident, command="cancel"), "cancelled")
@@ -380,6 +394,16 @@ def network(pid, folder):
         assert stopped["baseline"] == stopped["restored"] == state(call)["network"]
         toggle(call, False)
         print("single_player_only for batch/teleport, profile requires consent and grant, 80 ms restored to baseline")
+    play(pid, "restart", "--any", "--players", "2", "--server", "listen")
+    with live.session(pid) as call:
+        if not state(call)["lab"]:
+            toggle(call, True)
+        s = state(call)
+        assert s["multiplayer_pie"] and s["lab"]
+        deny_managed(call, s["target"])
+        toggle(call, False)
+        print("dedicated and listen refused managed setup and stale world")
+    fresh(pid)
 
 
 def motion(pid, folder):

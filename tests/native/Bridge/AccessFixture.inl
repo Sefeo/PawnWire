@@ -106,11 +106,96 @@
         return R;
     }
 
+    FRegistrations LabObservers;
+    uint64 LabProbeToken=0;
+    void RegisterLabProbe()
+    {
+        LabProbeToken=PawnWireLabProbe([this](int32 Slot)
+        {
+            if (!Lab || !LabCallback) return;
+            if (Slot==7)
+            {
+                UnregisterLabDefinition(LabProbeToken);
+                RegisterLabProbe(); // Same name, different provider generation.
+            }
+            // The access callback invalidates cleanup even if the grant looks valid again.
+            if (Slot==10 && Lab->Draining) StopLab(TEXT("access_changed"));
+            // Cross the real deadline inside Release without stalling the game thread.
+            if (Slot==8 && Lab->Draining) Lab->Until=FPlatformTime::Seconds()-1.;
+        });
+    }
+    bool OwnershipRegistered=false;
+    FObject OwnershipControl(bool Read)
+    {
+        if (!FApp::IsUnattended() || !FParse::Param(FCommandLine::Get(),TEXT("PawnWireFaultTests")) ||
+            !bDrive || !World.IsValid() || World.Get()!=GEditor->PlayWorld || Batch.Result)
+            return Status(TEXT("denied"));
+        if (Read)
+        {
+            auto Trace=PawnWireOwnershipRead(*World.Get());
+            return Trace ? Trace : Status(TEXT("missing_trial"));
+        }
+        if (!LabEnabled()) return SetupDisabled();
+        if (!OwnershipRegistered)
+        {
+            for (const TCHAR* Suffix:{TEXT("spawn"),TEXT("remove"),TEXT("reset")})
+            {
+                FFixture Helper;
+                Helper.Name=FString(TEXT("trial."))+Suffix;
+                Helper.Args=TEXT("mode:string");
+                Helper.Fields=TEXT("ready:bool");
+                Helper.Execute=[this](UWorld& W,const FFields& Args)->FFields
+                {
+                    if (!LabEnabled() || !Batch.Result || &W!=World.Get()) return {};
+                    const FString Mode=Args->GetStringField(TEXT("mode"));
+                    const auto Receipt=Batch.Result;
+                    const bool Ok=PawnWireOwnershipRun(W,Mode,[&]{
+                        if (Mode==TEXT("revoke")) ToggleLab();
+                        return Field(Receipt,TEXT("status"))+
+                            (PendingCollect && Pipe->Connected() ? TEXT("_blocked") : TEXT(""));
+                    });
+                    if (!Ok) return {};
+                    auto Data=MakeShared<FJsonObject>();
+                    Data->SetBoolField(TEXT("ready"),true);
+                    return Data;
+                };
+                auto Id=RegisterFixture(MoveTemp(Helper));
+                if (!Id) return Status(TEXT("registration_failed"));
+                TestHelpers.Add(Id);
+            }
+            FCapability Observer;
+            Observer.Name=TEXT("test.lab_meshes");
+            Observer.Kind=TEXT("fact");
+            Observer.Fields=TEXT("meshes:number,instances:number,originals:bool,live:bool,guard:string");
+            Observer.Query=[](UWorld& W,const FFields&){ return PawnWireLabMeshes(W); };
+            if (!LabObservers.Add(MoveTemp(Observer))) return Status(TEXT("registration_failed"));
+            RegisterLabProbe();
+            if (!LabProbeToken) return Status(TEXT("registration_failed"));
+            OwnershipRegistered=true;
+        }
+        return Status(TEXT("ok"));
+    }
     FObject AccessFixture(const FString& Command)
     {
         const TCHAR* Line=FCommandLine::Get();
         if ((!FApp::IsUnattended() && !FParse::Param(Line,TEXT("PawnWireAttended"))) ||
             !FParse::Param(Line,TEXT("PawnWireTestHost")) || !GEditor) return Status(TEXT("denied"));
+        if (Command==TEXT("access_lab_shutdown") && Lab && !LabCallback && LabProbeToken &&
+            FApp::IsUnattended() && FParse::Param(Line,TEXT("PawnWireFaultTests")))
+        {
+            // Run the terminal path twice without unloading code in the editor.
+            for (int32 Attempt=0;Attempt<2;++Attempt)
+            {
+                EndBatch(TEXT("shutdown"));
+                Finish(TEXT("shutdown"));
+                PumpLab(true);
+            }
+            return Status(TEXT("ok"));
+        }
+        if (Command==TEXT("access_lab_counts") && LabProbeToken && FApp::IsUnattended())
+            return PawnWireLabCounts();
+        if (Command==TEXT("access_ownership")) return OwnershipControl(false);
+        if (Command==TEXT("access_ownership_read")) return OwnershipControl(true);
         if (Command.StartsWith(TEXT("access_warm_")))
         {
             if (!bDrive || !FApp::IsUnattended() || FParse::Param(Line,TEXT("PawnWireAttended")) ||

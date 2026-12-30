@@ -1,0 +1,7 @@
+{
+  "FileVersion": 3, "Version": 1, "VersionName": "1",
+  "FriendlyName": "PawnWire example: managed crates", "EnabledByDefault": true,
+  "Plugins": [{"Name":"PawnWire","Enabled":true,"TargetAllowList":["Editor"]},{"Name":"Workshop","Enabled":true,"TargetAllowList":["Editor"]}],
+  "Modules": [{"Name":"LabWorkshop","Type":"Editor","LoadingPhase":"PostEngineInit",
+    "TargetAllowList":["Editor"],"PlatformAllowList":["Win64"],"TargetConfigurationDenyList":["Shipping"]}]
+}

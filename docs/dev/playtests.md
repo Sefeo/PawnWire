@@ -91,6 +91,31 @@ Run `adapters` in the shared editor. For `click_live`, keep another window in fr
 
 `Test-Recorder.ps1` also works on a `Both` host. Add `-Ticks` to check that only approved reports enter every-tick recordings. `Test-ClipPanel.ps1` checks the text of **Copy command**. Pressing the button still needs a manual check.
 
+### Managed Lab actor checks
+
+For Third Person, copy [Workshop](../../examples/groups/Workshop) and [LabWorkshop](../../examples/lab/LabWorkshop) to separate, previously absent folders under the disposable host's Plugins directory before building either Both or Bridge Only. The example game owns inventory and selection. Its editor module registers a temporary crate using [PawnWireLab.h](../../PawnWire/Source/PawnWireBridge/Public/PawnWireLab.h). Use a dedicated project because Workshop binds T, E and F.
+
+Open with `--no-setup`. Run the following in that warm editor. Each selector restarts Play unless it already changed worlds. Named Lab selectors save their own logs under `Saved/PawnWire/Warm`.
+
+```powershell
+py -3 -B -m tests.warm lab_ownership_live lab_setup_live lab_setup_live:repeat
+py -3 -B -m tests.warm lab_setup_live:provider lab_setup_live:deadline lab_setup_live:access
+py -3 -B -m tests.warm lab_setup_live:after lab_setup_live:double lab_setup_live:shutdown
+py -3 -B -m tests.warm lab_setup_live:disconnect lab_setup_live:revoke lab_setup_live:record lab_setup_live:possession lab_setup_live:travel
+```
+
+Use `py -3 -B -m tests.warm --lab-close --close` last on a fresh standalone Play. It verifies W is held, requests a real editor close and collects the terminal receipt on the original connection. Check the resulting `lab-close-*.json` and the editor log for a clean exit. World teardown must release input and report unconfirmed actor cleanup. A disconnect alone proves neither.
+
+The recorder check requires Both. Leave it out on Bridge Only. The provider replaces itself under the same name during initialization. The deadline check moves the cleanup deadline into the past during release. The access check injects the stop callback while the grant still appears valid. The shutdown check runs the terminal path twice in the open editor. None of these unloads a module. The double fault combines failed readiness with failed release.
+
+Group the remaining checks with a legacy-enabled test run on the same build. Omit `--no-setup` at launch. The existing console and script fault fixtures need the legacy grant and the script fixture needs `-NoCrashReports`, which the fault host sets.
+
+```powershell
+py -3 -B -m tests.warm lab_live:legacy lab_setup_live:repeat lab_setup_live:private lab_setup_live:script
+```
+
+These tests exercise the native batch interface and the case client. The same setup file drives both Workshop variants and the changed-start refusal. A separate guard-only case must give a clean pass before any intervention. A case can interact with the temporary crate through gameplay keys and observe project facts. Direct aim, traversal, tracking and state paths to a new actor are unsupported. Guard values use exact booleans, case-sensitive strings and safe integers. Expose a boolean for physical tolerances. The no-use control leaves the crate at 100 HP. Using the press reduces the crate to 75 HP and steam to 90. Cleanup removes the crate and clears selection. Steam stays spent, so the same starting guard must refuse another attempt. Revocation denies further project callbacks. End that Play before continuing.
+
 ## What still needs its own editor
 
 | Test | Why | Command |

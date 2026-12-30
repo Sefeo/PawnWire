@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "project": "WireTest",
+  "map": "Lvl_ThirdPerson",
+  "variants": {
+    "main": {},
+    "control": {"checks": [["seen.selected", "==", true], ["seen.health", "==", 100], ["seen.steam", "==", 100]]}
+  },
+  "steps": [
+    "key T --ticks 3", "key T --ticks 3", "key T --ticks 3", "key E --ticks 3",
+    {"main": "key F --ticks 3"},
+    "bind seen workshop.inventory"
+  ],
+  "checks": [["seen.selected", "==", true], ["seen.health", "==", 75], ["seen.steam", "==", 90]]
+}

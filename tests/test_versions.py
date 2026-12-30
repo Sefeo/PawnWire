@@ -39,6 +39,14 @@ def declarations():
 
 
 class Numbers(unittest.TestCase):
+    def test_lab_registration_has_an_independent_contract(self):
+        source = text("PawnWireBridge/Public/PawnWireLab.h")
+        # Header prerequisites do not change the compiled registration contract.
+        source = re.sub(r'^#include "UObject/WeakObjectPtr\.h"$|^class (?:AActor|UWorld);$', "", source, flags=re.M)
+        version = int(re.search(r"#define PAWNWIRE_LAB_VERSION (\d+)", source)[1])
+        code = "".join(re.sub(r"//.*|#define PAWNWIRE_LAB_VERSION [0-9]+", "", source).split())
+        self.assertEqual({1: "c958ca21f1094cd5"}.get(version), hashlib.sha256(code.encode()).hexdigest()[:16])
+
     def test_both_sides_agree(self):
         self.assertIn(f"constexpr int32 Protocol = {pw.PROTOCOL};", text("PawnWire/Public/WireVersions.h"))
         self.assertIn(f'SetNumberField(TEXT("schema"), C->NeedsPawnSchema ? {clips.SCHEMA} : 1);', text("PawnWireRecorder/Private/WireClip.cpp"))

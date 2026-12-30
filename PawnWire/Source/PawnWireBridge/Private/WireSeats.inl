@@ -78,7 +78,7 @@
     // One viewport picture. It is encoded on another thread and answers with its receipt.
     FObject Shot(const FObject& Q,UGameViewportClient* View,UWorld* Current)
     {
-        if (CaptureJob.IsValid()) return Status(TEXT("capture_busy"));
+        if (Lab || CaptureJob.IsValid()) return Status(TEXT("capture_busy"));
         const FString Id = Field(Q,TEXT("id")).ToLower();
         if (!Id.IsEmpty())
         {

@@ -78,6 +78,22 @@ On `set_refused` or `invoke_refused`, check `reason` in the reply or failed step
 
 Setup changes the target token and marks the run `setup=fixture`. A failed case can leave its changes behind, so stop Play for a clean start. Never use such a run to claim that a player can reach a place.
 
+## Managed Lab setup
+
+For standalone single-player PIE, review both files and the selected variant. Require Play and control plus Lab mode and the `prepare` capability. Use `case NAME.pw.json --lab-setup FILE --allow-setup --output NEW.json`. The legacy launch flag is insufficient.
+
+Use a separate UTF-8 JSON file up to 16 KiB. For a guard alone, adapt this example to the actual project, map and zero-argument facts.
+
+```json
+{"lab_setup":1,"project":"MyGame","map":"Range","before":[["range.state","active",0]],"create":[],"ready":[["range.state","active",0]]}
+```
+
+For actors, use up to eight entries like `{"type":"range.target","args":{"slot":1}}` from `describe --json` under `lab_types`. Set `ready` to the expected prepared state and add required `after` guards for removal. Each phase checks 1 to 16 unique fact and field pairs across at most four facts. Expect booleans, case-sensitive strings or safe integers. Use a project boolean for tolerances.
+
+Use at most 47 ticks-based keys, waits or zero-argument fact reads and binds. Check project facts for a new actor. Direct targeting, tracking, state paths, other setup, frames, trajectories and error allowances are unavailable. Only trusted C++ editor providers can register actor types. They must release external resources even after partial creation and handle teardown independently.
+
+Review `execution_status`, `lab_objects`, `cleanup` and the verdict. Check `lab_failure_phase` for the first failure and `lab_cleanup_error` for a separate removal or verification failure. Actor removal leaves Play modified and gameplay effects may persist. Collect the same ID after uncertain delivery. If cleanup is unconfirmed, stop Play and verify a fresh start.
+
 ## Plot saved results
 
 ```powershell

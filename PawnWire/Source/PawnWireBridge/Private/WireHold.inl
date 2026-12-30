@@ -86,7 +86,13 @@ void ObserveException(const FBlueprintExceptionInfo& Info)
 }
 void OnScript(const UObject*,const FFrame&,const FBlueprintExceptionInfo& Info)
 {
-    if (IsInGameThread()) ObserveException(Info);
+    if (!IsInGameThread()) return;
+    ObserveException(Info);
+    if (Lab && PawnWireScriptFault(Info.GetType()))
+    {
+        if (Lab->Draining) Lab->BlockCleanup(TEXT("script_error"));
+        StopLab(TEXT("script_error"));
+    }
 }
 
 bool HeldHere() const

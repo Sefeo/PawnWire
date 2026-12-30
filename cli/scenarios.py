@@ -9,8 +9,10 @@ import shlex
 import time
 
 if __package__:
+    from . import lab_setup
     from .verification import BATCH_EVIDENCE, batch_gap, finalize
 else:
+    import lab_setup
     from verification import BATCH_EVIDENCE, batch_gap, finalize
 
 
@@ -24,6 +26,7 @@ def register(sub):
     case.add_argument("--target", help="require this exact version 1 player target")
     case.add_argument("--output", type=Path)
     case.add_argument("--allow-setup", action="store_true")
+    case.add_argument("--lab-setup", type=Path, help="reviewed managed setup file for a version 1 case")
     case.add_argument("--frames", action="store_true")
     plotter = sub.add_parser("plot", help="offline .svg, .png or ASCII .txt from case receipts")
     plotter.add_argument("--contact", help="mark a verified event with world x, y and z")
@@ -371,10 +374,14 @@ def motion_samples(call, result, index):
     return trajectory({"rows":[dict(cmd="finish_series",samples=list(entries.values()))]},{})
 
 
-def load_case(file):
+def load_case(file, *, strict=False):
     if not file.name.endswith(".pw.json") or file.stat().st_size>65536:
         raise ValueError("expected .pw.json up to 64 KiB")
-    doc = json.loads(file.read_text(encoding="utf-8-sig"))
+    with file.open("rb") as stream:
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("case exceeds 64 KiB")
+    doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=lab_setup.unique if strict else None)
     version = doc.get("version") if isinstance(doc, dict) else None
     if type(version) is not int:
         raise ValueError(f"not_a_case: {file.name} has no \"version\", which every PawnWire case starts with (1 or 2).")
@@ -466,9 +473,37 @@ def authorize(commands, case):
     return operations
 
 
+def compile_case(doc, args, parse, compile_plan):
+    program, checks = expand(doc, args.variant)
+    plan=parse(["plan","; ".join(program),"--delta","off","--profile","--timeout",str(doc.get("timeout",30))]
+               +(["--sheet","2x2"] if args.frames else []))
+    plan.allow_errors=allowed_errors(doc)
+    compiled=compile_plan(plan, case=True)
+    operations=authorize(compiled.commands, args)
+    return plan, compiled, checks, operations
+
+
+def prepare_case(args, parse, compile_plan):
+    if not getattr(args, "lab_setup", None):
+        return None
+    if not args.allow_setup:
+        raise ValueError("review Lab setup and pass --allow-setup")
+    if args.frames or getattr(args, "validate", False) or getattr(args, "preflight", False):
+        raise ValueError("managed setup requires a live case without frames")
+    doc = load_case(args.file, strict=True)
+    if doc["version"] != 1 or {"trajectory", "motion_index", "allow_errors"} & doc.keys():
+        raise ValueError("Lab setup requires a version 1 case without trajectory or allow_errors")
+    plan, compiled, checks, operations = compile_case(doc, args, parse, compile_plan)
+    lab_setup.validate_body(compiled.commands)
+    compiled.source_steps = [i for i, step in enumerate(doc["steps"], 1)
+                             if not isinstance(step, dict) or step.get(args.variant, step.get("*", "")) != ""]
+    return doc, plan, compiled, checks, operations, lab_setup.load(args.lab_setup)
+
+
 def run(call, args, parse, compile_plan, run_plan, metrics):
     started = time.perf_counter()
-    doc = load_case(args.file)
+    managed = getattr(args, "_managed", None) or prepare_case(args, parse, compile_plan)
+    doc = managed[0] if managed else load_case(args.file)
     if getattr(args,"preflight",False):
         if doc["version"]!=2:
             raise ValueError("case preflight requires version 2")
@@ -494,12 +529,10 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
             json.dump(result,out)
         result["path"]=str(dest)
         return result
-    program, checks = expand(doc, args.variant)
-    plan=parse(["plan","; ".join(program),"--delta","off","--profile","--timeout",str(doc.get("timeout",30))]
-               +(["--sheet","2x2"] if args.frames else []))
-    plan.allow_errors=allowed_errors(doc)
-    compiled=compile_plan(plan, case=True)
-    operations=authorize(compiled.commands, args)
+    if managed:
+        _, plan, compiled, checks, operations, setup = managed
+    else:
+        plan, compiled, checks, operations = compile_case(doc, args, parse, compile_plan)
     state=call("describe")
     if state.get("multiplayer_pie"):
         return finalize(dict(status="single_player_only",
@@ -509,6 +542,8 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
         requirements.append("inputs")
     if args.frames:
         requirements.append("frame_capture")
+    if managed:
+        requirements.extend(("lab", "prepare"))
     if operations:
         requirements.append("setup")
     for verb in ("set", "invoke"):
@@ -525,6 +560,9 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
         raise ValueError(f"case_host_mismatch: {'; '.join(differs)}.")
     if args.target is not None and args.target != state["target"]:
         return finalize(dict(status="stale_target"), [], verify=True, modified=state.get("modified"))
+    if managed:
+        lab_setup.attach(call, state, setup, compiled)
+        plan.managed_world = state["world"]
     plan.target=state["target"]
     dest=args.output or Path("Saved/PawnWire/Cases")/(args.file.stem+"-"+args.variant+".json")
     dest.parent.mkdir(parents=True,exist_ok=True)
@@ -534,16 +572,20 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
             result["status"]="sheet_unavailable"
         result.update(variant=args.variant, map=state["map"],project=state["project"])
         bindings={}
+        if managed and type(result.get("step")) is int and 1 < result["step"] <= len(compiled.commands):
+            result["case_step"] = compiled.source_steps[result["step"] - 2]
         for step,row in zip(compiled.commands,result.get("rows",[])):
+            if managed and (step.cmd != "adapter" or not lab_setup.fact_matches(step, row)):
+                continue
             label = getattr(step, "scenario", {}).get("bind")
             if label:
                 bindings.update({label+"."+k:v for k,v in row.get("fields",{}).items()})
                 if row.get("cmd")=="bind" and row.get("value") is not None:
                     bindings[label] = row["value"]    # A path holds one value.
-            if "adapter" in row:
+            if not managed and "adapter" in row:
                 event=row["adapter"]
                 bindings.update({event["name"]+"."+k:v for k,v in event["fields"].items()})
-            if "motion" in row and isinstance(row["motion"],dict):
+            if not managed and "motion" in row and isinstance(row["motion"],dict):
                 bindings.update({"motion."+k:v for k,v in row["motion"].items()})
                 bindings["motion.drops"]=row.get("drops")
         if "trajectory" in doc or "motion_index" in doc:
@@ -595,7 +637,7 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
         verify = verify or bool(outcomes)
         outcomes.extend((c["field"],c["verdict"]) for c in result["checks"])
         result["execution_status"] = result["status"]
-        if state.get("setup"):
+        if not managed and state.get("setup"):
             result.setdefault("setup", state["setup"])
         if any(row.get("release_unavailable") or row.get("cleanup") is False or
                (row.get("cmd") == "inputs" and not row.get("skipped") and row.get("cleanup") is not True)
@@ -611,7 +653,15 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
             gap = "missing_evidence"
         elif not verify and any(c["verdict"]!="PASS" for c in result["checks"]):
             gap = "missing_evidence"
-        finalize(result, outcomes, verify=verify, modified=modified, gap=gap or batch_gap(result, state))
+        if managed:
+            gap = gap or lab_setup.evidence_gap(result, state, compiled.commands, plan.batch_id)
+            if gap and result.get("lab_managed"):
+                result.setdefault("fix", "Verify the starting state in a fresh Play before repeating.")
+        else:
+            gap = gap or batch_gap(result, state)
+        if managed and result["status"] in ("ok", "delivered", "condition_failed"):
+            result["status"] = "invalid_lab_receipt"
+        finalize(result, outcomes, verify=verify, modified=modified, gap=gap)
         if result["status"]=="completed" and result["verdict"] in ("FAIL","INCONCLUSIVE"):
             result["status"]="assertion_failed" if result["verdict"]=="FAIL" else "inconclusive"
         result["client"] = dict(metrics, wall_ms=(time.perf_counter()-started)*1000,
@@ -624,7 +674,7 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
                 sheet=result.get("sheet"),sheet_error=result.get("sheet_error"),
                 step=result.get("step"),setup=result.get("setup"),client=result["client"],
                 **{k:result[k] for k in ("reason","execution_status","verdict","verdict_reason","first_failure",
-                   "clean_pass","modified","diagnostics","cleanup","world","id",*BATCH_EVIDENCE,"truncated") if k in result})
+                   "clean_pass","modified","diagnostics","cleanup","world","id",*BATCH_EVIDENCE,*lab_setup.EVIDENCE,"truncated") if k in result})
 
 
 def ascii_plot(views, labels):

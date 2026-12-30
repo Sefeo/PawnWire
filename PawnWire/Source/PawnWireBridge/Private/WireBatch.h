@@ -28,6 +28,7 @@ struct FWireBatch
     bool AmbiguousForm=false;
     bool Acted=false;
     TFunction<void()> OnClose;
+    TFunction<void(const FString&,int32)> DeferClose;
     // The target of the last aim, which a later picture is judged against.
     TWeakObjectPtr<AActor> SeenActor;
     TWeakObjectPtr<UMeshComponent> SeenMesh;
@@ -414,12 +415,13 @@ struct FWireBatch
         Last=Now;
     }
 
-    void Close(const FString& Code)
+    void Close(const FString& Code,int32 Failed=0)
     {
         if (!Result) return;
+        if (DeferClose) { DeferClose(Code,Failed); return; }
         // CloseValues can retain the interrupted step as a row during OnClose.
         // Capture its index before that row changes the count.
-        const int32 ClosingStep=Rows.Num()+1;
+        const int32 ClosingStep=Failed ? Failed : Rows.Num()+1;
         if (OnClose) { const auto Once=MoveTemp(OnClose); OnClose=nullptr; Once(); }
         if (Pose)
         {
@@ -441,7 +443,9 @@ struct FWireBatch
         if (!Result->HasField(TEXT("cleanup"))) Result->SetBoolField(TEXT("cleanup"),true);
         Result->SetStringField(TEXT("status"),Code);
         Result->SetArrayField(TEXT("rows"),Rows);
-        if (Code!=TEXT("completed")) Result->SetNumberField(TEXT("step"),ClosingStep);
+        // Managed disposal is outside the body and has no case instruction.
+        if (Code!=TEXT("completed") && Code!=TEXT("cleanup_unconfirmed"))
+            Result->SetNumberField(TEXT("step"),ClosingStep);
         if (Profile)
         {
             auto T=MakeShared<FJsonObject>();
@@ -553,9 +557,7 @@ struct FWireBatch
         if (!Missed && Code!=TEXT("ok") && Code!=TEXT("matched") && Code!=TEXT("completed") &&
             Code!=TEXT("delivered") && Code!=TEXT("aimed"))
         {
-            auto R=Result;
-            Close(Code);
-            R->SetNumberField(TEXT("step"),Row->GetNumberField(TEXT("step")));
+            Close(Code,Rows.Num());
             return false;
         }
         if (Rows.Num()==Steps.Num()) { Close(TEXT("completed")); return false; }

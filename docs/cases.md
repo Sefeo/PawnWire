@@ -92,6 +92,26 @@ For a version 1 case prepared for one player, pass `--target TOKEN` using the cu
 
 For your own reset or spawn actions, register a fixture from your game's code with [PawnWireFixture.h](../PawnWire/Source/PawnWireBridge/Public/PawnWireFixture.h). Your module must depend on `PawnWireBridge`. A fixture declares its inputs and outputs, and its owner is responsible for cleanup. Use separate read-only [adapters](adapters.md) for evidence.
 
+### Guard a starting state and remove temporary actors
+
+In standalone single-player PIE, pair a version 1 case with a separate reviewed setup file. Both Lab mode and Play and control must be on. The legacy launch grant alone cannot authorize this. The [Workshop setup](../examples/lab/crate.setup.json) and [case](../examples/lab/crate.pw.json) need the [Workshop test project](dev/playtests.md#managed-lab-actor-checks).
+
+```powershell
+./pw.cmd case examples/lab/crate.pw.json --lab-setup examples/lab/crate.setup.json --allow-setup --variant control --output control.json
+./pw.cmd case examples/lab/crate.pw.json --lab-setup examples/lab/crate.setup.json --allow-setup --output hit.json
+```
+
+The control selects the temporary crate. The main variant also presses F. Expect 100 HP in the control and 75 HP after the hit. Both remove the crate and clear selection. Steam stays spent after the hit, so repeating the main variant refuses the changed start before any key.
+
+- Use a UTF-8 JSON object up to 16 KiB with `lab_setup` set to 1, exact `project` and `map` names, `before`, `create` and `ready`. For a guard alone use `"create": []` and omit `after`. Otherwise include `after` and up to eight registered types with up to eight scalar arguments each. See `describe --json` for `lab_types` and `adapters --json` for fact signatures.
+- Each phase requires 1 to 16 unique `[fact, field, value]` triples across at most four zero-argument facts. They must match together. Use exact booleans, case-sensitive strings or integers from -9007199254740991 to 9007199254740991. For a tolerance expose an in-range boolean. PawnWire skips recording internal guard queries. Ordinary reads and recording subscriptions can still capture the same facts.
+- Use up to 47 body steps with ticks-based keys, waits, `adapter read` or `bind` on zero-argument facts. Check gameplay through those facts. Direct aim, traversal, tracking and state paths to a new actor are unavailable. Leave out frames, other setup commands, branches, motion, trajectories and error allowances.
+- The receipt counts preparation as step 1. On a body failure, `case_step` points back to the original file. Inspect `execution_status`, checks, `lab_objects` and `cleanup` separately. The first failure has a `lab_failure_phase` once the managed run starts. For example, `ready` means the prepared state failed and `input_check` means it failed the recheck just before input. A separate `lab_cleanup_error` preserves a second failure. A failure confined to disposal or the final checks has no case step. Uncertain delivery requires collecting the same ID before repeating. If removal is unconfirmed, stop Play and verify the starting state in a fresh Play.
+
+Project authors register trusted C++ callbacks in an editor module using [PawnWireLab.h](../PawnWire/Source/PawnWireBridge/Public/PawnWireLab.h). See the example [plugin descriptor](../examples/lab/LabWorkshop/LabWorkshop.uplugin), [module dependencies](../examples/lab/LabWorkshop/Source/LabWorkshop/LabWorkshop.Build.cs) and [crate provider](../examples/lab/LabWorkshop/Source/LabWorkshop/Private/LabWorkshop.cpp). Check the token returned by `RegisterLabDefinition`. Zero means registration failed. The provider must keep the class loaded because the registry holds a weak reference. Use a concrete, nonreplicated actor other than a pawn or controller.
+
+`BeginPlay` can run before `Initialize`. Keep the transform stable through the first input check. The Bridge checks `Ready` after the world advances and again just before the first input. Each call must return true immediately. The Bridge does not poll for readiness. The Bridge calls `Release` before destroying a surviving actor when cleanup is safe. Keep placement and readiness read-only, avoid autonomous effects, and release resources even if initialization failed or the actor is already gone. Unregister before unload and handle world teardown independently. Lost permission or a missing provider can prevent release callbacks. Cleanup covers only owned actors and declared checks. It cannot undo arbitrary gameplay.
+
 ## What a case can and cannot prove
 
 - A delivered key press does not prove the game accepted it. Check an outcome.
