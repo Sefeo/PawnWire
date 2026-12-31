@@ -59,6 +59,20 @@ Other controls in the same menu:
 
 The recorder reads a few common property names on things the player touches, such as `bOpen`, `bLocked` and `Health`. For anything else that matters, add an [adapter](adapters.md).
 
+## Draft a test from a shared clip
+
+With Unreal closed, choose up to 30 seconds of a shared clip. Give the draft a new filename outside the clip store. This example selects the first two seconds of a clip at least that long.
+
+```powershell
+./pw.cmd clip draft 12ab34cd56ef7890 --from 0 --to 2 --output use.pwdraft.json
+```
+
+The draft is private working material. It can contain physical key names and project values. Keep it with the same care as the shared clip. With **Keys** off, look for mapped actions and fill in missing steps yourself. Full recordings with project facts can suggest starting conditions and fields to check.
+
+Review `issues`, the press and release ticks, and the age of each observation. A field sampled before the last press may already have changed again. Decide what the correct outcome should be. For example, if one press spent two charges, the observed value describes the bug. The expected value is left blank.
+
+The draft cannot run or pass. In the full CLI, follow the [case guide](cases.md) to review it. For overlapping presses, compare both keys' down and up seconds and ticks. Remove an accidental press or record the sequence again. Clearing an issue alone cannot turn a chord into separate presses. Floating-point samples cannot guard input. Pick a stable boolean, exact string or integer with magnitude below 2^53.
+
 ## Catch a value that changes for one tick
 
 Some bugs show a wrong value for only a tick or two. Ordinary sampling can miss it.

@@ -4,6 +4,8 @@ Run from the repository root. For a focused edit, pick the caller below and add 
 
 | Change | Start with these offline modules |
 |---|---|
+| Clip drafts and guarded v1 cases | `test_drafts`, `test_guarded`, `test_clips`, `test_scenarios`, `test_lab_setup`, `test_maintenance` |
+| Owned editor and suite reports | `test_owned`, `test_suite`, `test_play`, `test_warm`, `test_resilience`, `test_install_wheel` |
 | Core, shared by all profiles | `test_adapters`, `test_maintenance`, plus the affected consumers |
 | Recorder Only | `test_clips`, `test_adapters` |
 | Bridge Only | `test_pw`, `test_resilience`, then the relevant commands below |
@@ -12,6 +14,10 @@ Run from the repository root. For a focused edit, pick the caller below and add 
 These are ownership recommendations for the [build profiles](../docs/install.md#choices). Python mocks cannot verify binary exclusion, real input delivery or teardown.
 
 ## Testing across engine versions
+
+Use only disposable Workshop hosts for the bug-to-test path. Stage the Workshop and WireWorkshop examples on an empty Third Person host and run `py -3 -B -m tests.stage_double_use HOST` before building. The test fixture changes that copy. Keep its source, binaries and starting data fixed across comparisons. Set `WORKSHOP_DOUBLE_USE` only on the test process, 1 for the defect and 0 for the healthy control. Never use real game saves.
+
+In a warm host with setup disabled, `bug_live` records and reviews the broken game. `guard_live` and `guard_live:healthy` use the same reviewed file across a restart and include immediate wrong-start controls. Use `guard_drift`, `guard_persistence` and `guard_interrupt` with `WORKSHOP_TEST_ROOT` pointing at that disposable host. Keep the isolated store and output paths fixed during a warm series. Use the marker switch in the fixture for warm restarts, leaving the environment switch unset. The installed suite observer uses a separate process, isolated store and new output directory for each run. Check the editor log and case receipts independently of JUnit.
 
 Select by behavior and callers. Combine rows when a change crosses boundaries. During iteration use one prepared editor that exercises the changed path, starting with the oldest affected implementation or the one reproducing the bug. Pair a healthy case with a fault the change must detect.
 

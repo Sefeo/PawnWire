@@ -111,6 +111,7 @@ class FPawnWireBridgeModule final : public IBridgeModule, private TPlaySource<FP
 #include "WireHold.inl"
 #include "WireScenario.inl"
 #include "WireAccess.inl"
+#include "WireSuite.inl"
 #include "WireLab.inl"
 #include "WireSeats.inl"
 #if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
@@ -221,6 +222,7 @@ public:
             FBlueprintCoreDelegates::OnScriptException.AddRaw(this,&FPawnWireBridgeModule::OnScript);
         }
         BindEditor();
+        InitSuite();
         if (GIsEditor && GEditor && GEditor->PlayWorld) Unconfirmed=true;
         if (FParse::Param(FCommandLine::Get(), TEXT("PawnWire")))
             OpenAccess(FParse::Param(FCommandLine::Get(), TEXT("PawnWireDrive")) ? EAccess::Drive : EAccess::Read);
@@ -817,6 +819,12 @@ private:
         }
         if (Run.Plan)
         {
+            // FreshFact shares a per-engine-frame limit with ordinary queries.
+            if (SuiteChild && (SuiteLevel.IsEmpty() || !SuiteLevel.Equals(SuitePackage(World.Get()),ESearchCase::CaseSensitive)))
+                return Finish(TEXT("case_host_mismatch"));
+            // Defer the whole snapshot, never reuse a partial one across frames.
+            if (Lab && Lab->GuardOnly && !Lab->CheckedInput &&
+                (GFrameCounter==Lab->GuardFrame || !Adapters.CanReadFacts(Lab->GuardQueries))) return;
             Run.Started=true;
             if (PrivateField(World.Get()))
             {
@@ -836,7 +844,7 @@ private:
                         if (!Lab->Prepared(*Current,Adapters,[this]{ return LabSafe(); }))
                             return StopLab(Lab->Problem);
                         Lab->CheckedInput=true;
-                        Batch.Result->SetNumberField(TEXT("lab_input_check_tick"),Tick);
+                        Batch.Result->SetNumberField(Lab->GuardOnly ? TEXT("guard_input_tick") : TEXT("lab_input_check_tick"),Tick);
                     }
                 }
                 Reason=Run.Plan->Step(Pawn.Get(),Player.Get(),Catalog.Owner.Get(),Tick);
@@ -1105,6 +1113,7 @@ private:
             Caps->SetBoolField(TEXT("hold"),LabEnabled());
             Caps->SetBoolField(TEXT("set"),LabEnabled());
             Caps->SetBoolField(TEXT("prepare"),LabEnabled() && !NetworkPlay);
+            Caps->SetBoolField(TEXT("start_guard"),bDrive && !NetworkPlay && GIsEditor);
             if (LabEnabled() && !NetworkPlay) R->SetObjectField(TEXT("lab_types"),FLabRun::Describe());
             Caps->SetBoolField(TEXT("invoke"),LabEnabled());
             Caps->SetBoolField(TEXT("resume"),LabEnabled());
@@ -1800,12 +1809,20 @@ private:
         }
         if (Cmd==TEXT("adapter"))
         {
-            if (Lab)
+            if (Lab || SuiteChild)
             {
                 TGuardValue<bool> Busy(LabCallback,true);
                 const auto Name=Field(Q,TEXT("name"));
+                const auto Pending=Batch.Result;
+                const auto Origin=World;
                 auto Data=Adapters.FreshFact(Name);
-                if (!LabSafe()) return StopLab(TEXT("lab_interrupted"));
+                if (!Batch.Result || Batch.Result!=Pending) return;
+                if (Lab && !LabSafe()) return StopLab(TEXT("lab_interrupted"));
+                if (SuiteChild && (!Live || !bDrive || !Pipe->Connected() || World!=Origin ||
+                    !World.IsValid() || Target!=Batch.Target || Batch.AdapterRevision!=FAdapters::CurrentRevision() ||
+                    !SuiteLevel.Equals(SuitePackage(World.Get()),ESearchCase::CaseSensitive) ||
+                    ValueConflict(TEXT("prepare"),false,true) || FPlatformTime::Seconds()>=Batch.Deadline))
+                    return EndBatch(TEXT("interrupted"));
                 auto Row=Status(Data ? TEXT("ok") : TEXT("probe_unavailable"));
                 Row->SetStringField(TEXT("name"),Name);
                 Stamp(Row,TEXT("adapter"),TEXT("observed"));
@@ -1827,6 +1844,7 @@ private:
             PathStep(Cmd,Q);
             return;
         }
+        if (Cmd==TEXT("guard")) return PrepareLab();
         if(Cmd==TEXT("setup"))
         {
             if (Lab) return PrepareLab();
@@ -1921,6 +1939,7 @@ private:
             }
             else if (Now-Batch.QuietSince<Minimum) return;
             R=Status(TEXT("completed"));
+            if (SuiteChild || (Lab && Lab->GuardOnly)) Stamp(R,TEXT("wait"),TEXT("observed"));
         }
         else if (Cmd==TEXT("shot"))
         {
@@ -2258,6 +2277,14 @@ private:
         }
         Q->RemoveField(TEXT("protocol"));
         const FString Op = Field(Q, TEXT("op"));
+        if (SuiteChild)
+        {
+            if (SuiteClosing || SuiteOwner.IsEmpty() ||
+                !SuiteOwner.Equals(Field(Q,TEXT("suite_owner")),ESearchCase::CaseSensitive))
+                return Status(TEXT("denied"));
+            Q->RemoveField(TEXT("suite_owner"));
+        }
+        if (Op==TEXT("suite_status") || Op==TEXT("suite_close")) return SuiteCommand(Op);
         if (Op==TEXT("play")) return PlayCommand(Q);
 #if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
         if (Op==TEXT("fixture") && Field(Q,TEXT("command")).StartsWith(TEXT("access_")))
@@ -2437,7 +2464,7 @@ private:
             Q->RemoveField(TEXT("ticket"));
             if (Op == TEXT("submit"))
             {
-                const bool Same=Record->Result->HasField(TEXT("lab_managed")) ?
+                const bool Same=(Record->Result->HasField(TEXT("lab_managed")) || Record->Result->HasField(TEXT("start_guard"))) ?
                     FLabRun::SameSubmission(Q,Record->Submission) :
                     FJsonValue::CompareEqual(FJsonValueObject(Q),FJsonValueObject(Record->Submission));
                 if (!Same) return Status(TEXT("id_conflict"));
@@ -2495,6 +2522,7 @@ private:
             if (!bDrive && !Scan) return Status(TEXT("read_only"));
             if (Field(Q,TEXT("target"))!=Target) return Status(TEXT("stale_target"));
             if (!Batch.Begin(Q,Id,World->GetTimeSeconds())) return Status(TEXT("invalid_batch"));
+            if (SuiteChild) Batch.Result->SetBoolField(TEXT("suite_case"),true);
             if (World->IsPaused() && !Batch.Resumes) { Batch={}; return PauseRefusal(PauseCode()); }
             if (Batch.HasControl() && !LabEnabled()) { Batch={}; return SetupDisabled(); }
             // Reject a conditional write before any adapter or branch runs.
@@ -2519,19 +2547,23 @@ private:
             for (const auto& V:Batch.Steps)
             {
                 auto S=V->AsObject();
-                if (Field(S,TEXT("cmd"))!=TEXT("setup") || Field(S,TEXT("operation"))!=TEXT("prepare")) continue;
-                if (!LabEnabled()) { Batch={}; return SetupDisabled(); }
+                const bool Guard=Field(S,TEXT("cmd"))==TEXT("guard");
+                if (!Guard && (Field(S,TEXT("cmd"))!=TEXT("setup") || Field(S,TEXT("operation"))!=TEXT("prepare"))) continue;
+                if (!Guard && !LabEnabled()) { Batch={}; return SetupDisabled(); }
+                if (Guard && (!GIsEditor || !GEditor || !InPlay || bModified || Unconfirmed))
+                { Batch={}; return Status(TEXT("unclean_start")); }
                 if (QuarantinedPlay.IsSet() && QuarantinedPlay.GetValue()==LastPlay)
                 { Batch={}; return Status(TEXT("fresh_play_required")); }
-                if (const auto* Why=ValueConflict(TEXT("prepare"),true)) { Batch={}; return Status(Why); }
+                if (const auto* Why=ValueConflict(TEXT("prepare"),true,Guard)) { Batch={}; return Status(Why); }
                 const FObject* Args=nullptr;
-                if (!FLabRun::Program(Q,Batch.Steps) || Field(Q,TEXT("expected_world"))!=WorldId ||
+                if (!FLabRun::Program(Q,Batch.Steps,Guard) || Field(Q,TEXT("expected_world"))!=WorldId ||
                     !Q->HasTypedField<EJson::Number>(TEXT("adapter_revision")) || !S->TryGetObjectField(TEXT("args"),Args))
                 { Batch={}; return Status(TEXT("invalid_prepare")); }
                 Candidate=MakeUnique<FLabRun>();
                 Candidate->Play=LastPlay;
                 Candidate->Subject=Target;
-                const FString Why=Candidate->Parse(*Args,*World.Get(),WorldId);
+                const FString Why=Guard ? Candidate->ParseStart(*Args,Batch.Steps,*World.Get(),WorldId,SuitePackage(World.Get())) :
+                    Candidate->Parse(*Args,*World.Get(),WorldId);
                 if (!Why.IsEmpty()) { Batch={}; return Status(Why); }
                 Batch.Adapter=false;
             }
@@ -2762,7 +2794,7 @@ private:
             if (Candidate)
             {
                 Lab=MoveTemp(Candidate);
-                Batch.Result->SetBoolField(TEXT("lab_managed"),true);
+                Batch.Result->SetBoolField(Lab->GuardOnly ? TEXT("start_guard") : TEXT("lab_managed"),true);
                 Batch.DeferClose=[this](const FString& Code,int32 Step){ StopLab(Code,Step); };
             }
             Remember(Q,Id,Batch.Result);
@@ -2836,6 +2868,11 @@ private:
         const bool WasConnected = Pipe->Connected();
         FString Message;
         const bool Ready = Pipe->Poll(Message);
+        if (SuiteClosing && !Pipe->Connected())
+        {
+            if (SuiteIdle()) FPlatformMisc::RequestExit(false);
+            return true;
+        }
         if (Ready || !WasConnected) IdleUntil = Now + 8;
         if (!Pipe->Connected() || (Ready && (PendingCollect || PeerCollect || AwaitingCapture || Menu.IsSet())))
         {

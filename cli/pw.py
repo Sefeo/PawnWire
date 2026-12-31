@@ -984,8 +984,12 @@ def managed_receipt(call, submission):
 
     try:
         result = call("submit", **submission)
+        if result.get("id", run_id) != run_id or result.get("world", world) != world:
+            raise WireError("wrong_receipt")
         if result["status"] == "running":
             result = pinned("collect", id=run_id, block=True)
+            if result.get("id", run_id) != run_id or result.get("world", world) != world:
+                raise WireError("wrong_receipt")
         if not isinstance(result["status"], str) or ("rows" in result and "row_count" in result):
             raise WireError("invalid_receipt")
         if "rows" not in result and "row_count" not in result and result["status"] != "completed":
@@ -2370,6 +2374,12 @@ def _parser():
     clips.parser(sub)
     play.register(sub)
     scenarios.register(sub)
+    suite = sub.add_parser("suite", help="run a checked folder in an owned unattended editor")
+    suite.add_argument("folder", type=Path)
+    suite.add_argument("--project", type=Path, required=True)
+    suite.add_argument("--map", required=True)
+    suite.add_argument("--engine", type=Path)
+    suite.add_argument("--output", type=Path, required=True)
     posecompare.register(sub)
     sheets.register(sub)
     maintenance.register(sub)
@@ -4506,6 +4516,15 @@ def main():
                                    text_bytes=len(out.encode("utf8")))
             print(out)
             return 0
+        if args.cmd == "suite":
+            if __package__:
+                from . import suite
+            else:
+                import suite
+            return suite.main(args, sys.modules[__name__])
+        if args.cmd == "review":
+            print(clips.render(scenarios.guarded.review(args, scenarios.compile_case, parse, _compile_plan), args.json))
+            return 0
         if args.cmd == "clip":
             print(clips.render(clips.execute(args), args.json))
             return 0
@@ -4558,7 +4577,8 @@ def main():
                     if op == "submit" and str(exc) == "request_too_large":
                         delivery = "not_sent"
                         raise
-                    if not getattr(args, "_managed", None) or reconnected or op not in ("submit", "collect"):
+                    if (not (getattr(args, "_managed", None) or getattr(args, "_guarded", False))
+                            or reconnected or op not in ("submit", "collect")):
                         raise
                     # The old stream may still contain a late reply. Never resubmit.
                     reconnected = True

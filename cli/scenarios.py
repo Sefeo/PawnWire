@@ -9,14 +9,17 @@ import shlex
 import time
 
 if __package__:
-    from . import lab_setup
+    from . import guarded, lab_setup
     from .verification import BATCH_EVIDENCE, batch_gap, finalize
 else:
-    import lab_setup
+    import guarded, lab_setup
     from verification import BATCH_EVIDENCE, batch_gap, finalize
 
 
 def register(sub):
+    review = sub.add_parser("review", help="promote an edited .pwdraft.json into a guarded case")
+    review.add_argument("file", type=Path)
+    review.add_argument("--output", type=Path, required=True)
     doctor_parser = sub.add_parser("doctor")
     doctor_parser.add_argument("--local", action="store_true", help="inspect process, memory and heartbeat without connecting")
     doctor_parser.add_argument("--require", nargs="+", default=[])
@@ -381,7 +384,16 @@ def load_case(file, *, strict=False):
         raw = stream.read(65537)
     if len(raw) > 65536:
         raise ValueError("case exceeds 64 KiB")
-    doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=lab_setup.unique if strict else None)
+    def pairs(items):
+        if strict or any(k in ("start", "draft") or (k == "requires" and isinstance(v, list)
+                         and "start_guard" in v) for k, v in items):
+            return lab_setup.unique(items)
+        return dict(items)
+    doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=pairs)
+    if isinstance(doc, dict) and "draft" in doc:
+        raise ValueError("not_a_case: review the draft before running a case")
+    if not strict and isinstance(doc, dict) and "start" in doc:
+        doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=lab_setup.unique)
     version = doc.get("version") if isinstance(doc, dict) else None
     if type(version) is not int:
         raise ValueError(f"not_a_case: {file.name} has no \"version\", which every PawnWire case starts with (1 or 2).")
@@ -400,6 +412,9 @@ def allowed_errors(doc):
 
 
 def expand(doc, variant_name):
+    if "start" in doc or (isinstance(doc.get("requires"), list) and "start_guard" in doc["requires"]):
+        guarded.validate(doc)
+        guarded.require(variant_name == "main")
     if not re.fullmatch(r"[A-Za-z0-9_-]+", variant_name):
         raise ValueError("invalid variant")
     if type(doc.get("version")) is not int or doc["version"] != 1:
@@ -475,11 +490,19 @@ def authorize(commands, case):
 
 def compile_case(doc, args, parse, compile_plan):
     program, checks = expand(doc, args.variant)
+    if "start" in doc:
+        guarded.require(not args.frames and not getattr(args, "lab_setup", None) and not args.allow_setup)
+        program = program[1:]
     plan=parse(["plan","; ".join(program),"--delta","off","--profile","--timeout",str(doc.get("timeout",30))]
                +(["--sheet","2x2"] if args.frames else []))
     plan.allow_errors=allowed_errors(doc)
     compiled=compile_plan(plan, case=True)
     operations=authorize(compiled.commands, args)
+    if "start" in doc:
+        lab_setup.validate_body(compiled.commands)
+        start = dict(doc["start"], project=doc["project"])
+        compiled.commands.insert(0, Namespace(cmd="guard", scenario={"args": start}))
+        compiled.parts.insert(0, "guard start")
     return plan, compiled, checks, operations
 
 
@@ -503,7 +526,8 @@ def prepare_case(args, parse, compile_plan):
 def run(call, args, parse, compile_plan, run_plan, metrics):
     started = time.perf_counter()
     managed = getattr(args, "_managed", None) or prepare_case(args, parse, compile_plan)
-    doc = managed[0] if managed else load_case(args.file)
+    prepared = getattr(args, "_prepared", None)
+    doc = prepared[0] if prepared else managed[0] if managed else load_case(args.file)
     if getattr(args,"preflight",False):
         if doc["version"]!=2:
             raise ValueError("case preflight requires version 2")
@@ -531,6 +555,8 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
         return result
     if managed:
         _, plan, compiled, checks, operations, setup = managed
+    elif prepared:
+        _, plan, compiled, checks, operations = prepared
     else:
         plan, compiled, checks, operations = compile_case(doc, args, parse, compile_plan)
     state=call("describe")
@@ -563,6 +589,17 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
     if managed:
         lab_setup.attach(call, state, setup, compiled)
         plan.managed_world = state["world"]
+    guarded_run = "start" in doc
+    if prepared:
+        if state["world"] != args._suite_world or state["target"] != args._suite_target:
+            raise ValueError("stale_target")
+        plan.managed_world = state["world"]
+        if not guarded_run:
+            guarded.attach_control(call, state, compiled, checks)
+    if guarded_run:
+        guarded.attach(call, state, compiled)
+        plan.managed_world = state["world"]
+        args._guarded = True
     plan.target=state["target"]
     dest=args.output or Path("Saved/PawnWire/Cases")/(args.file.stem+"-"+args.variant+".json")
     dest.parent.mkdir(parents=True,exist_ok=True)
@@ -575,7 +612,7 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
         if managed and type(result.get("step")) is int and 1 < result["step"] <= len(compiled.commands):
             result["case_step"] = compiled.source_steps[result["step"] - 2]
         for step,row in zip(compiled.commands,result.get("rows",[])):
-            if managed and (step.cmd != "adapter" or not lab_setup.fact_matches(step, row)):
+            if (managed or guarded_run or prepared) and (step.cmd != "adapter" or not lab_setup.fact_matches(step, row)):
                 continue
             label = getattr(step, "scenario", {}).get("bind")
             if label:
@@ -653,14 +690,18 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
             gap = "missing_evidence"
         elif not verify and any(c["verdict"]!="PASS" for c in result["checks"]):
             gap = "missing_evidence"
-        if managed:
+        if managed or guarded_run or prepared:
             gap = gap or lab_setup.evidence_gap(result, state, compiled.commands, plan.batch_id)
+            if prepared and result.get("suite_case") is not True:
+                gap = "missing_suite_evidence"
             if gap and result.get("lab_managed"):
                 result.setdefault("fix", "Verify the starting state in a fresh Play before repeating.")
         else:
             gap = gap or batch_gap(result, state)
-        if managed and result["status"] in ("ok", "delivered", "condition_failed"):
+        if (managed or guarded_run or prepared) and result["status"] in ("ok", "delivered", "condition_failed"):
             result["status"] = "invalid_lab_receipt"
+        if gap and (guarded_run or prepared):
+            result["evidence_gap"] = gap
         finalize(result, outcomes, verify=verify, modified=modified, gap=gap)
         if result["status"]=="completed" and result["verdict"] in ("FAIL","INCONCLUSIVE"):
             result["status"]="assertion_failed" if result["verdict"]=="FAIL" else "inconclusive"
@@ -668,6 +709,8 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
                                 requests=sum(x["count"] for x in metrics["ops"].values()),
                                 polls=metrics.get("polls", 0))
         json.dump(result,out,allow_nan=False)
+        if prepared:
+            args._suite_receipt = result
     writes = [r for r in rows if r.get("operation") in ("set", "invoke")]
     return dict(**({"writes": writes} if writes else {}), status=result["status"],receipt=str(dest),variant=args.variant,checks=result["checks"],
                 frames=sum(r.get("cmd")=="shot" and bool(r.get("path")) for r in result.get("rows",[])),

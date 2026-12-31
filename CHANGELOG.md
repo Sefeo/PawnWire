@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0-rc.1
+
+- Draft a standalone regression test from a shared recording. Review timing and expected values with the full CLI before promoting the draft to a version 1 case.
+- Check declared starting facts again at input dispatch with Play and control. A wrong start stops the case before it sends a key.
+- Run checked folders in a dedicated unattended editor on Windows with UE 5.7, 5.8 or 5.9. Import JUnit results and check for confirmed shutdown. A handled keyboard interruption returns 130.
+- Update the plugin, CLI and standalone Reader together. Existing cases and clips need no conversion. The live protocol and adapter interfaces are unchanged.
+
 ## 1.3.0-rc.1
 
 - Reuse a version 1 case setup with `--lab-setup` in standalone Play on UE 5.7.4, 5.8.4 and 5.9.0. Verify starting facts before input and inspect cleanup separately from the gameplay result.

@@ -12,7 +12,9 @@ PawnWire is an independent project. Epic Games does not make or endorse it.
 
 ## Install the release candidate
 
-**PawnWire 1.3 RC1** targets Windows x64 and Unreal Engine 5.7, 5.8 and 5.9. One [source wheel](docs/install.md#choosing-an-engine) builds against the engine selected by your project. In single player, record pawn changes and [combine keyboard, mouse button and simulated gamepad inputs](docs/cases.md) on a tick schedule. Walking checks require Character Movement. Multiplayer supports up to three players in one editor. See [limits](docs/limits.md) for other pawn types and experimental features.
+**PawnWire 1.4 RC1** targets Windows x64 and Unreal Engine 5.7, 5.8 and 5.9. One [source wheel](docs/install.md#choosing-an-engine) builds against the engine selected by your project. In single player, record pawn changes and [combine keyboard, mouse button and simulated gamepad inputs](docs/cases.md) on a tick schedule. Walking checks require Character Movement. Multiplayer supports up to three players in one editor. See [limits](docs/limits.md) for other pawn types and experimental features.
+
+New in 1.4 RC1, [turn a recorded bug into a test](docs/cases.md#from-a-recorded-bug-to-a-test). Review the recorded inputs, choose the expected result and [run a folder unattended](docs/cases.md#run-a-folder-unattended) with JUnit reports.
 
 In standalone Play, [reuse a Lab setup](docs/reusable-lab-tests.md) across cases. Check the starting state before input and remove temporary actors afterward. Creating actors requires a project C++ editor module.
 
@@ -21,7 +23,7 @@ The default install copies PawnWire into `Plugins/PawnWire`, enables it in your 
 Close the project in Unreal. With [uv](https://docs.astral.sh/uv/) installed, run this in PowerShell from the project folder. Use the path to your local RC1 wheel. If you have the source checkout, you can run its `pw.cmd` instead of `uvx --from ... pw`. Allow 4 GB for the build.
 
 ```powershell
-uvx --from "C:\Downloads\pawnwire-1.3.0rc1-py3-none-any.whl" pw install --project .
+uvx --from "C:\Downloads\pawnwire-1.4.0rc1-py3-none-any.whl" pw install --project .
 ```
 
 | Choose | When you want to |

@@ -26,7 +26,13 @@ struct FLabRun
     static FObject Describe();
     static uint64 Revision();
     static bool SameSubmission(const FObject& A,const FObject& B);
-    static bool Program(const FObject& Submission,const FValues& Steps);
+    static bool Program(const FObject& Submission,const FValues& Steps,bool Guard=false);
+    FString ParseStart(const FObject& Args,const FValues& Steps,UWorld& W,const FString& WorldId,const FString& Package);
+    bool GuardOnly=false;
+    FString ExpectedPackage;
+    uint64 GuardFrame=0;
+    int32 GuardQueries=0;
+    int32 GuardIndex=0;
     FString Parse(const FObject& Args,UWorld& W,const FString& WorldId);
     using FCheck=TFunctionRef<bool()>;
     bool Create(UWorld& W, FLiveAdapters& Source, FCheck Valid, TFunctionRef<void()> Mark);

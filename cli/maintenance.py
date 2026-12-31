@@ -289,6 +289,8 @@ def dependencies(doc, variant):
         return peer_dependencies(doc)
     program, checks = scenarios.expand(doc, variant)
     names = {n for n in doc.get("requires", []) if "." in n}
+    if "start" in doc:
+        names.update(doc["start"]["contracts"])
     for cmd in program:
         words = shlex.split(cmd)
         op = words[0]

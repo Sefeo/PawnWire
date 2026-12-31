@@ -17,7 +17,7 @@ void StopLab(const FString& Code,int32 Step=0)
         Code==TEXT("target_changed") ||
         Code==TEXT("shutdown") || Code==TEXT("access_changed") || Code==TEXT("access_off"))
         Lab->BlockCleanup(Code);
-    else if (!LabEnabled()) Lab->BlockCleanup(TEXT("lab_disabled"));
+    else if (!Lab->GuardOnly && !LabEnabled()) Lab->BlockCleanup(TEXT("lab_disabled"));
 }
 
 bool LabSafe(bool Cleanup=false)
@@ -28,19 +28,22 @@ bool LabSafe(bool Cleanup=false)
         return false;
     }
     const TCHAR* Unsafe=nullptr;
-    if (!LabEnabled()) Unsafe=TEXT("lab_disabled");
+    if (Lab->GuardOnly && (!bDrive || bModified || Unconfirmed || !InPlay)) Unsafe=TEXT("unclean_start");
+    else if (!Lab->GuardOnly && !LabEnabled()) Unsafe=TEXT("lab_disabled");
     else if (!Live || !World.IsValid() || Lab->Origin!=World || World->bIsTearingDown ||
         !GEditor || GEditor->ShouldEndPlayMap() || GEditor->PlayWorld!=World.Get() ||
         LastPlay!=Lab->Play || WorldId!=Lab->WorldToken)
         Unsafe=TEXT("world_ended");
     else if (PrivateField(World.Get())) Unsafe=TEXT("private_input");
-    else if (Lab->Registry!=FLabRun::Revision()) Unsafe=TEXT("lab_registry_changed");
+    else if (!Lab->GuardOnly && Lab->Registry!=FLabRun::Revision()) Unsafe=TEXT("lab_registry_changed");
     else if (Batch.AdapterRevision!=FAdapters::CurrentRevision()) Unsafe=TEXT("adapter_changed");
     // Project hooks may read the currently possessed pawn. Never run them
     // after losing the pinned player, even if the same pawn is later restored.
     else if (Target!=Lab->Subject || !Problem.IsEmpty() || !Player.IsValid() ||
         !Body.IsValid() || Player->GetPawn()!=Body.Get()) Unsafe=TEXT("target_changed");
-    else Unsafe=ValueConflict(TEXT("prepare"));
+    else if (Lab->GuardOnly && !Lab->ExpectedPackage.Equals(SuitePackage(World.Get()),ESearchCase::CaseSensitive))
+        Unsafe=TEXT("case_host_mismatch");
+    else Unsafe=ValueConflict(TEXT("prepare"),false,Lab->GuardOnly);
     if (Unsafe)
     {
         Lab->BlockCleanup(Unsafe);
@@ -69,6 +72,17 @@ void PrepareLab()
     TGuardValue<bool> Busy(LabCallback,true);
     auto Valid=[this]{ return LabSafe(); };
     if (!Valid()) return StopLab(TEXT("lab_interrupted"));
+    if (Lab->GuardOnly)
+    {
+        // No actor preparation or setup marks. Recheck at dispatch after any wait.
+        if (!Adapters.CanReadFacts(Lab->GuardQueries)) return;
+        Lab->GuardFrame=GFrameCounter;
+        Lab->Armed=Lab->Prepared(*World.Get(),Adapters,Valid);
+        auto GuardRow=Status(!Lab->Stop.IsEmpty() ? Lab->Stop : Lab->Armed ? FString(TEXT("ok")) : Lab->Problem);
+        Stamp(GuardRow,TEXT("guard"),TEXT("observed"));
+        Batch.Append(GuardRow);
+        return;
+    }
     if (!Lab->Created)
     {
         Batch.Result->SetNumberField(TEXT("lab_start_tick"),Tick);

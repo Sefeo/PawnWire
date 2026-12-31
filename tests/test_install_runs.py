@@ -73,7 +73,7 @@ class InstallTest(unittest.TestCase):
             changed = {n for n in before if after[n] != before[n]}
             if modules == "reader":
                 self.assertEqual((changed, built, manifest["uproject"]), (set(), set(), None))
-                self.assertEqual(sorted(manifest["files"]), sorted([installer.PLUGIN + n for n in ("/CLI/cli/pw.py", "/CLI/pw", "/CLI/pw.cmd", "/.gitignore", "/LICENSE")]))
+                self.assertEqual(sorted(manifest["files"]), sorted([installer.PLUGIN + n for n in ("/CLI/cli/drafts.py", "/CLI/cli/pw.py", "/CLI/pw", "/CLI/pw.cmd", "/.gitignore", "/LICENSE")]))
             else:
                 self.assertEqual(changed, {project.name})
                 self.assertEqual(json.loads(project.read_text(encoding="utf-8"))["Plugins"][-1], ENTRY)

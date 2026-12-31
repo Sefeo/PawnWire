@@ -216,7 +216,7 @@ class UpdateTest(Case):
         self.assertEqual(uproject(folder).read_bytes(), original)
         for name in (PLUGIN + "/Source", PLUGIN + "/Binaries", "Binaries", "Intermediate", ".claude"):
             self.assertFalse((folder / name).exists(), name)
-        self.assertEqual(sorted(self.manifest(folder)["files"]), sorted(PLUGIN + n for n in ("/CLI/cli/pw.py", "/CLI/pw", "/CLI/pw.cmd", "/.gitignore", "/LICENSE")))
+        self.assertEqual(sorted(self.manifest(folder)["files"]), sorted(PLUGIN + n for n in ("/CLI/cli/drafts.py", "/CLI/cli/pw.py", "/CLI/pw", "/CLI/pw.cmd", "/.gitignore", "/LICENSE")))
         self.assertIn("from the wheel or checkout too", installer.text(reader))
 
         back = self.done("update", folder, "updated", modules="both")

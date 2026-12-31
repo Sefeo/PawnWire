@@ -288,6 +288,7 @@ def main():
     global local_pid
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("modules", nargs="*")
+    parser.add_argument("--suite-trial", action="store_true", help="probe an isolated suite launch and exit")
     parser.add_argument("--pid", type=int)
     parser.add_argument("--map")
     parser.add_argument("--wait", type=float, default=150, help="seconds to wait for an editor that is still starting")
@@ -303,6 +304,12 @@ def main():
     parser.add_argument("--take", action="store_true",
                         help="with --open or --close, also close an editor that another checkout opened")
     args = parser.parse_args()
+    if args.suite_trial:
+        if not args.engine or not args.project or any(value for key, value in vars(args).items()
+                if key not in ("suite_trial", "engine", "project", "wait")):
+            parser.error("--suite-trial requires only --engine and --project")
+        from tests import suite_trial
+        return suite_trial.verify(args.engine, args.project)
     if args.lab_close and (not args.close or args.take):
         parser.error("--lab-close requires --close on this checkout's editor")
     if args.no_setup and not args.open:

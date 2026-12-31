@@ -23,10 +23,10 @@ const TCHAR* PauseCode() const
     return AtBreakpoint() ? TEXT("breakpoint") : TEXT("paused");
 }
 
-FString PauseConflict() const
+FString PauseConflict(bool ReadOnlyGuard=false) const
 {
     UWorld* W=World.Get();
-    if (!LabEnabled()) return TEXT("lab_disabled");
+    if (!ReadOnlyGuard && !LabEnabled()) return TEXT("lab_disabled");
     if (!W || !GEditor || !InPlay || Preparing || GEditor->PlayWorld!=W ||
         !GEditor->IsPlayingSessionInEditor() || GEditor->IsPlaySessionRequestQueued() ||
         GEditor->IsSimulatingInEditor() || GEditor->ShouldEndPlayMap() ||

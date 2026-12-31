@@ -6,7 +6,8 @@ import math
 import re
 
 
-EVIDENCE = ("lab_failure_phase", "lab_cleanup_error", "lab_managed", "lab_objects", "lab_start_tick", "lab_input_check_tick",
+EVIDENCE = ("start_guard", "guard_phase", "guard_index", "guard_input_tick",
+            "lab_failure_phase", "lab_cleanup_error", "lab_managed", "lab_objects", "lab_start_tick", "lab_input_check_tick",
             "lab_observation_tick", "lab_cleanup_tick", "case_step", "fix", "retry_safe", "delivery")
 
 
@@ -146,8 +147,11 @@ def fact_matches(step, row):
 
 def evidence_gap(result, state, commands, run_id):
     """Disposal has no source step. It must follow input and precede observed absence."""
-    missing = "missing_lab_evidence"
-    if (result.get("lab_managed") is not True or result.get("id") != run_id or result.get("world") != state["world"]
+    control = commands[0].cmd not in ("guard", "setup")
+    guarded = commands[0].cmd != "setup"
+    missing = "missing_guard_evidence" if guarded else "missing_lab_evidence"
+    if (result.get("suite_case" if control else "start_guard" if guarded else "lab_managed") is not True
+            or result.get("id") != run_id or result.get("world") != state["world"]
             or type(result.get("inherited_modified")) is not bool or result.get("input_unknown")
             or result.get("partial") or result.get("truncated") or result.get("cleanup") is not True
             or "lab_failure_phase" in result or "lab_cleanup_error" in result):
@@ -155,20 +159,33 @@ def evidence_gap(result, state, commands, run_id):
     rows = result["rows"]
     start = result.get("lab_start_tick")
     ready = rows[0].get("tick")
-    if (type(start) is not int or type(ready) is not int or not 0 <= start < ready
-            or rows[0].get("operation") != "prepare"):
+    if type(ready) is not int or ready < 0:
         return missing
-    last = ready
+    if guarded:
+        if (result["inherited_modified"] or result.get("after_input") is not False or
+                any(result.get(k) for k in ("modified", "setup", "history_unknown", "last_intervention",
+                                            "guard_phase", "guard_index", "lab_managed"))):
+            return missing
+    elif type(start) is not int or not 0 <= start < ready or rows[0].get("operation") != "prepare":
+        return missing
+    last = 0 if control else ready
     first = None
     for i, (row, step) in enumerate(zip(rows, commands), 1):
         if (row.get("cmd") != step.cmd or row.get("skipped") or type(row.get("step")) is not int
+                or row["step"] != i
                 or row.get("status") != {"wait": "completed", "key": "delivered"}.get(step.cmd, "ok")):
             return missing
-        if step.cmd != "wait":
+        if guarded and step.cmd == "guard" and (row.get("quality") != "observed" or row.get("source") != "guard"):
+            return missing
+        if guarded and row.get("id") != run_id:
+            return missing
+        if guarded or step.cmd != "wait":
             if row.get("world") != state["world"] or type(row.get("tick")) is not int or row["tick"] < last:
                 return missing
+            if step.cmd == "wait":
+                last = row["tick"]
         if step.cmd == "adapter":
-            if not fact_matches(step, row):
+            if not fact_matches(step, row) or (guarded and row.get("bind") != step.scenario["bind"]):
                 return missing
             last = row["tick"]
         if step.cmd == "key":
@@ -177,17 +194,24 @@ def evidence_gap(result, state, commands, run_id):
                     or type(down) is not int or type(up) is not int or not last <= down <= up <= row["tick"]
                     or row.get("viewport_down") is not True or row.get("viewport_up") is not True):
                 return missing
+            if guarded and up - down != step.ticks:
+                return missing
             first = first or dict(step=i, tick=down, cmd="key")
             last = row["tick"]
         if (row.get("modified") or row.get("setup")) and result.get("modified") is not True:
             return missing
         if row.get("history_unknown") and not result.get("history_unknown"):
             return missing
-    if result.get("first_input") != first or result.get("lab_input_check_tick") != (first and first["tick"]):
+    check_tick = result.get("guard_input_tick" if guarded else "lab_input_check_tick")
+    if control:
+        check_tick = first and first["tick"]
+    if result.get("first_input") != first or check_tick != (first and first["tick"]):
         return missing
     if first and any(type(t) is not int for t in (
-            result["first_input"]["step"], result["first_input"]["tick"], result["lab_input_check_tick"])):
+            result["first_input"]["step"], result["first_input"]["tick"], check_tick)):
         return missing
+    if guarded:
+        return None if first else missing
     count = len(commands[0].scenario["args"]["create"])
     objects = result.get("lab_objects")
     if not isinstance(objects, list) or len(objects) != count or result.get("after_input") is not bool(first and count):

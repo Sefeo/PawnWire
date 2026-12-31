@@ -6,6 +6,20 @@ Each section names its source records under its heading; a point which comes fro
 
 **Words used here:** an *adapter* is a project's own add-on which reports facts from its game, a *clip* is a saved recording, a *case* is a repeatable check, and *stock MCP* is Unreal's own MCP server without PawnWire. `Recorder`, `Bridge` and `Both` name [what is installed](install.md#choices). A *test host* is a throwaway project with test fixtures.
 
+## Bug to test in 1.4 RC1
+
+On 31 December 2026 we built the local Windows candidate twice. Both copies of `pawnwire-1.4.0rc1-py3-none-any.whl` had SHA-256 `7428b2570769b4a3378c3a98e51147ce68f122d7da6130181d90fb2b483f96bc`. All 833 offline tests passed with no skips. On Unreal 5.9.0, the installed CLI and plugin both reported `1.4.0-rc.1` and protocol 1.
+
+We tested installed Bridge and Both profiles on Windows with Unreal 5.7.4, 5.8.4 and 5.9.0. Each Bridge run caught a double use, refused a mismatched start before input and passed a control in a new Play world. Both passed the healthy pair on each version. On 5.9 a detached job ran the same pair with the fault enabled and then disabled. The suite returned 1 and then 0. All 410 tracked inputs matched. The editors exited normally despite two startup condition errors per launch.
+
+The scheduled development run started at 23:34 local time on 30 December. The scheduled RC1 run started at 11:18 on 31 December. Both used the same reviewed case, with no console, stdin or manual grant. Only the development build ran at night.
+
+On 5.7, Ctrl+C during a key hold produced one press and one release, blocked the next case and returned 130. Killing the supervisor separately closed the owned editor without a final result. Forced termination left stale session files in the isolated test store and cannot confirm key release.
+
+Earlier local builds exposed a missing release on interruption and a lost Play request during startup. The tested build waits for cleanup after an interruption and checks for three consecutive idle responses before the first Play request. A later stall can still stop a suite. The runs used offscreen rendering with the browser disabled. They do not cover browser-dependent games or a long soak.
+
+The 5.9.0 rehearsal passed all 13 scripted steps, including a fresh Blueprint install, C++ update from 1.3 RC1, rollback after a planted build failure, removal, reading a retained clip and Shipping builds with and without example adapters. We also cooked a C++ Shipping game and checked its receipt, staged files, manifests and a 20-second launch. PawnWire and all five tested adapters stayed out of the game. We did not repeat manual physical input checks for this candidate.
+
 ## Extended Lab in 1.3 RC1
 
 The Windows x64 wheel is `pawnwire-1.3.0rc1-py3-none-any.whl`. Its SHA-256 is `c765763bbe32ae74d57658b5871aa2cfadec5ccc0615bdbfcfaef8a09c453e9d`.

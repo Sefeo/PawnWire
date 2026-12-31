@@ -4,6 +4,33 @@ A case is a small JSON file that drives the game and judges the result. Write on
 
 There are two kinds. **Version 1** is for one player. **Version 2** is for [two or more players](multiplayer.md). Case files end in `.pw.json`.
 
+## From a recorded bug to a test
+
+Start with a [private draft](recording.md). Confirm the project, short map name and full `package` such as `/Game/ThirdPerson/Lvl_ThirdPerson`. Keep only the starting fields that matter in `start_samples`. Preserve each fact's full schema and version. Review each press and its duration in ticks. Add `wait_before` in seconds for an intentional gap. Resolve overlapping inputs or record again.
+
+Keep the desired `check_candidates` and supply an `op` of `==` or `!=` and a typed `expected` value for each. If a single press used two charges, leave `observed` at 2 and set `expected` to 1. Resolve every issue, then set `issues` and `review` to empty arrays. Use new output paths.
+
+```powershell
+./pw.cmd review use.pwdraft.json --output Cases/use.pw.json
+./pw.cmd case Cases/use.pw.json --output evidence.json
+```
+
+Review is offline and requires the full CLI. The resulting v1 case starts with `guard start`. A Bridge with `start_guard` and Play and control checks up to 16 fields across four queryable facts in a clean standalone Play, then checks again immediately before input. A mismatch gives `wrong_start` and an inconclusive verdict. Check the phase and one-based fact index. The guard cannot reset a game or prove that unobserved state is correct.
+
+## Run a folder unattended
+
+Use a trusted, closed project with a built Bridge or Both installation. Use one complete map package per folder. Starting Unreal runs project code. **Fresh Play worlds can share saved games, static variables and external services.** Use disposable game data, guard important starting facts and verify persistent state separately. The runner never clears saves.
+
+Initialize a fresh project before taking a comparison baseline. Unreal plugins can write configuration on first launch. For example, Android File Server can add settings to `Config/DefaultEngine.ini`. Keep generated credentials private. Compare project inputs and gameplay saves before and after both runs.
+
+```powershell
+./pw.cmd suite Cases --project WireTest.uproject --map /Game/ThirdPerson/Lvl_ThirdPerson --output Run01
+```
+
+Use reviewed guarded cases or simple checked v1 controls with digital `key T --ticks 3` steps, optional waits and final zero-argument fact bindings. Controls have no start guarantee. Put drafts elsewhere. The runner checks the folder recursively, including variants, before launching one unattended editor with offscreen rendering, sound and the embedded browser disabled. Each case gets its own standalone Play. Browser-dependent games, Lab, screenshots and multiplayer are outside this workflow.
+
+Keep receipts and the journal private. Import `junit.xml` for CI. Exit 0 requires clean passes and confirmed shutdown, 1 means a verified gameplay failure, and 2 means a blocked or unreliable run. A handled keyboard interruption returns 130. A missing `complete` file means the run did not finish normally. Use a fresh report folder outside the case directory on every invocation.
+
 ## A first case
 
 This version 1 case checks that pressing Q raises the player's score.

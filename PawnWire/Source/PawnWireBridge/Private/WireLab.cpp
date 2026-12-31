@@ -113,38 +113,98 @@ bool FLabRun::SameSubmission(const FObject& A,const FObject& B)
         Left.Equals(Right,ESearchCase::CaseSensitive);
 }
 
-bool FLabRun::Program(const FObject& Q,const FValues& Steps)
+bool FLabRun::Program(const FObject& Q,const FValues& Steps,bool Guard)
 {
     if (!Keys(Q,{TEXT("ticket"),TEXT("op"),TEXT("test"),TEXT("id"),TEXT("target"),TEXT("steps"),TEXT("timeout"),
         TEXT("adapter_revision"),TEXT("expected_world"),TEXT("profile"),TEXT("sent_s"),TEXT("delta")}) ||
         (Q->HasField(TEXT("delta")) && Field(Q,TEXT("delta"))!=TEXT("off"))) return false;
+    bool Pressed=false, Bound=false;
+    TSet<FString> Labels;
     for (int32 I=0;I<Steps.Num();++I)
     {
         auto S=Steps[I]->AsObject();
         const auto Cmd=Field(S,TEXT("cmd"));
         if (!I)
         {
+            if (Guard)
+            {
+                if (!Cmd.Equals(TEXT("guard"),ESearchCase::CaseSensitive) || !Keys(S,{TEXT("cmd"),TEXT("args")})) return false;
+                continue;
+            }
             if (Cmd!=TEXT("setup") || Field(S,TEXT("operation"))!=TEXT("prepare") ||
                 !Keys(S,{TEXT("cmd"),TEXT("operation"),TEXT("args")})) return false;
         }
         else if (Cmd==TEXT("key"))
         {
+            if (Guard && (Bound || Field(S,TEXT("test"))!=TEXT("key"))) return false;
+            Pressed=true;
             if (!Keys(S,{TEXT("cmd"),TEXT("test"),TEXT("key"),TEXT("ticks"),TEXT("timeout")}) ||
                 Field(S,TEXT("key")).Equals(TEXT("Escape"),ESearchCase::IgnoreCase) ||
                 !S->HasTypedField<EJson::Number>(TEXT("ticks"))) return false;
+            const double Ticks=S->GetNumberField(TEXT("ticks"));
+            if (Guard && (!(Ticks>=1 && Ticks<=300) || Ticks!=int32(Ticks))) return false;
         }
         else if (Cmd==TEXT("wait"))
         {
-            if (!Keys(S,{TEXT("cmd"),TEXT("seconds")})) return false;
+            if ((Guard && Bound) || !Keys(S,{TEXT("cmd"),TEXT("seconds")})) return false;
         }
         else if (Cmd==TEXT("adapter"))
         {
+            const FObject* Args=nullptr;
+            if (Guard && (!Pressed || Field(S,TEXT("bind")).IsEmpty() ||
+                !S->TryGetObjectField(TEXT("args"),Args) || !(*Args)->Values.IsEmpty())) return false;
+            if (Guard)
+            {
+                const FString Label=Field(S,TEXT("bind"));
+                if (Labels.Contains(Label) || Label.Len()>48) return false;
+                for (int32 J=0;J<Label.Len();++J)
+                {
+                    const TCHAR C=Label[J];
+                    if (!(C>='A' && C<='Z') && !(C>='a' && C<='z') &&
+                        (!J || (C!='_' && !(C>='0' && C<='9')))) return false;
+                }
+                Labels.Add(Label);
+            }
+            Bound=true;
             if (!Keys(S,{TEXT("cmd"),TEXT("name"),TEXT("mode"),TEXT("args"),TEXT("bind")}) ||
                 Field(S,TEXT("mode"))!=TEXT("read") || !Fact(Field(S,TEXT("name")))) return false;
         }
         else return false;
     }
-    return true;
+    return !Guard || Bound;
+}
+
+FString FLabRun::ParseStart(const FObject& A,const FValues& Steps,UWorld& W,const FString& WorldId,const FString& Package)
+{
+    const FObject* Contracts=nullptr;
+    if (Package.IsEmpty() || !Field(A,TEXT("package")).Equals(Package,ESearchCase::CaseSensitive) ||
+        !Field(A,TEXT("project")).Equals(FApp::GetProjectName(),ESearchCase::CaseSensitive))
+        return TEXT("case_host_mismatch");
+    if (!Keys(A,{TEXT("project"),TEXT("package"),TEXT("facts"),TEXT("contracts")}) ||
+        !A->TryGetObjectField(TEXT("contracts"),Contracts) || !ParseGuards(A,TEXT("facts"),Before))
+        return TEXT("invalid_start");
+    TSet<FString> Names;
+    for (const auto& G:Before) Names.Add(G.Name);
+    GuardQueries=Names.Num();
+    for (const auto& V:Steps)
+        if (Field(V->AsObject(),TEXT("cmd"))==TEXT("adapter")) Names.Add(Field(V->AsObject(),TEXT("name")));
+    if ((*Contracts)->Values.Num()!=Names.Num()) return TEXT("invalid_start");
+    for (const auto& Name:Names)
+    {
+        const FObject* Spec=nullptr;
+        const auto* C=FAdapters::ResolveCapability(Name);
+        double Version=0;
+        if (!C || !(*Contracts)->TryGetObjectField(Name,Spec) || !Keys(*Spec,{TEXT("version"),TEXT("fields")}) ||
+            !(*Spec)->HasTypedField<EJson::Number>(TEXT("version")) ||
+            !(*Spec)->TryGetNumberField(TEXT("version"),Version) || Version!=C->Version ||
+            !C->Fields.Equals(Field(*Spec,TEXT("fields")),ESearchCase::CaseSensitive)) return TEXT("adapter_changed");
+    }
+    GuardOnly=true;
+    ExpectedPackage=Package;
+    Origin=&W;
+    WorldToken=WorldId;
+    Ready=Before;
+    return {};
 }
 
 FString FLabRun::Parse(const FObject& A,UWorld& W,const FString& WorldId)
@@ -189,8 +249,10 @@ FString FLabRun::Parse(const FObject& A,UWorld& W,const FString& WorldId)
 bool FLabRun::Snapshot(FLiveAdapters& Source,const TArray<FGuard>& Guards,FCheck Valid)
 {
     TMap<FString,FObject> Read;
+    GuardIndex=0;
     for (const auto& G:Guards)
     {
+        ++GuardIndex;
         auto& Value=Read.FindOrAdd(G.Name);
         if (!Value)
         {
@@ -205,8 +267,9 @@ bool FLabRun::Snapshot(FLiveAdapters& Source,const TArray<FGuard>& Guards,FCheck
             Actual->AsNumber()!=double(int64(Actual->AsNumber())))) return Fail(TEXT("lab_fact_unavailable"));
         if (Actual->Type==EJson::String ?
             !Actual->AsString().Equals(G.Expected->AsString(),ESearchCase::CaseSensitive) :
-            !FJsonValue::CompareEqual(*Actual,*G.Expected)) return Fail(TEXT("lab_mismatch"));
+            !FJsonValue::CompareEqual(*Actual,*G.Expected)) return Fail(GuardOnly ? TEXT("wrong_start") : TEXT("lab_mismatch"));
     }
+    GuardIndex=0;
     return true;
 }
 
@@ -313,6 +376,12 @@ bool FLabRun::Confirm(FLiveAdapters& Source,FCheck Valid)
 
 void FLabRun::Evidence(FObject Result)
 {
+    if (GuardOnly)
+    {
+        if (FailedPhase) Result->SetStringField(TEXT("guard_phase"),FailedPhase);
+        if (GuardIndex) Result->SetNumberField(TEXT("guard_index"),GuardIndex);
+        return;
+    }
     FValues List;
     for (const auto& Item:Items)
     {

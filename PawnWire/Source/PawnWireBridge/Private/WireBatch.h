@@ -282,6 +282,10 @@ struct FWireBatch
                 if (S->HasField(TEXT("test")) || !S->TryGetObjectField(TEXT("state"),State) ||
                     !S->TryGetNumberField(TEXT("within"),Seconds) || !(Seconds>=0 && Seconds<=10)) return false;
             }
+            else if (Cmd==TEXT("guard"))
+            {
+                if (V!=(*Program)[0] || S->Values.Num()!=2 || !S->HasTypedField<EJson::Object>(TEXT("args"))) return false;
+            }
             else if (Cmd==TEXT("setup") || Cmd==TEXT("finish_series"))
             {
                 if (S->HasField(TEXT("test"))) return false;
@@ -524,6 +528,11 @@ struct FWireBatch
     {
         Child=false;
         const FObject Current=Step();     // Step() is the next one once the row is added.
+        if (Result->HasField(TEXT("start_guard")) || Result->HasField(TEXT("suite_case")))
+        {
+            Row->SetStringField(TEXT("id"),Id);
+            if (Current->HasField(TEXT("bind"))) Row->SetStringField(TEXT("bind"),Field(Current,TEXT("bind")));
+        }
         Row->SetStringField(TEXT("cmd"),Field(Current,TEXT("cmd")));
         Row->SetNumberField(TEXT("step"),Rows.Num()+1);
         Rows.Add(MakeShared<FJsonValueObject>(Row));

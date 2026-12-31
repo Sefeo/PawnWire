@@ -88,6 +88,11 @@ def parser(sub):
     commands = sub.add_parser("clip", help="read explicitly shared clips offline").add_subparsers(
         dest="operation", required=True)
     commands.add_parser("list").add_argument("--cursor")
+    draft = commands.add_parser("draft", help="propose a private, non-executable test from a shared clip")
+    draft.add_argument("id")
+    draft.add_argument("--from", dest="start", type=seconds, default=0.)
+    draft.add_argument("--to", type=seconds)
+    draft.add_argument("--output", type=Path, required=True, metavar="NAME.pwdraft.json")
     show = commands.add_parser("show")
     show.add_argument("id")
     show.add_argument("--build", action="store_true")
@@ -425,7 +430,7 @@ class Clip:
             raise ValueError("oversized impact evidence")
         return result
 
-    def rows(self, a, resume=0):
+    def rows(self, a, resume=0, *, inspect_block=None):
         travel = getattr(a, "operation", None) == "motion"
         tracks = names(a.tracks)
         if a.severity:
@@ -457,6 +462,8 @@ class Clip:
                 if a.object and "objects" in block and a.object not in block["objects"]:
                     continue
                 payload = self.payload(block)
+                if inspect_block:
+                    inspect_block(block, payload)
                 identity = {}
                 if self.info["schema"] == 2 and track in ("motion", "actions", "keys", "input"):
                     if "possession" in payload:
@@ -872,6 +879,12 @@ def execute(args, root=None):
             result["next"] = result["rows"][-1]["id"]
         return result
     clip = Clip(root, args.id)
+    if args.operation == "draft":
+        if __package__:
+            from . import drafts
+        else:
+            import drafts
+        return drafts.write(clip, args)
     if args.operation == "show":
         if not args.build:
             clip.legacy_input()
@@ -907,7 +920,10 @@ def main(argv):
     parser(root.add_subparsers(dest="cmd", required=True))
     if "--json" in argv and "--text" in argv:
         root.error("choose --text or --json")
-    args = root.parse_args([a for a in argv if a not in ("--json", "--text", "--profile")])
+    words = [a for a in argv if a not in ("--json", "--text", "--profile")]
+    if words[:1] == ["review"]:
+        root.error("pw review requires the full PawnWire CLI. This Reader can create drafts with pw clip draft.")
+    args = root.parse_args(words)
     args.json = "--json" in argv
     try:
         print(render(execute(args), args.json))

@@ -11,6 +11,10 @@ The [validation record](validation.md#pawn-and-input-checks-in-12-rc1) covers 1.
 
 ## Your project
 
+**Recorded regression tests (preview).** [Draft and review](cases.md#from-a-recorded-bug-to-a-test) cover separate digital key presses and queryable game facts in one standalone Play. Overlapping keys, axes, missing edges and ambiguous recordings need human review. Exact starting comparisons accept strings, booleans and safe integers. The Bridge samples the selected facts twice, including just before input. It cannot restore saves, reset external systems or prove that undeclared state matches the recording.
+
+**Unattended folders (preview).** Use a disposable, already built Windows editor project and one level. The [suite runner](cases.md#run-a-folder-unattended) runs offscreen with sound and embedded Chromium disabled. Games that need browser widgets, sound output, multiplayer, Lab interventions or visual assertions need separate testing. Keep draft files out of the folder. A worker crash can leave an unfinished receipt. Require the completion file as well as the exit status.
+
 **Multiplayer evidence.** A dropped call can identify a client actor without establishing its server counterpart. This happened intermittently on a dedicated server with Push Model enabled. If `server_actor` is absent, server attribution remains unknown. A comparison can include earlier warnings. Use the run diagnostics to check the current action. Iris can leave drop reporting unavailable.
 
 **Visible editor startup.** On the test machine, Unreal reported graphics device loss shortly after Play began in 3 of 11 visible automated starts. Ten later starts at the original timing completed without device loss. The cause is unknown. If the editor crashes, keep its log and check the game state before repeating an action. See [the startup checks](validation.md#pre-freeze-verification-on-27-december-2026).

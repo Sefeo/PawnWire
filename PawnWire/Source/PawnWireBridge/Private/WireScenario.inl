@@ -62,10 +62,10 @@ void RefreshAfterSetup(const FObject& Row)
     if (Batch.DeltaLimit) Batch.Previous.Sample(Body.Get(),Player.Get(),Viewport.Get());
 }
 
-const TCHAR* ValueConflict(const TCHAR* Phase,bool Dry=false)
+const TCHAR* ValueConflict(const TCHAR* Phase,bool Dry=false,bool ReadOnlyGuard=false)
 {
     if (AtBreakpoint()) return TEXT("breakpoint");
-    const FString Conflict=PauseConflict();
+    const FString Conflict=PauseConflict(ReadOnlyGuard);
     if (Conflict==TEXT("game") || Conflict==TEXT("step")) return TEXT("paused");
     if (Conflict==TEXT("private_input")) return TEXT("private_input");
     if (World.IsValid() && World->IsPaused() && !(Dry && Batch.Resumes && HoldIntact())) return TEXT("paused");

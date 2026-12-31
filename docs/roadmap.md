@@ -17,7 +17,7 @@ Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 | [**v1.1**](#v11--engine-compatibility) | Use one source wheel on Unreal Engine 5.7, 5.8 and 5.9 (RC1) |
 | [**v1.2**](#v12--works-in-your-project) | Use gamepads and simultaneous inputs, record vehicles and custom pawns, and check Mover compatibility (RC1) |
 | [**v1.3**](#v13--extended-lab-mode) | Reuse Lab setups and create and remove test objects with project approval (RC1) |
-| [**v1.4**](#v14--turn-a-bug-into-a-test) | Turn a recorded bug into a test that runs without you |
+| [**v1.4**](#v14--turn-a-bug-into-a-test) | Turn a recorded bug into a test that runs without you (RC1) |
 | [**v1.5**](#v15--recordings-that-survive-a-crash) | See what led up to a crash |
 | [**v1.6**](#v16--every-menu) | Let the agent use inventories, lists and menus inside the world |
 | [**v1.7**](#v17--larger-multiplayer) | Test four players and newer networking with confidence |
@@ -54,11 +54,11 @@ The goal is to recreate a difficult situation, try several variations and clean 
 
 ## v1.4 · Turn a bug into a test
 
-Today an agent can read a recording, and it can run a test case that someone wrote. The step between them is manual.
+In **1.4.0-rc.1**, turn a shared clip into a reviewed single-player case and run it in a Windows editor project.
 
-- **A draft test from a recording.** PawnWire proposes the steps, the starting state and what to check. You or your agent review it. A draft never counts as a pass.
-- **It notices a different start.** If the door is already open, the generated test reports the wrong starting state and cannot pass.
-- **Run a whole folder of tests with one command.** It starts Unreal, opens the level, runs everything and closes again. The report has a standard format that build servers can read.
+- [Draft a test](recording.md#draft-a-test-from-a-shared-clip) from recorded inputs and project facts. Review the timing and supply the expected result. A draft never counts as a pass.
+- [Guard the start](cases.md#from-a-recorded-bug-to-a-test) with facts the game exposes. If the case requires a closed door and finds it open, it refuses input.
+- [Run a folder unattended](cases.md#run-a-folder-unattended) on one map. PawnWire starts Unreal, runs each case in a fresh Play session, closes the editor and writes JUnit XML.
 
 **Done when** a recorded bug becomes a test that fails before the fix, passes after it, and runs overnight with nobody at the computer.
 
