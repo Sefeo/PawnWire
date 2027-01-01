@@ -6,8 +6,9 @@ from pathlib import Path
 import re
 import tempfile
 import time
+from types import SimpleNamespace
 
-from cli import clips, pw
+from cli import clips, lab_setup, pw
 from tests.coverage_live import finished
 from tests.record import rec, wait
 
@@ -333,6 +334,36 @@ def repeat(call):
         toggle(call, False)
 
 
+def remapped(call):
+    """New input mappings during a managed key hold. The Lab run keeps going and releases the key."""
+    live.command(call, "until", "grounded=true")
+    if not state(call)["capabilities"]["lab"]:
+        toggle(call, True)
+    try:
+        fixture(call, "access_ownership")
+        s = state(call)
+        ident = live.token()
+        live.check(call("submit", id=ident, test="batch", expected_world=s["world"],
+                        target=s["target"], adapter_revision=s["adapter_revision"], timeout=10,
+                        # At 48 fps a 240-tick hold consumes the default 5 s child deadline.
+                        steps=[prepare(s, box(0)), dict(key("W"), ticks=240, timeout=10)]), "running")
+        deadline = time.monotonic() + 3
+        while not fixture(call, "access_input_state")["held"]:
+            assert time.monotonic() < deadline
+        fixture(call, "mapping_extra")
+        try:
+            result = live.check(finished(call, ident), "completed")
+        finally:
+            fixture(call, "mapping_restore")
+        row = result["rows"][1]
+        assert result["mapping_changed"] and result["cleanup"], result
+        assert row["viewport_down"] and row["viewport_up"] and row["release_tick"] - row["press_tick"] >= 240, row
+        assert not fixture(call, "access_input_state")["held"]
+        print("Lab run through new mappings PASS", row["press_tick"], row["release_tick"])
+    finally:
+        toggle(call, False)
+
+
 def verify(pid, only=None):
     if only:
         mode, = only
@@ -341,6 +372,29 @@ def verify(pid, only=None):
         with live.session(pid) as call:
             if mode == "repeat":
                 return repeat(call)
+            if mode == "remap":
+                return remapped(call)
+            if mode == "inputs":
+                live.command(call, "until", "grounded=true")
+                if not state(call)["capabilities"]["lab"]:
+                    toggle(call, True)
+                try:
+                    fixture(call, "access_ownership")
+                    s = state(call)
+                    controls = [dict(key="K", start=2, ticks=3)]
+                    setup = prepare(s, box(0))
+                    step = dict(cmd="inputs", test="inputs", ticks=7, controls=controls)
+                    schedule = batch(call, setup, step, expected_world=s["world"])
+                    delivered = schedule["rows"][1]
+                    assert delivered["press_tick"] == delivered["scheduled_tick"] + 2, delivered
+                    assert delivered["release_tick"] == delivered["press_tick"] + 3, delivered
+                    assert delivered["cleanup"] and schedule["cleanup"] and schedule["lab_objects"][0]["gone"]
+                    commands = [SimpleNamespace(cmd="setup", scenario=setup), SimpleNamespace(**step)]
+                    assert lab_setup.evidence_gap(schedule, s, commands, schedule["id"]) is None, schedule
+                    print("managed inputs", delivered)
+                    return
+                finally:
+                    toggle(call, False)
             if mode != "record":
                 return fault(call, mode)
             live.command(call, "until", "grounded=true")
@@ -378,6 +432,9 @@ def verify(pid, only=None):
             for extra in (dict(optional=True), dict(test="key")):
                 run(dict(prepare(s), **extra), key("K"), expected="invalid_batch")
             run(prepare(s), prepare(s), expected="invalid_prepare")
+            # Only a guarded program may name expected errors.
+            batch(call, prepare(s), key("K"), expected="invalid_prepare", expected_world=s["world"],
+                  allow_errors=[dict(category="LogTemp", contains="optional table is missing")])
             wrong = prepare(s, box(0))
             wrong["args"]["before"] = guards(count=3)
             denied = run(wrong, key("K"), expected="lab_mismatch")

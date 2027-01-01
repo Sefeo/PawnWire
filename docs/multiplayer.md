@@ -110,7 +110,9 @@ A case can add lag, loss, duplication or reordering to what a player sends. Sele
 
 ## Recording a multiplayer bug
 
-Press **F9** or **Save last 30s** while you play, as in [record a bug](recording.md). One clip holds several players, so review the whole clip before you share it. `clip summarize ID --peers @s,@c1,@c2` shows the players side by side. Turn **Keys** on to hold each player's key presses. Custom text fields can be missed. Turn **Keys** off before typing secrets. Exclude the `keys` track to keep them out of what you share.
+Press **F9** or the **Save** button for your chosen window while you play, as in [record a bug](recording.md). Custom lets you select peer movement and peer actions separately. A longer requested window cannot extend a shorter peer buffer. One clip can hold several players, so review the whole clip before you share it. `clip summarize ID --peers @s,@c1,@c2` shows the players side by side. Turn **Keys** on to hold each player's key presses. Custom text fields can be missed. Turn **Keys** off before typing secrets. Exclude the `keys` track to keep them out of what you share.
+
+A peer's `up` without a preceding `down` can mean the key was already held when the clip started. Peer keys have no held-at-start list. If history was off before Record, the release can also be missing.
 
 Sampling runs between ticks and cannot rebuild every physical event. Game-specific events are captured while an instrumented plan runs, not continuously while a person plays.
 

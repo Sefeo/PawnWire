@@ -106,6 +106,7 @@ void PumpLab(bool Shutdown=false)
     if (!Lab || LabCallback || Lab->Stop.IsEmpty()) return;
     auto Valid=[this]{ return LabSafe(true); };
     if (Run.Active) Finish(Lab->Stop);
+    if (Run.Active) return;    // Held input is still being released.
     if (Batch.Child) Batch.Append(Run.Receipt);
     if (Lab->Changed() && !Shutdown && Valid())
     {
@@ -149,6 +150,11 @@ void PumpLab(bool Shutdown=false)
     for (const auto& Value:Batch.Rows)
     {
         const auto Row=Value->AsObject();
+        if (Field(Row,TEXT("cmd"))==TEXT("inputs") && Row->HasField(TEXT("controls")))
+        {
+            bool Released=false;
+            Clean &= Row->TryGetBoolField(TEXT("cleanup"),Released) && Released;
+        }
         if (Field(Row,TEXT("cmd"))==TEXT("key") && Row->HasField(TEXT("press_tick")))
         {
             bool Up=false, Down=false;

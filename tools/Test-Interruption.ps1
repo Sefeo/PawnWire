@@ -33,7 +33,7 @@ foreach($phase in 'Unsaved','DuringTail','PauseBeforePublish','PauseAfterPublish
         }else{
             if($new.Count -ne 1){continue}
             $dir=$new[0].FullName
-            if($phase -eq 'DuringTail' -and !(Test-Path "$dir/00000.json")){continue}
+            if($phase -eq 'DuringTail' -and !(Test-Path "$dir/blocks.bin.part")){continue}
             if($phase -eq 'PauseBeforePublish' -and !(Test-Path "$dir/manifest.json.part")){continue}
             if($phase -eq 'PauseAfterPublish' -and !(Test-Path "$dir/manifest.json")){continue}
         }
@@ -57,7 +57,7 @@ foreach($phase in 'Unsaved','DuringTail','PauseBeforePublish','PauseAfterPublish
         if($expected -eq 'indexed'){
             Push-Location "$PSScriptRoot/.."
             try{
-                py -3 -c "import sys,pathlib;from cli.clips import load;p=pathlib.Path(sys.argv[1]);m=load(p/'manifest.json');assert m['blocks'] and m['id']==p.name;[load(p/b['file'],b['crc']) for b in m['blocks']]" $dir
+                py -3 -c "import sys,pathlib;from cli.clips import load,read_block;p=pathlib.Path(sys.argv[1]);m=load(p/'manifest.json');assert m['blocks'] and m['id']==p.name;[read_block(p,b) for b in m['blocks']]" $dir
                 if($LASTEXITCODE){throw 'Incomplete published clip'}
             }finally{Pop-Location}
         }

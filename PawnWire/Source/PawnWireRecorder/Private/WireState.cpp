@@ -27,11 +27,11 @@ void FProbes::Discover(FRecorder& R,APlayerController* PC)
     auto Prior = MoveTemp(Fields);
     Fields.Reset();
     Abilities.Reset();
-    const bool Full = R.FullCapture();
+    const bool Full = Detailed(R,TEXT("state"));
     const int Limit = Full ? 80 : 24;
     auto Inspect = [&](UObject* O,int Budget)
     {
-        if (!IsValid(O)) return;
+        if (!R.Retains(TEXT("state")) || !IsValid(O)) return;
         int Examined = 0;
         for (TFieldIterator<FProperty> It(O->GetClass()); It && Fields.Num()<Limit && Budget>0 && ++Examined<=256; ++It)
         {
@@ -70,7 +70,7 @@ void FProbes::Discover(FRecorder& R,APlayerController* PC)
         {
             if (++N>48) break;
             if (!IsValid(C)) continue;
-            if (ASC && C->IsA(ASC)) Abilities.Add(C);
+            if (R.Retains(TEXT("gas")) && ASC && C->IsA(ASC)) Abilities.Add(C);
             if (C->GetClass()->GetOutermost()->GetName().StartsWith(TEXT("/Script/Engine"))) continue;
             if (Fields.Num()<Limit) Inspect(C,Full?12:4);
         }
@@ -81,16 +81,30 @@ void FProbes::Changed(FRecorder& R,FName Track,const FString& Object,const FStri
 {
     const FString Id = Track.ToString()+TEXT("/")+Object+TEXT("/")+Field;
     const auto* Old = States.Find(Id);
-    if (Old && *Old==Value && !Refresh) return;
-    if (!Old && States.Num()>=128) { R.Drop(Track); return; }
-    const bool Delta = Old && *Old!=Value;
+    const bool Delta=Old && !Old->Value.Equals(Value,ESearchCase::CaseSensitive);
+    if (Old && !Delta && !Refresh) return;
+    if (!Old && States.Num()>=128) { Lost(R,Track); return; }
     auto E = R.Make(Track,Delta ? TEXT("change") : TEXT("state"),TEXT("poll"));
-    auto D = E.Detail = MakeShared<FJsonObject>();
-    D->SetStringField(TEXT("object"),Object.Left(128));
-    D->SetStringField(TEXT("field"),Field.Left(128));
-    D->SetStringField(TEXT("value"),Value.Left(512));
-    if (Delta) D->SetStringField(TEXT("before"),Old->Left(512));
-    if (R.Add(MoveTemp(E))>=0) States.Add(Id,Value);
+    // Each refresh retains its own timestamp. Only immutable baseline data is shared.
+    FData D;
+    if (Old && !Delta) D=Old->Baseline.Pin();
+    if (!D || !Field.Equals(D->GetStringField(TEXT("field")),ESearchCase::CaseSensitive) ||
+        !Object.Equals(D->GetStringField(TEXT("object")),ESearchCase::CaseSensitive))
+    {
+        D=MakeShared<FJsonObject>();
+        D->SetStringField(TEXT("object"),Object.Left(128));
+        D->SetStringField(TEXT("field"),Field.Left(128));
+        D->SetStringField(TEXT("value"),Value.Left(512));
+        if (Delta) D->SetStringField(TEXT("before"),Old->Value.Left(512));
+    }
+    E.Detail=D;
+    if (EmitRow(R,MoveTemp(E))>=0)
+    {
+        auto& Saved=States.FindOrAdd(Id);
+        Saved.Value=Value;
+        if (Delta) Saved.Baseline.Reset();
+        else Saved.Baseline=D;
+    }
     if (Delta && Track==TEXT("gas")) bEdge = true;
 }
 
@@ -133,19 +147,23 @@ void FProbes::State(FRecorder& R,APlayerController* PC,bool Refresh)
         Hit.PhysMaterial.IsValid() ? *Hit.PhysMaterial->GetName() : TEXT("unknown")));
     auto* Volume = Pawn->GetPhysicsVolume();
     if (Volume) Note(TEXT("environment"),TEXT("volume"),FString::Printf(TEXT("%s physics_volume_water=%d custom_water=unknown"),*Volume->GetName(),Volume->bWaterVolume));
-    if (R.FullCapture())
+    const bool Custom=R.HistoryMode()==EHistory::Custom;
+    if ((Custom && R.Retains(TEXT("gas"))) || (!Custom && Detailed(R,TEXT("state"))))
+    {
+        if (auto* Tags = Cast<IGameplayTagAssetInterface>(Pawn))
+        {
+            FGameplayTagContainer Owned;
+            Tags->GetOwnedGameplayTags(Owned);
+            Note(Custom ? TEXT("gas") : TEXT("state"),TEXT("gameplay_tags"),Owned.ToStringSimple().Left(512));
+        }
+    }
+    if (Detailed(R,TEXT("environment")))
     {
         if (auto* Floor = Hit.GetActor())
         {
             TArray<FString> Tags;
             for (int I=0; I<FMath::Min(8,Floor->Tags.Num()); ++I) Tags.Add(Floor->Tags[I].ToString());
             Note(TEXT("environment"),TEXT("floor_tags"),FString::Join(Tags,TEXT(",")).Left(384));
-        }
-        if (auto* Tags = Cast<IGameplayTagAssetInterface>(Pawn))
-        {
-            FGameplayTagContainer Owned;
-            Tags->GetOwnedGameplayTags(Owned);
-            Note(TEXT("state"),TEXT("gameplay_tags"),Owned.ToStringSimple().Left(512));
         }
         TArray<AActor*> Overlaps;
         Pawn->GetOverlappingActors(Overlaps);
@@ -182,10 +200,10 @@ void FProbes::State(FRecorder& R,APlayerController* PC,bool Refresh)
             if (IsValid(A) && A->GetWorld()==Pawn->GetWorld() && W.Last!=V && A!=PC) Track(R,A,TEXT("reference"));
         }
         ++Rank;
-        const bool Delta = !W.Last.IsEmpty() && W.Last!=V;
+        const bool Delta = !W.Last.IsEmpty() && !W.Last.Equals(V,ESearchCase::CaseSensitive);
         if (Delta) W.ChangedAt=Time;
-        if (!Delta && Rank>(R.FullCapture() ? 36:10)) { W.Last=V; continue; }
-        if (W.Last==V && !Refresh) continue;
+        if (!Delta && Rank>(Detailed(R,TEXT("state")) ? 36:10)) { W.Last=V; continue; }
+        if (W.Last.Equals(V,ESearchCase::CaseSensitive) && !Refresh) continue;
         W.Last = V;
         Changed(R,TEXT("state"),O->GetName(),P->GetName(),V,Refresh);
     }

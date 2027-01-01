@@ -25,7 +25,7 @@ def rows(folder):
     assert not info["drops"], info["drops"]
     found = {}
     for block in info["blocks"]:
-        found.setdefault(block["track"], []).extend(clips.load(folder / block["file"], block["crc"])["rows"])
+        found.setdefault(block["track"], []).extend(clips.read_block(folder, block)["rows"])
     return found
 
 
@@ -46,7 +46,7 @@ def judge(folder):
     adapters = [r for r in recorded if r["data"]["name"] in ("test.pawn", "test.body")]
     summary = {}
     history = store / re.search(r"PW_PAWN_HISTORY ([0-9a-f]{16})", log)[1]
-    if clips.load(history / "manifest.json")["schema"] != 2 or not rows(history).get("motion"):
+    if not clips.load(history / "manifest.json").get("pawns") or not rows(history).get("motion"):
         faults.append("rolling save lost the mixed possession history")
     cuts = re.findall(r"PW_PAWN_CUT ([123]) ([0-9a-f]{16})", log)
     if [n for n, _ in cuts] != ["1", "2", "3"]:
@@ -55,10 +55,10 @@ def judge(folder):
         path = store / name
         info = clips.load(path / "manifest.json")
         sample = rows(path)
-        summary["cut_" + n] = info["schema"]
-        if info["schema"] != (1 if n == "3" else 2) or len(sample.get("motion", [])) != 1:
+        summary["cut_" + n] = info.get("pawns", False)
+        if info["schema"] != 4 or info.get("pawns", False) != (n != "3") or len(sample.get("motion", [])) != 1:
             faults.append(f"cut {n}: wrong schema or missing Character")
-        actions = [clips.load(path / b["file"], b["crc"]) for b in info["blocks"] if b["track"] == "actions"]
+        actions = [clips.read_block(path, b) for b in info["blocks"] if b["track"] == "actions"]
         if n == "1" and len(sample.get("actions", [])) != 1:
             faults.append("first cut lost the throttle edge")
         if n == "2" and (len(actions) != 1 or actions[0]["rows"] or

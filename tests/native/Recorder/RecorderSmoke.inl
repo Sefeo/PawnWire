@@ -1,6 +1,50 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #include "PawnTrial.inl"
 
+// NullRHI can exercise the activation delegate, but cannot render the effect.
+bool FRecorder::FirstInputFX(ACharacter* Pawn,bool Capture)
+{
+    auto* Class=FindObject<UClass>(nullptr,TEXT("/Script/Niagara.NiagaraComponent"));
+    if (!Pawn || !Class) return false;
+    auto* View=Pawn->GetWorld()->GetGameViewport();
+    if (!View || !View->Viewport) return false;
+    auto Probe=MakeUnique<FRecorder>();
+    FHistoryProfile Policy;
+    Policy.Values.FindChecked(TEXT("fx"))=Capture ? TEXT("standard") : TEXT("off");
+    Probe->ApplyProfile(Policy);
+    Probe->Enter(Pawn->GetWorld(),TEXT("fx_test"),Pawn,0);
+    auto* FX=NewObject<UFXSystemComponent>(Pawn,Class,NAME_None,RF_Transient);
+    FX->SetAutoActivate(false);
+    FX->SetupAttachment(Pawn->GetRootComponent());
+    FX->RegisterComponent();
+    int32 Live=0,Stored=0;
+    auto Activated=[](const FObservation& E){
+        return E.Track==TEXT("fx") && E.Kind==TEXT("activated") && E.Source==TEXT("callback");
+    };
+    Probe->OnEvidence=[&](const FObservation& E){ if (Activated(E)) ++Live; };
+    const auto Handler=View->OnInputKey().AddLambda([FX](const FInputKeyEventArgs& Args){
+        if (Args.Key==EKeys::J && Args.Event==IE_Pressed) FX->UActorComponent::Activate(true);
+    });
+    Probe->PrepareEvidence();
+    for (auto Event:{IE_Pressed,IE_Released})
+        View->InputKey(FInputKeyEventArgs::CreateSimulated(EKeys::J,Event,Event==IE_Pressed ? 1.f : 0.f,
+            1,IPlatformInputDeviceMapper::Get().GetDefaultInputDevice(),false,View->Viewport));
+    View->OnInputKey().Remove(Handler);
+    int32 Rows=0;
+    for (const auto& E:Probe->Current->Rows)
+    {
+        if (E.Track==TEXT("fx")) ++Rows;
+        if (Activated(E)) ++Stored;
+    }
+    const bool Passed=Live==1 && Stored==int32(Capture) && (Capture || !Rows) && !Probe->Drops;
+    UE_LOG(LogTemp,Display,TEXT("PW_FIRST_FX capture=%d live=%d stored=%d rows=%d drops=%lld"),
+        Capture,Live,Stored,Rows,Probe->Drops);
+    Probe->OnEvidence=nullptr;
+    Probe->Shutdown();
+    FX->DestroyComponent();
+    return Passed;
+}
+
 // Standalone acceptance test, no IPC, gameplay profile or asset changes.
 void FRecorder::Smoke()
 {
@@ -80,6 +124,48 @@ void FRecorder::Smoke()
         return;
     }
     if (!Player.IsValid() || !Current) return;
+    static int32 Requested=0;
+    if (Requested || FParse::Value(FCommandLine::Get(),TEXT("PawnWireWindowTrial="),Requested))
+    {
+        if (!Stage)
+        {
+            FHistoryProfile Sparse;
+            for (auto& Option:Sparse.Values) Option.Value=TEXT("off");
+            Sparse.Values.FindChecked(TEXT("motion"))=TEXT("sampled");
+            ApplyProfile(Sparse);
+            SetSeconds(Requested);
+            ++Stage;
+            return;
+        }
+        if (Stage==1)
+        {
+            Start=Clock();
+            if (Requested==1)
+            {
+                // Expire a real marker across a seal before taking the minimum window.
+                Bookmark();
+                Start+=2.5;
+            }
+            ++Stage;
+        }
+        const double Elapsed=Clock()-Start;
+        if (Stage==2 && Elapsed>=(Requested==1 ? .25 : .5)) { Bookmark(); ++Stage; }
+        if (Stage==3 && Elapsed>=Requested*.5) { Bookmark(); ++Stage; }
+        if (Stage==4 && Elapsed>=Requested-.25) { Bookmark(); ++Stage; }
+        if (Stage==5 && Elapsed>=Requested+.05)
+        {
+            Save();
+            ++Stage;
+        }
+        else if (Stage==6 && !Pending)
+        {
+            UE_LOG(LogTemp,Display,TEXT("PW_WINDOW_SAVE %s %s peak=%lld queued=%lld"),
+                *LastId,*Message,TrialPeak(),Writer.Queued());
+            ++Stage;
+            FPlatformMisc::RequestExit(false);
+        }
+        return;
+    }
     if (FParse::Param(FCommandLine::Get(),TEXT("PawnWirePressure")))
     {
         static int32 Ticks=0;
@@ -109,6 +195,8 @@ void FRecorder::Smoke()
             Toggle();
             for(int I=0;I<3;++I) Save();
             Hit &= Pending==4 && !CanSave();
+            // Hold the writer, so that no sealed block is written or packed while they pile up.
+            Writer.TrialHold();
             ++Stage;
         }
         else if (Stage==2)
@@ -119,6 +207,8 @@ void FRecorder::Smoke()
                 auto E=Make(TEXT("actors"),TEXT("pressure"),TEXT("fixture"));
                 E.Detail=MakeShared<FJsonObject>();
                 E.Detail->SetNumberField(TEXT("ordinal"),I);
+                // About 1.4 MiB of admitted detail a block, so that the pinned blocks fill the budget.
+                E.Detail->SetStringField(TEXT("load"),FString::ChrN(2000,TEXT('x')));
                 Add(MoveTemp(E));
             }
             Seal(Clock());
@@ -127,13 +217,17 @@ void FRecorder::Smoke()
             {
                 Hit &= bSealRejected && Ticks>10 && Writer.Queued()>0;
                 Toggle();
+                Writer.TrialRelease();
                 ++Stage;
             }
         }
         else if (Stage==3 && !Pending)
         {
-            Hit &= Message==TEXT("capture_budget") && !Writer.Queued();
+            // The manual recording keeps what was written before the budget ran out, and the panel says why.
+            Hit &= Alerts.ContainsByPredicate([](const FString& Alert){
+                return Alert.Contains(TEXT("Recording stopped early: the capture budget is full")); }) && !Writer.Queued();
             SetMode(EHistory::Off);
+            Writer.Shutdown();    // The last sealed block is still being packed, and holds its credit until then.
             Hit &= Writer.Budget->Used.load()==FCaptureBudget::Headroom;
             SetMode(EHistory::Lite);
             ++Stage;
@@ -144,6 +238,21 @@ void FRecorder::Smoke()
             ++Stage;
         }
         else if(Stage==5 && !Pending)
+        {
+            Hit &= Message.StartsWith(TEXT("Saved "));
+            Seal(Clock());
+            for (int I=0; I<300; ++I)
+            {
+                auto E=Make(TEXT("actors"),TEXT("fill_snapshot"),TEXT("fixture"));
+                E.Detail=MakeShared<FJsonObject>();
+                E.Detail->SetNumberField(TEXT("ordinal"),I);
+                Add(MoveTemp(E));
+            }
+            Current->Bytes=DetailBudget;    // The block is full of detail.
+            Save(); // Marker fits, player snapshot must produce an objects gap at press.
+            ++Stage;
+        }
+        else if(Stage==6 && !Pending)
         {
             Hit &= Message.StartsWith(TEXT("Saved ")) && TrialPeak()<=FCaptureBudget::Limit;
             UE_LOG(LogTemp,Display,TEXT("PW_PRESSURE %s ticks=%d peak=%lld queued=%lld"),
@@ -193,6 +302,15 @@ void FRecorder::Smoke()
         }
         else if(Stage==3 && Clock()-Start>.85)
         {
+            // Changing mode during a tail must be a no-op. Ending Play cuts both tails.
+            SetMode(EHistory::Full);
+            if (Mode!=EHistory::Lite || Saving.Num()!=2)
+            {
+                UE_LOG(LogTemp,Error,TEXT("PW_TAIL_LOCK failed"));
+                FPlatformMisc::RequestExit(false);
+                return;
+            }
+            Leave();
             SetMode(EHistory::Full);
             ++Stage;
         }
@@ -245,6 +363,14 @@ void FRecorder::Smoke()
         }
         else if (Stage==2 && Clock()-Start>1.)
         {
+            // The same seal belongs to a Full manual recording and a Lite tail.
+            if (!FullProbes) { FPlatformMisc::RequestExit(false); return; }
+            for (auto* Observer:{&Probes,FullProbes.Get()})
+            {
+                auto E=Make(TEXT("state"),TEXT("view_test"),TEXT("fixture"));
+                E.Action=Observer->Manual ? TEXT("manual_view") : TEXT("rolling_view");
+                Observer->EmitRow(*this,MoveTemp(E));
+            }
             Toggle();
             ++Stage;
         }
@@ -253,11 +379,17 @@ void FRecorder::Smoke()
             // Exhaust ordinary detail in a fresh manual block. Both critical markers
             // and exact loss accounting must survive admission pressure.
             Toggle();
+            Seal(Clock()); // Isolate the synthetic pressure from existing actor and FX baselines.
+            auto Ordinal=[](int32 I){
+                auto Detail=MakeShared<FJsonObject>();
+                Detail->SetNumberField(TEXT("ordinal"),I);
+                return Detail;
+            };
+            Current->Bytes=DetailBudget-300*int32(FChunk::DetailCost(Ordinal(0)));    // Room for 300 of these rows.
             for(int32 I=0; I<320; ++I)
             {
                 auto Row=Make(TEXT("actors"),TEXT("pressure"),TEXT("fixture"));
-                Row.Detail=MakeShared<FJsonObject>();
-                Row.Detail->SetNumberField(TEXT("ordinal"),I);
+                Row.Detail=Ordinal(I);
                 Add(MoveTemp(Row));
             }
             Bookmark();
@@ -371,7 +503,19 @@ void FRecorder::Smoke()
 FData FRecorder::Test(const FString& Command)
 {
     if (Command == TEXT("keys")) SetKeys(true);
+    // The write of the fourth block of the next clip fails, which for a recording is in its first seconds.
+    else if (Command == TEXT("attend_fail")) Writer.TrialWriteFault(1,3);
     else if (Command == TEXT("keys_off")) SetKeys(false);
+    else if (Command==TEXT("custom_live") || Command==TEXT("custom_muted"))
+    {
+        FHistoryProfile Policy(true);
+        if (Command==TEXT("custom_muted"))
+        {
+            Policy.Values.FindChecked(TEXT("fx"))=TEXT("off");
+            Policy.Values.FindChecked(TEXT("adapters"))=TEXT("off");
+        }
+        ApplyProfile(Policy);
+    }
     else if (Command == TEXT("suppression"))
     {
         InputFocus(true);

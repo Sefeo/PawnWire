@@ -1,5 +1,6 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #include "WireLab.h"
+#include "InputSchedule.h"
 #include "WireSchema.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/Controller.h"
@@ -115,8 +116,10 @@ bool FLabRun::SameSubmission(const FObject& A,const FObject& B)
 
 bool FLabRun::Program(const FObject& Q,const FValues& Steps,bool Guard)
 {
+    // A guarded case may name its expected errors, which the caller then reads. A Lab program may not.
     if (!Keys(Q,{TEXT("ticket"),TEXT("op"),TEXT("test"),TEXT("id"),TEXT("target"),TEXT("steps"),TEXT("timeout"),
-        TEXT("adapter_revision"),TEXT("expected_world"),TEXT("profile"),TEXT("sent_s"),TEXT("delta")}) ||
+        TEXT("adapter_revision"),TEXT("expected_world"),TEXT("profile"),TEXT("sent_s"),TEXT("delta"),
+        TEXT("allow_errors")}) || (!Guard && Q->HasField(TEXT("allow_errors"))) ||
         (Q->HasField(TEXT("delta")) && Field(Q,TEXT("delta"))!=TEXT("off"))) return false;
     bool Pressed=false, Bound=false;
     TSet<FString> Labels;
@@ -143,6 +146,15 @@ bool FLabRun::Program(const FObject& Q,const FValues& Steps,bool Guard)
                 !S->HasTypedField<EJson::Number>(TEXT("ticks"))) return false;
             const double Ticks=S->GetNumberField(TEXT("ticks"));
             if (Guard && (!(Ticks>=1 && Ticks<=300) || Ticks!=int32(Ticks))) return false;
+        }
+        else if (Cmd==TEXT("inputs"))
+        {
+            if (Guard && (Bound || Field(S,TEXT("test"))!=TEXT("inputs"))) return false;
+            Pressed=true;
+            // Check every name and interval before anything in the program runs.
+            FInputSchedule Schedule;
+            if (!Keys(S,{TEXT("cmd"),TEXT("test"),TEXT("controls"),TEXT("ticks"),TEXT("timeout")}) ||
+                !Schedule.Compile(S).IsEmpty()) return false;
         }
         else if (Cmd==TEXT("wait"))
         {

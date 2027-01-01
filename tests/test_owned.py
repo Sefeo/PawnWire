@@ -65,6 +65,36 @@ with owned.child([sys.executable, '-B', '-c', 'import time; time.sleep(30)'], di
                 self.assertEqual(win.WaitForSingleObject(handle, 5000), win.WAIT_OBJECT_0)
                 self.assertIsNone(sentinel())
 
+    def test_only_explicit_breakaway_survives(self):
+        import _winapi as win
+        with tempfile.TemporaryDirectory() as folder:
+            ready = Path(folder) / "pids"
+            done = Path(folder) / "done"
+            helper = f"""from pathlib import Path
+import time
+end = time.monotonic() + 15
+while not Path({str(done)!r}).exists() and time.monotonic() < end:
+    time.sleep(.02)
+"""
+            source = f"""import sys, subprocess
+from pathlib import Path
+children = [subprocess.Popen([sys.executable, '-c', {helper!r}], creationflags=flags)
+            for flags in (0, subprocess.CREATE_BREAKAWAY_FROM_JOB)]
+Path({str(ready)!r}).write_text(' '.join(str(p.pid) for p in children))
+"""
+            try:
+                with self.run_child(source) as (_, wait):
+                    self.assertEqual(wait(10), 0)
+                    ordinary, shared = [win.OpenProcess(0x100000, False, int(pid))
+                                        for pid in ready.read_text().split()]
+                    self.addCleanup(win.CloseHandle, ordinary)
+                    self.addCleanup(win.CloseHandle, shared)
+                self.assertEqual(win.WaitForSingleObject(ordinary, 5000), win.WAIT_OBJECT_0)
+                self.assertEqual(win.WaitForSingleObject(shared, 0), win.WAIT_TIMEOUT)
+            finally:
+                done.touch()
+            self.assertEqual(win.WaitForSingleObject(shared, 5000), win.WAIT_OBJECT_0)
+
     def test_refused_assignment_never_runs_child(self):
         real = owned.api
 

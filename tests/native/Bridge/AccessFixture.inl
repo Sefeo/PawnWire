@@ -305,6 +305,76 @@
             if (SavedPlayers) { Settings->SetPlayNumberOfClients(SavedPlayers); Settings->SetPlayNetMode(SavedNetMode); }
             SavedPlayers=0;
         }
+        else if (Command==TEXT("access_semicolon") || Command==TEXT("access_restore_semicolon"))
+        {
+            if (!bDrive || !FApp::IsUnattended() || !FParse::Param(Line,TEXT("PawnWireFaultTests")))
+                return Status(TEXT("denied"));
+            const auto* PC=GEditor->PlayWorld ? GEditor->PlayWorld->GetFirstPlayerController() : nullptr;
+            if (!PC || !PC->PlayerInput) return Status(TEXT("no_player"));
+            // Only mute this PIE player's stock debug camera binding for the key sweep.
+            static TWeakObjectPtr<UPlayerInput> Muted;
+            for (auto& Binding:PC->PlayerInput->DebugExecBindings)
+                if (Binding.Key==EKeys::Semicolon && Binding.Command==TEXT("ToggleDebugCamera"))
+                {
+                    if (Command==TEXT("access_semicolon") && !Binding.bDisabled)
+                    {
+                        Muted=PC->PlayerInput;
+                        Binding.bDisabled=true;
+                    }
+                    else if (Command==TEXT("access_restore_semicolon") && Muted.Get()==PC->PlayerInput)
+                    {
+                        Binding.bDisabled=false;
+                        Muted.Reset();
+                    }
+                    break;
+                }
+            return Status(TEXT("ok"));
+        }
+        else if (Command==TEXT("access_input_names"))
+        {
+            // Every key name which `inputs` accepts, asked of the real schedule one name at a time.
+            TArray<FKey> Keys;
+            EKeys::GetAllKeys(Keys);
+            FValues Buttons, Axes;
+            for (const FKey& Key : Keys)
+            {
+                const FString Name=Key.GetFName().ToString();
+                auto Accepts=[&Name](bool Axis)
+                {
+                    auto Control=MakeShared<FJsonObject>();
+                    Control->SetStringField(TEXT("key"),Name);
+                    Control->SetNumberField(TEXT("start"),0);
+                    Control->SetNumberField(TEXT("ticks"),1);
+                    if (Axis) Control->SetNumberField(TEXT("value"),0);
+                    auto Request=MakeShared<FJsonObject>();
+                    Request->SetNumberField(TEXT("ticks"),1);
+                    FValues One;
+                    One.Add(MakeShared<FJsonValueObject>(Control));
+                    Request->SetArrayField(TEXT("controls"),One);
+                    return FInputSchedule().Compile(Request).IsEmpty();
+                };
+                if (Accepts(false)) Buttons.Add(MakeShared<FJsonValueString>(Name));
+                else if (Accepts(true)) Axes.Add(MakeShared<FJsonValueString>(Name));
+            }
+            auto Names=Status(TEXT("ok"));
+            Names->SetArrayField(TEXT("buttons"),Buttons);
+            Names->SetArrayField(TEXT("axes"),Axes);
+            return Names;
+        }
+        else if (Command==TEXT("access_down_keys"))
+        {
+            TArray<FKey> Keys;
+            EKeys::GetAllKeys(Keys);
+            const auto* PC=GEditor->PlayWorld ? GEditor->PlayWorld->GetFirstPlayerController() : nullptr;
+            if (!PC || !PC->PlayerInput) return Status(TEXT("no_player"));
+            FValues Down;
+            for (const FKey& Key : Keys)
+                if (!Key.IsAnalog() && Key!=EKeys::AnyKey && PC->IsInputKeyDown(Key))
+                    Down.Add(MakeShared<FJsonValueString>(Key.GetFName().ToString()));
+            auto State=Status(TEXT("ok"));
+            State->SetArrayField(TEXT("down"),Down);
+            return State;
+        }
         else if (Command==TEXT("access_input_state"))
         {
             if (!bDrive || !FApp::IsUnattended() || !FParse::Param(Line,TEXT("PawnWireFaultTests")))

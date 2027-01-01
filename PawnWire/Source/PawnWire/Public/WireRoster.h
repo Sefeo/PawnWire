@@ -31,6 +31,7 @@ struct PAWNWIRE_API FRoster
         TWeakObjectPtr<APlayerState> State;
         int32 Bound=0;      // The revision at which the controller, pawn, driver or input last changed.
         TWeakObjectPtr<UPlayerInput> Raw;
+        uint64 CaptureEpoch=0, InputEpoch=0;
         TSet<FKey> Recorded;
         TMap<FName,FVector> Held;
         FCatalog Inputs;

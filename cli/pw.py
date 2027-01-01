@@ -17,9 +17,11 @@ try:
     from contextvars import ContextVar
     from functools import lru_cache
     if __package__:
-        from . import evidence, receipts, clips, experiments, motion, scenarios, maintenance, posecompare, play, installer, sheet as sheets
+        from . import (evidence, receipts, clips, experiments, motion, scenarios, maintenance, posecompare, play,
+                       installer, input_rules, sheet as sheets)
     else:
-        import evidence, receipts, clips, experiments, motion, scenarios, maintenance, posecompare, play, installer, sheet as sheets
+        import evidence, receipts, clips, experiments, motion, scenarios, maintenance, posecompare, play, installer
+        import input_rules, sheet as sheets
     import contextlib
     import ctypes
     from ctypes import wintypes
@@ -591,54 +593,13 @@ def apply_duration(args, options, state):
         options["hold_s"] = args.hold_s
 
 
-PAD_AXES = {"Gamepad_" + side + axis for side in ("Left", "Right") for axis in ("X", "Y", "TriggerAxis")}
-INPUT_BUTTONS = {"W", "A", "S", "D", "E", "Q", "R", "F", "SpaceBar", "LeftShift"} | {
-    "Gamepad_" + suffix for suffix in (
-        "LeftShoulder", "RightShoulder", "LeftThumbstick", "RightThumbstick",
-        "FaceButton_Bottom", "FaceButton_Top", "FaceButton_Left", "FaceButton_Right",
-        "DPad_Up", "DPad_Down", "DPad_Left", "DPad_Right")}
-INPUT_TIMING = ("inputs uses --ticks 1..300. In --ticks 36 --axis 'Gamepad_RightX=-0.6@6+20' "
-                "the offset is 6, the duration is 20 ticks (6 through 25), and release is at 26. "
-                "Simulation ticks have no fixed seconds conversion.")
-
-
 def input_schedule(args):
+    if args.timeout is None:
+        # A long schedule needs longer: enough at 24 ticks each second, up to the plugin's 30 s.
+        args.timeout = 10 if args.ticks <= 300 else min(30, args.ticks / 24 + 5)
     if not .05 <= args.timeout <= 30:
         raise ValueError("timeout must be between 0.05 and 30 seconds")
-    if not 1 <= args.ticks <= 300:
-        raise ValueError(INPUT_TIMING)
-    controls = []
-    if not 1 <= len(args.button) + len(args.axis) <= 16:
-        raise ValueError("inputs requires 1..16 --button or --axis intervals")
-    for axis, specs in ((False, args.button), (True, args.axis)):
-        for spec in specs:
-            pair, timed, span = spec.partition("@")
-            key, equals, raw = pair.partition("=")
-            if key not in (PAD_AXES if axis else INPUT_BUTTONS):
-                raise ValueError(f"unsupported control {key[:64]!r}. Triggers use --axis Gamepad_LeftTriggerAxis "
-                                 "or Gamepad_RightTriggerAxis in [0,1]. Digital triggers are unsupported.")
-            start, ticks = 0, args.ticks
-            if timed:
-                if not re.fullmatch(r"[0-9]{1,3}\+[0-9]{1,3}", span):
-                    raise ValueError(INPUT_TIMING)
-                start, ticks = map(int, span.split("+"))
-            if not ticks or start + ticks > args.ticks:
-                raise ValueError(INPUT_TIMING)
-            if any(c["key"] == key and start < c["start"] + c["ticks"] and c["start"] < start + ticks
-                   for c in controls):
-                raise ValueError(f"overlapping inputs for {key}")
-            item = dict(key=key, start=start, ticks=ticks)
-            if axis:
-                if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", raw):
-                    raise ValueError(f"use --axis {key}=VALUE with a finite decimal")
-                value = float(raw)
-                if not (0 if key.endswith("TriggerAxis") else -1) <= value <= 1:
-                    raise ValueError(f"{key} expects [-1,1] for sticks or [0,1] for triggers")
-                item["value"] = value
-            elif equals:
-                raise ValueError(f"use --button {key} without a value")
-            controls.append(item)
-    return controls
+    return input_rules.schedule(args.ticks, args.button, args.axis)
 
 
 def stroke_values(path, ticks=None, total=False):
@@ -2314,6 +2275,13 @@ def peer_option(parser):
     parser.add_argument("--peer", help="multiplayer: the player whose window this is about, such as @c2")
 
 
+def suite_seconds(value):
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected a positive number of seconds")
+    return seconds
+
+
 def positive_distance(value):
     distance = float(value)
     if not 0 < distance <= 100000:
@@ -2379,6 +2347,8 @@ def _parser():
     suite.add_argument("--project", type=Path, required=True)
     suite.add_argument("--map", required=True)
     suite.add_argument("--engine", type=Path)
+    suite.add_argument("--startup-timeout", type=suite_seconds, default=180, help="editor startup seconds (default 180)")
+    suite.add_argument("--total-timeout", type=suite_seconds, default=1800, help="suite seconds including startup (default 1800)")
     suite.add_argument("--output", type=Path, required=True)
     posecompare.register(sub)
     sheets.register(sub)
@@ -2555,14 +2525,15 @@ def _parser():
     click = sub.add_parser("click")
     click.add_argument("button")
     inputs = sub.add_parser("inputs", help="schedule simultaneous gameplay controls in simulation ticks",
-                            description=INPUT_TIMING, epilog="Buttons " + ", ".join(sorted(INPUT_BUTTONS)) +
-                            ". Axes " + ", ".join(sorted(PAD_AXES)) +
+                            description=input_rules.INPUT_TIMING, epilog="Buttons " + ", ".join(sorted(input_rules.INPUT_BUTTONS)) +
+                            ". Axes " + ", ".join(sorted(input_rules.PAD_AXES)) +
                             ". Sticks accept [-1,1], triggers [0,1]. Digital triggers are unsupported.")
     inputs.allow_abbrev = False
-    inputs.add_argument("--ticks", type=int, required=True, help="total simulation ticks, 1..300")
+    inputs.add_argument("--ticks", type=int, required=True,
+                        help=f"total simulation ticks, 1..{input_rules.MAX_TICKS}")
     inputs.add_argument("--axis", action="append", default=[], metavar="KEY=VALUE[@START+DURATION]")
     inputs.add_argument("--button", action="append", default=[], metavar="KEY[@START+DURATION]")
-    inputs.add_argument("--timeout", type=float, default=10)
+    inputs.add_argument("--timeout", type=float, help="seconds. 10, or more for over 300 ticks")
     key = sub.add_parser("key")
     key.add_argument("key")
     key.add_argument("--scroll", type=int, metavar="NOTCHES",
@@ -2732,7 +2703,7 @@ def parse(argv=None):
                                 for opt in ("--ticks", "--timeout", "--target", "--id")):
         parser.error("repeat only --axis and --button in inputs")
     if name == "inputs" and any(w.split("=")[0] == "--seconds" for w in plain):
-        parser.error(INPUT_TIMING)
+        parser.error(input_rules.INPUT_TIMING)
     if name in PLAN_ONLY and name not in parser.commands:
         parser.error(f"{name} is a step inside a plan: plan '{name} …'")
     if name == "plan" and "--allow-setup" in plain[command+1:]:
@@ -2775,7 +2746,7 @@ def parse(argv=None):
     if args.cmd in ("do", "until") and args.timeout is None:
         args.timeout = max(5, (getattr(args, "hold_s", None) or 0) + 1)
     if getattr(args, "ticks", None) is not None:
-        limit = 1800 if args.cmd in ("do", "jump") else 300
+        limit = dict(do=1800, jump=1800, inputs=input_rules.MAX_TICKS).get(args.cmd, 300)
         if not 1 <= args.ticks <= limit:
             parser.error(f"--ticks requires 1..{limit}")
     if args.cmd in ("scene", "view"):

@@ -14,6 +14,7 @@ struct PAWNWIRE_API FAdapters
     TSet<FString> Requested;
     int64 Tick=0;
     TMap<FString,FDetach> Cleanup;
+    TMap<FString,uint64> Subscriptions;
     TMap<FString,FString> Last;
     TMap<FString,FObject> State;
     TArray<FObject> Events;

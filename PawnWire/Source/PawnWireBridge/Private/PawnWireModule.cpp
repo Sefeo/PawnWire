@@ -533,6 +533,38 @@ private:
         if (Lab || Motion.Active()) EndBatch(TEXT("target_changed"));
         Finish(TEXT("target_changed"));
     }
+    // New mappings do not end a run. Only a step which holds a removed action ends, by name.
+    void Remapped() override
+    {
+        if (Batch.Result) Batch.Result->SetBoolField(TEXT("mapping_changed"),true);
+        auto Unmapped=[this](const TWeakObjectPtr<const UInputAction>& Action)
+        {
+            return Action.IsValid() &&
+                !Catalog.Actions.ContainsByPredicate([&](const FBinding& B){ return B.Asset==Action; });
+        };
+        // Aim following injects a look action of its own. Once the mappings lose it, the view must stop.
+        if (Motion.Pending && Unmapped(Motion.Input.Look))
+        {
+            Motion.Receipt->SetStringField(TEXT("action"),Motion.Input.Look->GetName());
+            EndBatch(TEXT("stale_or_missing_action"));
+            return;
+        }
+        if (!Run.Active) return;
+        Run.Receipt->SetBoolField(TEXT("mapping_changed"),true);
+        TArray<TWeakObjectPtr<const UInputAction>> Used={Run.Action};
+        if (Run.Plan)
+        {
+            Used.Append({Run.Plan->Move,Run.Plan->Look,Run.Plan->Jump,Run.Plan->Use});
+            for (const auto& Item:Run.Plan->Overlays) Used.Add(Item.Action);
+        }
+        for (const auto& Action:Used)
+        {
+            if (!Unmapped(Action)) continue;
+            Run.Receipt->SetStringField(TEXT("action"),Action->GetName());
+            Finish(TEXT("stale_or_missing_action"));
+            return;
+        }
+    }
     void ResetReads() override
     {
         UI.Widgets.Reset();
@@ -732,6 +764,18 @@ private:
         if (Batch.Profile) Batch.Mark(R, TEXT("completion_ms"));
     }
 
+    // A guarded or managed case is checked immediately before its first input, in the same frame.
+    bool LabInputReady()
+    {
+        if (!LabSafe()) { StopLab(TEXT("lab_interrupted")); return false; }
+        if (Lab->CheckedInput) return true;
+        Lab->Phase=TEXT("input_check");
+        if (!Lab->Prepared(*World.Get(),Adapters,[this]{ return LabSafe(); })) { StopLab(Lab->Problem); return false; }
+        Lab->CheckedInput=true;
+        Batch.Result->SetNumberField(Lab->GuardOnly ? TEXT("guard_input_tick") : TEXT("lab_input_check_tick"),Tick);
+        return true;
+    }
+
     // A wait that could not read its value all the time did not see it stay unmet.
     FString TimeoutCode() const { return Run.StateLost ? TEXT("state_unavailable") : TEXT("timeout"); }
 
@@ -810,9 +854,28 @@ private:
         {
             if (!bDrive) return Finish(TEXT("interrupted"));
             if (!Pipe->Connected()) return Finish(TEXT("disconnected"));
-            if (PrivateField(World.Get())) return Finish(TEXT("private_input"));
+            if (SuiteChild && (SuiteLevel.IsEmpty() || !SuiteLevel.Equals(SuitePackage(World.Get()),ESearchCase::CaseSensitive)))
+                return Finish(TEXT("case_host_mismatch"));
+            // Defer the whole snapshot, never reuse a partial one across frames.
+            if (Lab && Lab->GuardOnly && !Lab->CheckedInput && Run.Inputs->WillPress() &&
+                (GFrameCounter==Lab->GuardFrame || !Adapters.CanReadFacts(Lab->GuardQueries))) return;
             Run.Started=true;
-            const FString Why=Run.Inputs->Step(Tick,Delta,[this]{ Batch.Dispatch(Tick); });
+            if (PrivateField(World.Get()))
+            {
+                if (Lab) StopLab(TEXT("private_input"));
+                return Finish(TEXT("private_input"));
+            }
+            FString Why;
+            {
+                TGuardValue<bool> Busy(LabCallback,Lab.IsValid());
+                if (Lab)
+                {
+                    if (!LabSafe()) return StopLab(TEXT("lab_interrupted"));
+                    if (Run.Inputs->WillPress() && !LabInputReady()) return;
+                }
+                Why=Run.Inputs->Step(Tick,Delta,[this]{ Batch.Dispatch(Tick); });
+            }
+            if (Lab && !Lab->Stop.IsEmpty()) return EndBatch(Lab->Stop);
             // Never add zero to an axis sample that has not been evaluated yet.
             if (!Why.IsEmpty()) Run.Inputs->RequestStop(Why);
             return;
@@ -835,18 +898,7 @@ private:
             FString Reason;
             {
                 TGuardValue<bool> Busy(LabCallback,Lab.IsValid());
-                if (Lab)
-                {
-                    if (!LabSafe()) return StopLab(TEXT("lab_interrupted"));
-                    if (!Lab->CheckedInput)
-                    {
-                        Lab->Phase=TEXT("input_check");
-                        if (!Lab->Prepared(*Current,Adapters,[this]{ return LabSafe(); }))
-                            return StopLab(Lab->Problem);
-                        Lab->CheckedInput=true;
-                        Batch.Result->SetNumberField(Lab->GuardOnly ? TEXT("guard_input_tick") : TEXT("lab_input_check_tick"),Tick);
-                    }
-                }
+                if (Lab && !LabInputReady()) return;
                 Reason=Run.Plan->Step(Pawn.Get(),Player.Get(),Catalog.Owner.Get(),Tick);
             }
             if (Lab && !Lab->Stop.IsEmpty()) return EndBatch(Lab->Stop);
@@ -1395,6 +1447,19 @@ private:
         if (Next.Click.IsEmpty() && !Next.Plan && !Next.Inputs && !Next.Jump && !Next.Wait && Test != TEXT("action")) return Status(TEXT("unsupported_test"));
         if (!Next.Wait && !bDrive) return Status(TEXT("read_only"));
         if (const FString Reason=Missing(CommandNeed(Test)); !Reason.IsEmpty()) return Status(Reason);
+        const FCatalog::FRemoved* Removed=nullptr;
+        for (const TCHAR* Role : {TEXT("action"),TEXT("move"),TEXT("look"),TEXT("jump"),TEXT("use")})
+            if ((Removed=Catalog.Gone.Find(Field(Q,Role)))) break;
+        const FValues* Overlay=nullptr;
+        if (!Removed && Q->TryGetArrayField(TEXT("overlay"),Overlay) && Overlay->Num()<=16)
+            for (const auto& Item:*Overlay)
+                if (Item->Type==EJson::Object && (Removed=Catalog.Gone.Find(Field(Item->AsObject(),TEXT("action"))))) break;
+        if (Removed)
+        {
+            auto Refused=Status(TEXT("stale_or_missing_action"));
+            Refused->SetStringField(TEXT("action"),Removed->Name.ToString());
+            return Refused;
+        }
         const FSample State(Body.Get());
         double Timeout = 5;
         if (Q->HasField(TEXT("timeout")) && (!Q->HasTypedField<EJson::Number>(TEXT("timeout")) ||
@@ -1537,6 +1602,7 @@ private:
         if (Run.Plan && Run.Plan->Goal.IsValid() && Sink().Enabled())
         {
             Sink().OnEvidence=[this,Owner=GetNameSafe(Body.Get())](const FObservation& E){ Run.Plan->Sample(E,Owner); };
+            Sink().PrepareEvidence();
         }
         if (Child && Run.Plan) Run.Plan->OnInput=[this]{ Batch.Dispatch(Tick); };
         if (!Child) Remember(Q,Id,R);

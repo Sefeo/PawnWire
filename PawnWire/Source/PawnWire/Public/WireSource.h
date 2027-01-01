@@ -38,6 +38,7 @@ struct TPlaySource
     Roster Peers;
     virtual ~TPlaySource() = default;
     virtual void Rebinding() {}
+    virtual void Remapped() {}
     virtual void NewWorld() {}
     virtual void ResetReads() {}
     virtual void CheckBinding() {}
@@ -188,7 +189,10 @@ struct TPlaySource
         const bool Rebind = World.Get() != Found || World.IsStale() || Player.Get() != PC ||
             Pawn.Get() != Walker || Pawn.IsStale() || Body.Get() != Possessed || Body.IsStale() ||
             Viewport.Get() != View;
-        const bool Changed=Catalog.Sync(PC ? Cast<UEnhancedPlayerInput>(PC->PlayerInput) : nullptr, Rebind);
+        auto* Input=PC ? Cast<UEnhancedPlayerInput>(PC->PlayerInput) : nullptr;
+        // A new world, controller, pawn, view or input object is a new target. New mappings alone are not.
+        const bool Changed=Rebind || Catalog.Owner.Get()!=Input;
+        const bool Mapped=Catalog.Sync(Input,Rebind) && !Changed;
         if (Changed)
         {
             Rebinding();
@@ -215,6 +219,11 @@ struct TPlaySource
         }
         NetworkPlay=Peers.Sync(Sink());
         if(!NetworkPlay) Sink().EnterBody(Found,WorldId,Possessed,Tick,Changed);
+        if(Mapped && !NetworkPlay)
+        {
+            Sink().Remapped();
+            Remapped();
+        }
         Adapters.Tick=Tick;
         Adapters.Sync(Found,WorldId,Target,Sink(),WantsAdapters());
         CheckBinding();

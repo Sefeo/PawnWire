@@ -26,18 +26,28 @@ def stage(root):
         ('    Super::BeginPlay();', '''    Super::BeginPlay();
     const FString Mode=FPlatformMisc::GetEnvironmentVariable(TEXT("WORKSHOP_DOUBLE_USE"));
     bDoubleUse=Mode==TEXT("1") || (Mode.IsEmpty() && FPaths::FileExists(FPaths::ProjectSavedDir() / TEXT("DoubleUse.marker")));
+    const FString Slow=FPlatformMisc::GetEnvironmentVariable(TEXT("WORKSHOP_SLOW_USE"));
+    bSlowUse=Slow==TEXT("1") || (Slow.IsEmpty() && FPaths::FileExists(FPaths::ProjectSavedDir() / TEXT("SlowUse.marker")));
     UE_LOG(LogTemp, Display, TEXT("PW14 double=%d"), int32(bDoubleUse));'''),
         ('    Super::Tick(Seconds);', '''    Super::Tick(Seconds);
     if (Uses==0 && FPaths::FileExists(FPaths::ProjectSavedDir() / TEXT("DirtyStart.marker")))
     {
         Uses=1;
         UE_LOG(LogTemp, Display, TEXT("PW14 external drift"));
+    }
+    if (Due>0 && --Due==0)
+    {
+        Uses+=bDoubleUse ? 2 : 1;
+        UE_LOG(LogTemp, Display, TEXT("PW14 late use uses=%d"), Uses);
     }'''),
         ('void AWorkshop::Use()\n{', '''void AWorkshop::Use()
 {
     UE_LOG(LogTemp, Display, TEXT("PW14 use entry"));'''),
-        ('    ++Uses;', '''    ++Uses;
-    if (bDoubleUse) ++Uses;
+        # G logs one error and changes nothing, for the suite's allowed error.
+        ('    Bind(EKeys::B,[this]{ Build(); });', '''    Bind(EKeys::B,[this]{ Build(); });
+    Bind(EKeys::G,[this]{ UE_LOG(LogTemp, Error, TEXT("PW14 optional table is missing")); });'''),
+        ('    ++Uses;', '''    if (bSlowUse) Due=120;    // The result arrives 120 ticks after the key.
+    else { ++Uses; if (bDoubleUse) ++Uses; }
     UE_LOG(LogTemp, Display, TEXT("PW14 use kind=%s uses=%d"), *Target->Kind.ToString(), Uses);'''),
         ('    InputComponent->KeyBindings.Add(MoveTemp(Row));', '''    InputComponent->KeyBindings.Add(MoveTemp(Row));
     for (auto Edge : {IE_Pressed, IE_Released})
@@ -52,7 +62,7 @@ def stage(root):
         if source.count(before) != 1:
             raise ValueError(before)
         source = source.replace(before, after)
-    header.write_text(contents.replace(member, member + "\n    bool bDoubleUse=false;"), encoding="utf8")
+    header.write_text(contents.replace(member, member + "\n    bool bDoubleUse=false, bSlowUse=false;\n    int32 Due=0;"), encoding="utf8")
     target.write_text(source, encoding="utf8")
 
 

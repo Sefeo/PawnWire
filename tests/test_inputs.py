@@ -4,7 +4,7 @@ import io
 import unittest
 from unittest.mock import Mock
 
-from cli import pw
+from cli import input_rules, pw
 from tests.host import action_host, single_submission
 
 
@@ -28,13 +28,51 @@ class Inputs(unittest.TestCase):
         call.assert_called_once_with("describe")
 
     def test_boundaries(self):
-        args = pw.parse("inputs --ticks 300 --button W@0+1 --button W@1+299 --axis Gamepad_LeftTriggerAxis=1".split())
+        args = pw.parse("inputs --ticks 300 --button W@0+1 --button W@2+298 --axis Gamepad_LeftTriggerAxis=1".split())
         self.assertEqual(len(args.controls), 3)
         with self.assertRaisesRegex(pw.WireError, "engine plan"):
             pw._compile_plan(pw.parse(["plan", "--client", self.example]))
 
+    def test_long_holds_get_a_longer_limit(self):
+        for ticks, seconds in ((300, 10), (301, 301/24 + 5), (480, 25), (1200, 30)):
+            with self.subTest(ticks=ticks):
+                args = pw.parse(["inputs", "--ticks", str(ticks), "--button", "W"])
+                self.assertEqual((args.controls[0]["ticks"], args.timeout), (ticks, seconds))
+                self.assertEqual(input_rules.case_step(f"inputs --ticks {ticks} --button W")[0]["ticks"], ticks)
+        self.assertEqual(pw.parse(["inputs", "--ticks", "1200", "--button", "W", "--timeout", "12"]).timeout, 12)
+        with self.assertRaises(ValueError):
+            input_rules.case_step("inputs --ticks 1201 --button W")
+        # One key press keeps its own limit.
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            pw.parse(["key", "W", "--ticks", "301"])
+
+    def test_names_and_touching_intervals(self):
+        args = pw.parse("inputs --ticks 6 --button w@0+2 --button leftmousebutton --button LeftControl@1+2 "
+                        "--button C@2+2 --button three@3+1".split())
+        self.assertEqual([c["key"] for c in args.controls],
+                         ["W", "LeftMouseButton", "LeftControl", "C", "Three"])
+        axis = pw.parse("inputs --ticks 6 --axis Gamepad_LeftX=1@0+3 --axis Gamepad_LeftX=-1@3+3".split())
+        self.assertEqual([c["value"] for c in axis.controls], [1, -1])
+        for suffix, why in (("--button W@0+3 --button w@3+3", "at least one tick"),
+                            ("--button Escape", "Escape"), ("--button Tilde", "console"),
+                            ("--button MouseScrollUp", "wheel"), ("--button LeftCommand", "command"),
+                            ("--button F5", "function"), ("--button MouseX", "unsupported"),
+                            ("--button AnyKey", "unsupported")):
+            with self.subTest(suffix=suffix), redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                pw.parse(["inputs", "--ticks", "6", *suffix.split()])
+            self.assertIn(why, err.getvalue())
+
+    def test_case_steps(self):
+        step = "inputs --ticks 20 --button W --button SpaceBar@5+5 --axis Gamepad_RightX=-0.5@2+3"
+        self.assertEqual([c["key"] for c in input_rules.case_step(step)], ["W", "SpaceBar", "Gamepad_RightX"])
+        for bad in ("inputs --ticks 20", "inputs --ticks 20 --button", "inputs --button W --ticks 20",
+                    "inputs --ticks 20 --button W --timeout 3", "inputs --ticks 0 --button W",
+                    "inputs --ticks 20 --button=W", "inputs --ticks 20 --button Escape"):
+            with self.subTest(step=bad), self.assertRaises(ValueError):
+                input_rules.case_step(bad)
+
     def test_malformed_intervals(self):
-        for suffix in ("--ticks 0 --button W", "--ticks 301 --button W", "--ticks 3.5 --button W", "--ticks 1",
+        for suffix in ("--ticks 0 --button W", "--ticks 1201 --button W", "--ticks 3.5 --button W", "--ticks 1",
                        "--seconds 1 --button W", "--ticks 6 --button W@5+2", "--ticks 6 --button E@2+0",
                        "--ticks 2 --button W --timeout nan", "--ticks 3 --ticks 4 --button W",
                        "--ticks 3 --button W --timeout 31", "--ticks 3 --button Gamepad_LeftTrigger",

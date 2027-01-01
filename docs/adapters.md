@@ -5,7 +5,7 @@ An adapter teaches PawnWire what your game means: what a value stands for, when 
 - **An adapter broke, or you changed the code behind one?** Go to [maintaining adapters](maintenance.md).
 - **Want an agent to write one?** Ask it to use the [adapter skill](../skills/pawnwire-adapter/SKILL.md).
 
-Adapters work in Win64 UE 5.9 Editor builds. First set up [live control](playing.md).
+Adapters work in the Windows editor of Unreal Engine 5.7, 5.8 and 5.9. First set up [live control](playing.md).
 
 ## Your first adapter
 

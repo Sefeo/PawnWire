@@ -37,6 +37,95 @@ class Offline(unittest.TestCase):
                 dict(t=4, seq=206, event="save", data=dict(related=205, object="Gate", bOpen=True))])
         (self.folder / "manifest.json").write_text(json.dumps(self.meta))
 
+    def test_input_transitions_follow_exclusions(self):
+        self.meta.update(viewport_keys=True, input_transitions=["keys"], counts={"keys":1}, blocks=[])
+        self.block("keys", 0, [dict(t=1, seq=1, event="reset", source="focus")])
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        def keys():
+            return next(r for r in self.query("coverage")["rows"] if r["track"] == "keys")
+        self.assertIn("focus", keys()["partial"])
+        self.policy.write_text('{"revision":"b","note":"","exclude":"keys"}')
+        self.assertEqual(keys(), {"track":"keys", "status":"excluded"})
+
+    def test_fixture_respects_peer_exclusion(self):
+        self.block("markers", 2, [dict(t=3, seq=207, event="fixture", data={"@s": "private-seat"})])
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        self.assertIn("private-seat", str(self.query("read", "--tracks", "markers")))
+        self.policy.write_text('{"revision":"b","note":"","exclude":"peers"}')
+        result = str(self.query("read", "--tracks", "markers"))
+        self.assertIn("fixture", result)
+        self.assertNotIn("private-seat", result)
+
+    def test_custom_coverage_contract(self):
+        policy = {k: "off" for k in clips.TRACKS}
+        policy.update(markers="on", diagnostics="on", environment="basic", peers="unavailable")
+        self.meta.update(schema=3, mode="Custom", capture_detail="Custom", capture_policy=policy,
+                         counts={"diagnostics": 1}, blocks=[], viewport_keys=False, motion_samples=0)
+        self.block("diagnostics", 0, [dict(t=1, seq=1, event="warning")])
+        manifest = self.folder / "manifest.json"
+        manifest.write_text(json.dumps(self.meta))
+        rows = {r["track"]: r for r in self.query("coverage")["rows"]}
+        self.assertEqual(rows.keys(), clips.TRACKS)
+        self.assertEqual(rows["contacts"], dict(track="contacts", status="disabled", reason="custom"))
+        self.assertEqual(rows["environment"]["overlaps"], "disabled (custom)")
+        self.assertEqual(rows["peers"]["status"], "unavailable")
+        self.assertEqual(self.read("--tracks", "contacts")["status"], "unavailable")
+        mixed = self.read("--tracks", "contacts,diagnostics")
+        self.assertEqual(mixed["unavailable"], {"contacts": "disabled (custom)"})
+        self.assertEqual(len(mixed["rows"]), 1)
+        self.meta["action_name_conflicts"] = dict.fromkeys(("actions","peer_input"),dict(names=["IA_Shared"],more=False))
+        manifest.write_text(json.dumps(self.meta))
+        for op in ("show","coverage","read","summarize"):
+            self.assertNotIn("action_name_conflicts", self.query(op))
+        self.assertIn("contacts", self.query("show")["disabled"])
+        self.policy.write_text('{"revision":"b","note":"","exclude":"contacts"}')
+        self.assertNotIn("contacts", self.query("show")["disabled"])
+        self.assertEqual(next(r for r in self.query("coverage")["rows"] if r["track"]=="contacts"),
+                         {"track":"contacts", "status":"excluded"})
+        policy["diagnostics"] = "off"
+        manifest.write_text(json.dumps(self.meta))
+        with self.assertRaisesRegex(ValueError, "contradicts"):
+            self.query("show")
+        del policy["contacts"]
+        manifest.write_text(json.dumps(self.meta))
+        with self.assertRaisesRegex(ValueError, "policy"):
+            self.query("coverage")
+
+    def test_custom_rejects_detail_contradictions(self):
+        policy = dict.fromkeys(clips.TRACKS, "off")
+        policy.update(markers="on", adapters="events", environment="basic", aim="edge")
+        self.meta.update(schema=3, mode="Custom", capture_detail="Custom", capture_policy=policy,
+                         viewport_keys=False, motion_samples=0, blocks=[], counts={})
+        manifest = self.folder / "manifest.json"
+        for track, extra in (("adapters", dict(event="probe")),
+                             ("aim", dict(source="follow")),
+                             ("environment", dict(data={"field": "overlaps"}))):
+            self.meta["counts"][track] = 1
+            self.block(track, 0, [dict({"t": 1, "seq": 1, "event": "sample"}, **extra)])
+            manifest.write_text(json.dumps(self.meta))
+            with self.subTest(track=track), self.assertRaisesRegex(ValueError, "invalid Custom payload"):
+                self.read("--tracks", track)
+        self.meta["highlights"] = [dict(track="markers", key="hidden", s=1)]
+        manifest.write_text(json.dumps(self.meta))
+        with self.assertRaisesRegex(ValueError, "contradicts"):
+            self.query("show")
+
+    def test_custom_mixed_omissions_preserve_pagination(self):
+        policy = dict.fromkeys(clips.TRACKS, "off")
+        policy.update(markers="on", diagnostics="on")
+        self.meta.update(schema=3, mode="Manual", capture_detail="Custom", capture_policy=policy,
+                         counts={"diagnostics":1}, blocks=[], viewport_keys=False, motion_samples=0)
+        self.block("diagnostics", 0, [dict(t=1, seq=1, event="warning", data={"message":"s"*1450})])
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        rows = self.pages(",".join(sorted(clips.TRACKS)))
+        self.assertTrue(rows)
+        self.assertEqual(json.loads("".join(row["fragment"] for row in rows))["seq"],1)
+        self.assertEqual(self.read("--object","Door")["status"],"unavailable")
+        self.meta.update(duration=-1)
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        with self.assertRaisesRegex(ValueError, "timing"):
+            self.query("coverage")
+
     def test_every_tick_ranges(self):
         rows = [dict(seq=i+1, t=i*.2, tick=start, event="snapshot", data=dict(
             name="test.pulse", world="w", peer="standalone", generation=1, status="ok",
@@ -53,6 +142,51 @@ class Offline(unittest.TestCase):
         self.assertNotIn("before",result[3])
         coverage, = self.query("coverage","--sources")["rows"]
         self.assertEqual((coverage["observed_ticks"],coverage["ranges"]),(19,2))
+
+    def test_snapshot_without_fields_breaks_comparison(self):
+        rows = [dict(seq=i, t=i*.2, event="snapshot", data=dict(
+            name="demo.resources", world="w", peer="@c1", generation=1, status="ok",
+            quality="exploratory", fields={"count":i})) for i in range(1,4)]
+        del rows[1]["data"]["fields"]
+        self.meta.update(counts={"adapters":3}, blocks=[], mode="Full")
+        self.block("adapters",0,rows)
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        points = self.query("summarize","--tracks","adapters")["rows"]
+        self.assertEqual(len(points),3)
+        self.assertNotIn("fields",points[1])
+        self.assertNotIn("before",points[2])
+
+    def test_action_conflict_visibility(self):
+        notice = dict(names=["IA_Shared"],more=False)
+        conflicts = dict(actions=notice,peer_input=notice)
+        for command in ("show","coverage","read","summarize"):
+            self.assertNotIn("action_name_conflicts",self.query(command))
+        self.meta.update(action_name_conflicts=conflicts)
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        for command in ("show","coverage","read","summarize"):
+            result = self.query(command)
+            self.assertEqual(result["action_name_conflicts"],conflicts)
+            self.assertEqual(result["drops"],0)
+        row = next(r for r in self.query("coverage")["rows"] if r["track"]=="actions")
+        self.assertEqual(row["action_name_conflicts"],notice)
+        for op in ("read","summarize"):
+            self.assertEqual(self.query(op,"--tracks","peer_input")["action_name_conflicts"],dict(peer_input=notice))
+            self.assertNotIn("action_name_conflicts",self.query(op,"--tracks","markers"))
+        self.policy.write_text('{"revision":"b","note":"","exclude":"actions"}')
+        self.assertEqual(self.query("show")["action_name_conflicts"],dict(peer_input=notice))
+        self.policy.write_text('{"revision":"c","note":"","exclude":"actions,peer_input"}')
+        for command in ("show","coverage","read","summarize"):
+            self.assertNotIn("action_name_conflicts",self.query(command))
+
+    def test_long_action_conflicts_stay_bounded(self):
+        notice = dict(names=[str(i)+"\u9580"*63 for i in range(8)],more=False)
+        self.meta.update(action_name_conflicts=dict(actions=notice,peer_input=notice))
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        for command in ("show","coverage","read","summarize"):
+            result = self.query(command)
+            self.assertTrue(result["action_name_conflicts"]["actions"]["more"])
+            if command=="read":
+                self.assertTrue(result["rows"])
 
     def test_shared_snapshots(self):
         def sample(i, value, peer="@c1", generation=1, status="ok", truncated=False):
@@ -203,6 +337,156 @@ class Offline(unittest.TestCase):
         self.meta["blocks"].append(dict(file=path.name, crc=f"{zlib.crc32(raw):08x}", track=track,
             to=start+2, n=len(rows), first=rows[0]["seq"], last=rows[-1]["seq"], **{"from":start}))
 
+    def packed(self, payload, track, start, rows=1, key=None, seq=1):
+        """One format 4 record, put together byte by byte, so that writer and Reader cannot share a mistake.
+        The zlib stream holds one uncompressed deflate block."""
+        stream = (b"\x78\x01\x01" + len(payload).to_bytes(2, "little") + (len(payload) ^ 0xffff).to_bytes(2, "little")
+                  + payload + zlib.adler32(payload).to_bytes(4, "big"))
+        first, last = start * 1000000, (start + 2) * 1000000
+        head = (b"PWB1" + len(stream).to_bytes(4, "little") + len(payload).to_bytes(4, "little")
+                + zlib.crc32(stream).to_bytes(4, "little") + track.encode() + bytes(16 - len(track))
+                + first.to_bytes(8, "little") + last.to_bytes(8, "little") + rows.to_bytes(4, "little"))
+        folder = self.root / (key or self.key)
+        data = folder / "blocks.bin"
+        offset = data.stat().st_size if data.exists() else 0
+        with data.open("ab") as output:
+            output.write(head + stream)
+        return dict(offset=offset, stored=len(stream), size=len(payload), crc=f"{zlib.crc32(stream):08x}",
+                    track=track, to=start + 2, n=rows, first=seq, last=seq, **{"from": start})
+
+    def format4(self, key, blocks, **extra):
+        folder = self.root / key
+        folder.mkdir(exist_ok=True)
+        (folder / "shared.json").write_text('{"revision":"a","note":"","exclude":""}')
+        length = (folder / "blocks.bin").stat().st_size if (folder / "blocks.bin").exists() else 0
+        meta = dict(self.meta, schema=4, id=key, blocks=blocks, data_bytes=length,
+                    counts={"diagnostics": 1, "keys": 1}, **extra)
+        (folder / "manifest.json").write_text(json.dumps(meta))
+        return meta
+
+    def two_records(self, key):
+        folder = self.root / key
+        folder.mkdir(exist_ok=True)
+        return [self.packed(b'{"rows":[{"t":1,"seq":1,"event":"warning","source":"process_log"}]}',
+                            "diagnostics", 0, key=key),
+                self.packed(b'{"rows":[{"t":3,"seq":2,"event":"down","source":"viewport","key":"E"}]}',
+                            "keys", 2, key=key, seq=2)]
+
+    def test_format4_written_by_hand(self):
+        key = "4444444444444444"
+        self.format4(key, self.two_records(key), viewport_keys=True)
+        def run(*args):
+            return clips.execute(pw.parse(["clip", *args]), self.root)
+        rows = run("read", key, "--tracks", "diagnostics,keys")["rows"]
+        self.assertEqual([(r["track"], r["t"], r["event"]) for r in rows],
+                         [("diagnostics", 1, "warning"), ("keys", 3, "down")])
+        self.assertEqual(run("show", key)["drops"], 0)
+        # Without its file name a block is still found by its number.
+        self.assertEqual(clips.Clip(self.root, key).event("e2")["key"], "E")
+
+    def test_format4_refuses_what_does_not_add_up(self):
+        healthy, key = "4444444444444444", "5555555555555555"
+        self.format4(healthy, self.two_records(healthy))
+        data = self.root / key / "blocks.bin"
+
+        def refused(change, said, **extra):
+            data.unlink(missing_ok=True)
+            blocks = self.two_records(key)
+            meta = self.format4(key, blocks, **extra)
+            change(meta, meta["blocks"][0])
+            (self.root / key / "manifest.json").write_text(json.dumps(meta))
+            with self.assertRaisesRegex(ValueError, said):
+                clips.execute(pw.parse(["clip", "read", key, "--tracks", "diagnostics,keys,markers"]), self.root)
+            self.assertEqual(len(clips.execute(pw.parse(["clip", "read", healthy, "--tracks", "diagnostics,keys"]),
+                                               self.root)["rows"]), 2)
+
+        def flip(meta, block, at=60):
+            raw = bytearray(data.read_bytes())
+            raw[at] ^= 1
+            data.write_bytes(bytes(raw))
+
+        refused(flip, "damaged clip block")
+        refused(lambda m, b: flip(m, b, 0), "damaged clip block")                    # The marker.
+        refused(lambda m, b: flip(m, b, 36), "damaged clip block")                   # The header's time.
+        refused(lambda m, b: b.update(size=b["size"] + 1), "damaged clip block")
+        refused(lambda m, b: b.update(track="markers"), "damaged clip block")
+        refused(lambda m, b: b.update(size=9 * 1024**2), "invalid clip block index")  # A size bomb.
+        refused(lambda m, b: b.update(offset=1), "invalid clip block index")
+        refused(lambda m, b: m["blocks"][1].update(offset=0), "invalid clip block index")    # Overlapping.
+        refused(lambda m, b: b.update(stored=True), "invalid clip block index")
+        refused(lambda m, b: b.update(file="00000.json"), "invalid clip block index")
+        refused(lambda m, b: m.update(data_bytes=m["data_bytes"] + 1), "invalid clip block index")
+        refused(lambda m, b: data.write_bytes(data.read_bytes()[:-1]), "does not have the length")
+        refused(lambda m, b: data.write_bytes(data.read_bytes() + b"x"), "does not have the length")
+        refused(lambda m, b: data.unlink(), "does not have the length")
+
+        # A stream which unpacks to more than it states stops there.
+        data.unlink(missing_ok=True)
+        payload = b'{"rows":[' + b" " * 30000 + b"]}"
+        block = self.packed(payload, "keys", 0, rows=0, key=key)
+        raw = bytearray(data.read_bytes())
+        raw[8:12] = (10).to_bytes(4, "little")
+        data.write_bytes(bytes(raw))
+        block["size"] = 10
+        self.format4(key, [block])
+        with self.assertRaisesRegex(ValueError, "damaged clip block"):
+            clips.execute(pw.parse(["clip", "read", key, "--tracks", "keys"]), self.root)
+
+    def test_format4_withdrawn_between_pages(self):
+        key = "6666666666666666"
+        (self.root / key).mkdir()
+        rows = [dict(t=1, seq=i, event="warning", source="process_log") for i in range(1, 21)]
+        block = dict(self.packed(json.dumps({"rows": rows}).encode(), "diagnostics", 0, rows=20, key=key), last=20)
+        self.format4(key, [block])
+        def read(*args):
+            return clips.execute(pw.parse(["clip", "read", key, "--tracks", "diagnostics", *args]), self.root)
+        cursor = read()["next"]
+        self.assertEqual(len(read("--cursor", cursor)["rows"]), 5)
+        (self.root / key / "shared.json").unlink()
+        with self.assertRaisesRegex(ValueError, "private"):
+            read("--cursor", cursor)
+
+    def test_format4_never_reads_an_excluded_block(self):
+        key = "4444444444444444"
+        self.format4(key, self.two_records(key), viewport_keys=True)
+        folder = self.root / key
+        raw = bytearray((folder / "blocks.bin").read_bytes())
+        raw[-3] ^= 1    # Damage the keys block, which the grant leaves out.
+        (folder / "blocks.bin").write_bytes(bytes(raw))
+        (folder / "shared.json").write_text('{"revision":"b","note":"","exclude":"keys"}')
+        def read(*args):
+            return clips.execute(pw.parse(["clip", "read", key, *args]), self.root)
+        self.assertEqual([r["event"] for r in read("--tracks", "diagnostics")["rows"]], ["warning"])
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            read("--tracks", "keys")
+        (folder / "shared.json").write_text('{"revision":"c","note":"","exclude":""}')
+        with self.assertRaisesRegex(ValueError, "damaged clip block"):
+            read("--tracks", "keys")
+
+    def test_a_recording_which_stopped_early_says_why(self):
+        self.meta.update(gaps={"contacts": 3}, drops=3, ended_early="store_full",
+                         loss_windows={"contacts": dict(reason="recording_limit", first=3, last=4)})
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        self.assertEqual(self.query("show")["ended_early"], "store_full")
+        coverage = self.query("coverage")
+        self.assertEqual(coverage["ended_early"], "store_full")
+        self.assertEqual(next(r for r in coverage["rows"] if r["track"] == "contacts")["loss_reason"], "recording_limit")
+        for unknown in (None, "private text"):
+            self.meta["ended_early"] = unknown
+            (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+            self.assertNotIn("ended_early", self.query("show"))
+            self.assertNotIn("ended_early", self.query("coverage"))
+
+    def test_a_row_without_its_position_reads(self):
+        self.meta.update(blocks=[], counts={"motion": 3})
+        self.block("motion", 0, [dict(t=.05, seq=1, event="sample", pos=[0]*3, velocity=[0]*3),
+                                 dict(t=.1, seq=2, event="sample", velocity=[0]*3, invalid=["pos"]),
+                                 dict(t=.15, seq=3, event="sample", pos=[5000, 0, 0], invalid=["velocity"])])
+        (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+        self.assertEqual(len(self.read("--tracks", "motion")["rows"]), 3)
+        # Neither neighbour of the bad rows says how far the body moved, so no hint comes from them.
+        self.assertNotIn("teleport", str(self.query("summarize", "--tracks", "motion")))
+
     def read(self, *args):
         return clips.execute(pw.parse(["clip", "read", self.key, *args]), self.root)
 
@@ -244,6 +528,56 @@ class Offline(unittest.TestCase):
         self.assertEqual([r["id"] for r in events if r["event"]=="teleport_candidate"], ["e3"])
         coverage = self.query("coverage")["rows"]
         self.assertEqual(next(r for r in coverage if r["track"]=="motion")["scope"], "possessed_pawn_camera")
+
+    def test_motion_hints_restart_after_known_loss(self):
+        self.meta.update(schema=2, viewport_keys=False, motion_samples=13, counts={"motion":13, "actions":1},
+                         blocks=[])
+        self.block("actions", 0, [dict(t=0, seq=1, event="value", action="IA_Move", value=[0,1,0])],
+                   possession=1, body_kind="character")
+        self.block("motion", 0, [dict(t=i/10, seq=i+2, event="sample", grounded=True, velocity=[0]*3,
+                                      pos=[1000*min(i, 2),0,0]) for i in range(13)],
+                   possession=1, body_kind="character")
+
+        def hints():
+            (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+            return [r["id"] for r in self.query("summarize")["rows"] if r["event"].endswith("_candidate")]
+
+        for schema in (1, 2):
+            self.meta.update(schema=schema, drops=1, gaps={"motion":1})
+            self.meta.pop("loss_windows", None)
+            self.assertEqual(hints(), [])
+            self.meta["loss_windows"] = {"motion":dict(first=.04, last=.06, reason="frame_limit")}
+            self.assertEqual(hints(), ["e4", "e12"])
+            self.meta["loss_windows"]["motion"].update(first=.45, last=.55)
+            self.assertEqual(hints(), ["e3", "e4"])
+            self.meta["loss_windows"]["motion"].update(first=.6, last=.5)
+            self.assertEqual(hints(), [])
+            self.meta.update(drops=0, gaps={})
+            self.assertEqual(hints(), ["e3", "e4", "e12"])
+
+        # The same rule on format 4.
+        blocks = [dict(self.packed((self.folder / entry["file"]).read_bytes(), entry["track"], 0, rows=entry["n"]),
+                       first=entry["first"], last=entry["last"]) for entry in self.meta["blocks"]]
+        self.meta.update(pawns=True, drops=1, gaps={"motion":1},
+                         loss_windows={"motion":dict(first=.04, last=.06, reason="frame_limit")})
+        meta = self.format4(self.key, blocks)
+        meta["counts"] = self.meta["counts"]
+        (self.folder / "manifest.json").write_text(json.dumps(meta))
+        self.assertEqual([r["id"] for r in self.query("summarize")["rows"] if r["event"].endswith("_candidate")],
+                         ["e4", "e12"])
+
+        self.meta.update(schema=1,duration=20,save=20,drops=2,gaps={"motion":2},blocks=[],counts={"motion":6})
+        for i,center in enumerate((1,10,19)):
+            self.block("motion", center-1, [dict(t=center-.05+j*.1, seq=2*i+j+1, event="sample",
+                        grounded=True, velocity=[0]*3, pos=[2000*j,0,0]) for j in range(2)])
+        window = dict(first=1,last=19,reason="frame_limit")
+        self.meta["loss_windows"] = {"motion":window}
+        self.assertEqual(hints(),[])
+        window["ranges"] = [[1,1],[19,19]]
+        self.assertEqual(hints(),["e4"])
+        for invalid in ([],[[1,1]],[[1,2],[1,19]],[[1,1],[20,19]],[[True,1],[19,19]]):
+            window["ranges"] = invalid
+            self.assertEqual(hints(),[])
 
     def test_unpossessed_boundary_is_not_motion(self):
         self.meta.update(schema=2, viewport_keys=False, motion_samples=0, counts={"motion":1}, blocks=[])
@@ -349,6 +683,24 @@ class Offline(unittest.TestCase):
         del self.meta["network"]
         self.assertNotIn("reason", motion([3.5, 7.5], counts={"markers":2,"peers":104}))
         self.assertEqual(motion([3.5, 7.5], "motion"), dict(track="motion", status="excluded"))
+
+    def test_a_named_reset_ends_only_its_action(self):
+        self.meta.update(schema=2, viewport_keys=False, motion_samples=13, counts={"motion": 13, "actions": 3})
+        self.block("motion", 0, [dict(t=i/10, seq=i+10, event="sample", grounded=True, velocity=[0]*3,
+                                      pos=[0]*3) for i in range(13)], possession=1, body_kind="character")
+
+        def hints(*rows):
+            self.meta["blocks"] = [b for b in self.meta["blocks"] if b["track"] != "actions"]
+            self.block("actions", 0, [dict(t=0, seq=1, event="value", action="IA_Move", value=[0, 1, 0]), *rows],
+                       possession=1, body_kind="character")
+            (self.folder / "manifest.json").write_text(json.dumps(self.meta))
+            return [r["event"] for r in self.query("summarize")["rows"] if r["event"] == "stuck_candidate"]
+
+        note = dict(t=0, seq=2, event="mapping_changed")
+        self.assertEqual(hints(note), ["stuck_candidate"])
+        self.assertEqual(hints(dict(t=0, seq=3, event="reset", action="IA_Jump", value=[0]*3)), ["stuck_candidate"])
+        self.assertEqual(hints(dict(t=0, seq=3, event="reset", action="IA_Move", value=[0]*3)), [])
+        self.assertEqual(hints(note, dict(t=0, seq=3, event="reset")), [])
 
     def test_summary_candidates(self):
         self.meta["blocks"] = []
@@ -500,6 +852,7 @@ class Offline(unittest.TestCase):
         def outputs(hidden):
             manifest.write_text(json.dumps(dict(self.meta, drops=hidden+2,
                 gaps={"diagnostics":hidden, "contacts":2})))
+            os.utime(manifest, (1700000000, 1700000000))    # A clip without a saved stamp takes the file's time.
             clip = clips.Clip(self.root, self.key)
             return [clip.show(), clip.coverage(), self.read("--tracks", "contacts"),
                     self.query("summarize")]
@@ -512,6 +865,27 @@ class Offline(unittest.TestCase):
             self.read("--around", "e201")
         manifest.write_text(json.dumps(dict(self.meta, drops=7)))
         self.assertIsNone(self.read()["drops"])
+
+    def test_upper_bound_loss_says_at_most(self):
+        manifest = self.folder / "manifest.json"
+        def outputs(marked, read=True):
+            window = dict(first=.5, last=1.5, reason="block_rows", **({"at_most":True} if marked else {}))
+            manifest.write_text(json.dumps(dict(self.meta, drops=2, gaps={"contacts":2},
+                                                loss_windows={"contacts":window})))
+            clip = clips.Clip(self.root, self.key)
+            return [clip.show(), clip.coverage(), self.query("summarize")] + (
+                [self.read("--tracks", "contacts")] if read else [])
+        for item in outputs(False):
+            self.assertNotIn("at_most", json.dumps(item))
+        marked = outputs(True)
+        for item in marked:
+            self.assertEqual((item["drops"], item["drops_at_most"]), (2, True))
+        row = next(r for r in marked[1]["rows"] if r["track"] == "contacts")
+        self.assertEqual((row["lost"], row["lost_at_most"]), (2, True))
+        # A private track must not show that its own count was rounded up.
+        self.policy.write_text('{"revision":"b","note":"","exclude":"contacts"}')
+        for item in outputs(True, read=False):
+            self.assertNotIn("at_most", json.dumps(item))
 
     def test_hidden_loss_cannot_change_timing(self):
         for i, (track, event, source) in enumerate((

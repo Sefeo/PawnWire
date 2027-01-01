@@ -57,7 +57,7 @@ The verdict is `PASS`, or `FAIL` with the check that failed. `INCONCLUSIVE` mean
 ./pw.cmd clip read ID --tracks adapters
 ```
 
-> **Limit:** of a pawn that is not a walking character, a single-player clip holds only what adapters report, plus keys and log warnings. It has no movement track. Report the position in your adapter if you need it.
+> **Without the adapter,** a clip of the car still holds its position, reported velocity, view and mapped actions. The adapter adds what the car alone knows. Ground state needs a walking character.
 
 ## combat
 

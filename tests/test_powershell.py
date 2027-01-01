@@ -88,6 +88,18 @@ class WindowsPowerShellTest(unittest.TestCase):
 
             expected = {}
             clip(1, "indexed")
+            clip(10, "indexed", schema=2, files=("00001.json", "withdrawn.json"))
+            clip(11, "indexed", schema=3)
+            clip(12, "invalid manifest", schema=True)
+            def packed(number, status, length, record=dict(offset=0, stored=10)):
+                clip(number, status, blocks=(record,), files=(), schema=4, data_bytes=62)
+                if length is not None:
+                    Path(store, f"{number:016x}", "blocks.bin").write_bytes(bytes(length))
+
+            packed(13, "indexed", 62)
+            packed(14, "invalid or missing block", 61)
+            packed(15, "invalid or missing block", None)
+            packed(16, "invalid or missing block", 62, record=dict(offset=1, stored=10))
             clip(2, "indexed", blocks=(block, dict(block, file="00002.json")), files=("00001.json", "00002.json"))
             clip(3, "indexed", blocks=(), files=())
             clip(4, "indexed", map="\u041a\u0430\u0440\u0442\u0430 \u201e\u0412\u043e\u0440\u043e\u0442\u0430\u201d")

@@ -26,8 +26,8 @@ PawnWire lets a coding agent see and control a game that runs in Unreal Engine o
 ## What is not protected
 
 - **Programs that run as you.** Any program in your Windows session can read the ticket, your clips and your screenshots, and can use live access while it is on.
-- **Clips are plain text.** They hold positions, the names of actors and maps, your notes, and what your adapters report. With **Keys on**, they also hold the keys you pressed. Look at a clip before you give it to anyone.
-- **Turn Keys off before typing secrets.** `PrivateField` recognizes the active Unreal console and keyboard focus on `SEditableText`, `SMultiLineEditableText`, `SEditableTextBox` and `SMultiLineEditableTextBox`. It can miss other text fields, including custom login and chat controls. Turning capture off leaves earlier keys in history.
+- **Clips are saved unencrypted.** Their blocks are compressed, which protects nothing. They hold positions, the names of actors and maps, your notes, and what your adapters report. With **Keys on**, they also hold the keys you pressed. Look at a clip before you give it to anyone.
+- **Turn Keys off before typing secrets.** `PrivateField` recognizes the active Unreal console and keyboard focus on `SEditableText`, `SMultiLineEditableText`, `SEditableTextBox` and `SMultiLineEditableTextBox`. It can miss other text fields, including custom login and chat controls. Custom cannot disable this protection. Turning Keys off leaves earlier keys in history.
 - **Names are only a hint.** PawnWire hides values whose names contain words such as `Password`, `Token` or `Email`. A secret with another name is shown.
 - **Screenshots show everything in the game view,** also a chat or a player's name.
 - **Text from a game can try to steer your agent.** Names, widgets and log lines come from the project. The guides tell the agent to treat them as data, but that is advice and not a barrier. Do not give an agent more access than the task needs.
@@ -37,7 +37,7 @@ PawnWire lets a coding agent see and control a game that runs in Unreal Engine o
 
 | What | Where | Until |
 |---|---|---|
-| Clips | `%LOCALAPPDATA%\PawnWire\Clips` | You delete them. At 2 GiB, new clips are no longer saved |
+| Clips | `%LOCALAPPDATA%\PawnWire\Clips` | You delete them. At 2 GiB, new saves are refused and a running recording stops and keeps what fit |
 | Session files with the ticket | `%LOCALAPPDATA%\PawnWire\Sessions` | Live access ends. After a crash the file stays, but its ticket no longer works |
 | Screenshots | `Saved\PawnWire\Shots` in the project | You delete them |
 | Results, evidence and command counts | `Saved\PawnWire` in the project or in the folder where the command ran, or `%TEMP%\PawnWire` | You delete them |

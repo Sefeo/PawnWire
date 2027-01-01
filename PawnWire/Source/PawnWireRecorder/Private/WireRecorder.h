@@ -10,7 +10,56 @@
 namespace PawnWire
 {
 struct FCatalog;
-enum class EHistory : uint8 { Off, Lite, Full };
+enum class EHistory : uint8 { Off, Lite, Full, Custom };
+
+// Track details are stable file values. UI labels are independent of persistence.
+struct FHistoryOption
+{
+    const TCHAR* Track;
+    const TCHAR* Label;
+    const TCHAR* Lite;
+    const TCHAR* Full;
+};
+inline constexpr FHistoryOption HistoryOptions[]={
+    {TEXT("motion"),TEXT("Movement & view"),TEXT("sampled"),TEXT("tick")},
+    {TEXT("input"),TEXT("Mapped presses"),TEXT("on"),TEXT("on")},
+    {TEXT("actions"),TEXT("Action values"),TEXT("on"),TEXT("on")},
+    {TEXT("aim"),TEXT("Aim"),TEXT("edge"),TEXT("follow")},
+    {TEXT("peers"),TEXT("Peer movement"),TEXT("on"),TEXT("on")},
+    {TEXT("peer_input"),TEXT("Peer actions"),TEXT("on"),TEXT("on")},
+    {TEXT("contacts"),TEXT("Player collisions"),TEXT("on"),TEXT("on")},
+    {TEXT("objects"),TEXT("Object snapshots"),TEXT("on"),TEXT("on")},
+    {TEXT("environment"),TEXT("Environment"),TEXT("basic"),TEXT("overlaps")},
+    {TEXT("actors"),TEXT("Nearby actors"),TEXT("sampled"),TEXT("detailed")},
+    {TEXT("state"),TEXT("Gameplay state"),TEXT("basic"),TEXT("detailed")},
+    {TEXT("gas"),TEXT("Abilities & tags"),TEXT("on"),TEXT("on")},
+    {TEXT("adapters"),TEXT("Project reports"),TEXT("events"),TEXT("samples")},
+    {TEXT("anim"),TEXT("Animation"),TEXT("on"),TEXT("on")},
+    {TEXT("fx"),TEXT("Effects"),TEXT("standard"),TEXT("detailed")},
+    {TEXT("visuals"),TEXT("Visual changes"),TEXT("off"),TEXT("on")},
+    {TEXT("diagnostics"),TEXT("Diagnostics"),TEXT("on"),TEXT("on")}
+};
+struct FHistoryProfile
+{
+    TMap<FName,FString> Values;
+    explicit FHistoryProfile(bool Full=false)
+    {
+        for (const auto& O:HistoryOptions) Values.Add(O.Track,Full ? O.Full : O.Lite);
+    }
+    bool Valid() const
+    {
+        bool Any=false;
+        for (const auto& O:HistoryOptions)
+        {
+            const auto* V=Values.Find(O.Track);
+            if (!V) return false;
+            if (V->Equals(TEXT("off"),ESearchCase::CaseSensitive)) continue;
+            if (!V->Equals(O.Lite,ESearchCase::CaseSensitive) && !V->Equals(O.Full,ESearchCase::CaseSensitive)) return false;
+            Any=true;
+        }
+        return Any;
+    }
+};
 
 class FRecorder final : public FOutputDevice, public FObservationSink
 {
@@ -55,6 +104,13 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     };
     void SampleReport(const struct FCaptureReport&,const FResolvedReport&,FReportSeat&,APawn&,const FString&,int64,bool);
     FProbes Probes;
+    TUniquePtr<FProbes> FullProbes;
+    void FlushProbes(FName Reason);
+    void StartFullView();
+    void StopFullView();
+    void PrepareEvidence() override;
+    void ScanEffects(FProbes& View,ACharacter* Pawn);
+    int32 ManualFrameBudget=0;
     TStrongObjectPtr<UCaptureListener> Listener;
     TWeakObjectPtr<ACharacter> Player;
     TWeakObjectPtr<APawn> CapturedBody;
@@ -64,20 +120,32 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     TArray<TWeakObjectPtr<UActorComponent>> Systems;
     TWeakObjectPtr<UPrimitiveComponent> Blocker;
     TArray<TSharedPtr<FChunk>> History;
+    TArray<TSharedPtr<FChunk>> Packing;    // Sealed, and charged for their raw rows until the writer has packed them.
     TSharedPtr<FChunk> Current;
     bool bSealRejected = false;
-    // History controls retention only. All samplers use FullCapture().
+    // Retains controls track admission. Detailed selects sampling detail per track.
     EHistory Mode = EHistory::Off;
+    FHistoryProfile Profile;
+    FData LastNetwork;
+    mutable int64 CachedSamples=-1;
+    mutable double CachedP95=0;
+    friend class FToolbar;
+    std::atomic<bool> DiagnosticsEnabled{true};
     TSharedPtr<FClip> Manual;
     TArray<TSharedPtr<FClip>> Saving;
     FClipWriter Writer;
     TMap<FName,FVector> Held;
     FString Generation, Map;
     void Drop(FName Track, int32 Count = 1) override { Drop(Track, Count, TEXT("track_limit")); }
-    void Drop(FName Track, int32 Count, FName Reason);
+    void Drop(FName Track, int32 Count, FName Reason, ECaptureView View=ECaptureView::Both);
+    double SaveCutoff = 0;
+    double LastActionConflict=0;
+    FName LastConflictName;
     double Begin = 0, LastLoss = 0, LastSample = 0, LastBind = 0, Ended = 0;
     int64 Tick = 0, Drops = 0;
     friend class FAlternatingContactsTest;
+    friend class FClipPanelTest;
+    friend struct FRecorderTrial;
     struct FRecentContact
     {
         TWeakObjectPtr<UPrimitiveComponent> Part;
@@ -85,6 +153,7 @@ class FRecorder final : public FOutputDevice, public FObservationSink
         int32 Item, Index;
     };
     TArray<FRecentContact, TInlineAllocator<16>> RecentContacts;
+    int32 StoreObservation(FObservation Row);
     int32 FrameBudget = 0;
     FVector LastPos = FVector::ZeroVector, LastLook = FVector::ZeroVector;
     bool bHooks = false, bPaused = false;
@@ -114,11 +183,26 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     void Unbind();
     void Hooks(bool Enable);
     void Snapshot(UObject* Object, FName Reason, int64 Related = 0);
-    void Effect(UActorComponent* Component, FName Kind);
+    void Effect(UActorComponent* Component, FName Kind, ECaptureView View=ECaptureView::Both);
     void Montage(UAnimMontage* Asset, FName Kind);
     void Contact(AActor* Other, const FHitResult& Hit);
-    void Seal(double Now);
+    void ContactAt(AActor* Other, const FHitResult& Hit,double Now);
+    void ObserveActions(const FCatalog& Catalog);
+    int32 HistorySeconds=30;
+    double PressureFloor=0;
+    FString Pressure;
+    void Seal(double Now,double CutClock=0);
+    void Settle();
+    double SealUs=0;    // Time spent sealing since the last sample. The next sample includes it.
+    void Sample(double Us)
+    {
+        Us+=SealUs;
+        SealUs=0;
+        Cost[Samples++ % 256]=Us;
+        Peak=FMath::Max(Peak,Us);
+    }
     void Close(double Now);
+    void EndManual();
     void Clear();
     TSharedPtr<FClip> NewClip(double Start);
     void Complete(TSharedPtr<FClip> C, double End);
@@ -127,6 +211,24 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     int64 Mark(FName Name);
     void Evict(double Now);
 public:
+    bool HasStoredProfile=false;
+    void LoadPreferences();
+    int32 Seconds() const {return HistorySeconds;}
+    void SetSeconds(int32 Value);
+    double Kept() const;
+    FString Reason() const;
+    int64 WindowDrops(bool* AtMost=nullptr) const;
+    FString Statistics(bool Detailed,FString* CompactLine=nullptr) const;
+    double BudgetMiB() const {return Writer.Budget->Used.load()/1048576.;}
+    bool Locked() const {return Recording() || !Saving.IsEmpty();}
+    FString LastSuccess,Failure;
+    TArray<FString> Alerts;
+    int32 OlderAlerts=0, Refusals=0;
+    FString Refusal;
+    void RefuseSave(const FString& Reason);
+    uint64 AlertRevision=0;
+    void Warn(const FString& Warning);
+    void DismissWarning();
     void ObserveReports(APawn&,const FString&,const FString&,int64,bool) override;
     bool EveryTick() const { return TickReports; }
     void ResetReportSession();
@@ -135,12 +237,13 @@ public:
     bool Selected(const FString& Key,bool Seat) const { return !(Seat ? SparseSeats : SparseNames).Contains(Key); }
     void SelectReport(const FString& Key,bool Seat,bool Enable);
     void SampleLocalFacts(APawn&,const FString&,const FString&,int64) override;
-    void PeerCost(double Us)
-    {
-        Cost[Samples++ % 256]=Us;
-        Peak=FMath::Max(Peak,Us);
-    }
-    bool FullCapture() const { return Recording() || Mode == EHistory::Full; }
+    void PeerCost(double Us) { Sample(Us); }
+    EHistory HistoryMode() const {return Mode;}
+    const FHistoryProfile& Custom() const {return Profile;}
+    void ApplyProfile(const FHistoryProfile& New);
+    bool Retains(FName Track) const override;
+    bool FullCapture() const { return Mode==EHistory::Full || (Recording() && Mode!=EHistory::Custom); }
+    bool Detailed(FName Track) const;
     bool bTail = false;
     void SetKeys(bool Enable);
     TSet<FString> Removing;
@@ -149,6 +252,7 @@ public:
     void Axis(FKey Key, float Delta);
     bool PrivateInput() const { return PawnWire::PrivateInput(World.Get()); }
     void InputFocus(bool Private);
+    uint64 LibraryRevision=0;
     TArray<FReceipt> Library;
     FString LastId, Message;
     int32 Pending = 0;
@@ -158,7 +262,13 @@ public:
     bool Recording() const { return Manual.IsValid(); }
     bool InPlay() const { return World.IsValid(); }
     bool CanSave() const { return Mode != EHistory::Off && Current && Pending < 4; }
-    FString Summary() const;
+    FString Summary() const
+    {
+        bool AtMost=false;
+        const int64 Lost=WindowDrops(&AtMost);
+        return Summary(Lost,AtMost);
+    }
+    FString Summary(int64 Lost,bool AtMost) const;
     void SetMode(EHistory New);
     void Toggle();
     bool Bookmark();
@@ -167,18 +277,22 @@ public:
     void Frame(ACharacter* Pawn, APlayerController* PC, const FCatalog& Catalog, int64 Frame);
     void BeginInputTick(int64 FrameNumber) override { Tick=FrameNumber; }
     void EnterBody(UWorld*,const FString&,APawn*,int64,bool) override;
+    void Remapped() override;
     void BodyFrame(APawn&,APlayerController*,const FCatalog&,int64) override;
     void Signal(FName Name, FName Source, FName Action, int64 Frame, int64 Seq);
     void Update();
     void Leave();
     void Shutdown();
-    void LoadLibrary();
+    static TArray<FReceipt> ReadLibrary();
+    void LoadLibrary() { Library=ReadLibrary(); }
     bool Share(const FString& Id, bool Grant, const FString& Note, const FString& Exclude);
 #if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
     int64 TrialUsed() const { return Writer.Budget->Used.load(); }
     bool TrialClean() const { return Held.IsEmpty() && ReportSeats.IsEmpty() && !EveryTick() && !Recording() && !InPlay(); }
     int64 TrialPeak() const { return Writer.Budget->Peak.load(); }
     int64 TrialQueue() const { return Writer.Queued(); }
+    bool TrialPacking() const { return !Packing.IsEmpty(); }    // Until then a cleared block still holds credit.
+    static bool FirstInputFX(ACharacter* Pawn,bool Capture);
     void Smoke();
     void PawnTrial();
     FData Test(const FString& Command);

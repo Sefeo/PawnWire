@@ -13,13 +13,13 @@ import uuid
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from . import installer, lab_setup, owned, play, scenarios
+    from . import input_rules, installer, lab_setup, owned, play, scenarios
 else:
-    import installer, lab_setup, owned, play, scenarios
+    import input_rules, installer, lab_setup, owned, play, scenarios
 
 
-class Refusal(ValueError):
-    pass
+class Refusal(RuntimeError):
+    """Suite control errors must propagate through managed_receipt's invalid-data handler."""
 
 
 def need(condition, reason):
@@ -54,7 +54,7 @@ def inventory(folder):
 
 def prepare(pw, path, doc, variant, package, project, output):
     need(doc["version"] == 1 and set(doc) <= {"version", "project", "map", "steps", "checks", "start",
-         "requires", "variants", "timeout"}, "unsupported_case")
+         "requires", "variants", "timeout", "allow_errors"}, "unsupported_case")
     need(doc.get("project", project) == project and doc.get("map", package.split("/")[-1]) == package.split("/")[-1]
          and doc.get("start", {}).get("package", package) == package, "case_host_mismatch")
     need(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", variant) and
@@ -63,7 +63,8 @@ def prepare(pw, path, doc, variant, package, project, output):
     args = pw.parse(["case", str(path), "--variant="+variant, "--output", str(output)])
     if "start" not in doc:
         body, _ = scenarios.expand(doc, variant)
-        need(all(re.fullmatch(r"key [A-Za-z][A-Za-z0-9_]{0,63} --ticks [1-9][0-9]{0,2}|"
+        need(all(input_rules.case_step(step) if step.startswith("inputs ") else
+                 re.fullmatch(r"key [A-Za-z][A-Za-z0-9_]{0,63} --ticks [1-9][0-9]{0,2}|"
                               r"wait [0-4](?:\.[0-9]{1,6})?|bind [A-Za-z][A-Za-z0-9_]{0,47} [\w.]{1,64}", step)
                  for step in body), "unsupported_body")
     plan, compiled, checks, operations = scenarios.compile_case(doc, args, pw.parse, pw._compile_plan)
@@ -81,6 +82,8 @@ def prepare(pw, path, doc, variant, package, project, output):
             elif step.cmd == "key":
                 pressed = True
                 need(type(step.ticks) is int and 1 <= step.ticks <= 300, "unsupported_key")
+            elif step.cmd == "inputs":
+                pressed = True
         need(all(k.partition(".")[0] in labels and "." in k and not str(v).startswith("$")
                  for k, _, v in checks), "unsupported_check")
     args._prepared = doc, plan, compiled, checks, operations
@@ -96,7 +99,7 @@ def discover(pw, args, rows):
             doc = scenarios.load_case(path, strict=True)
             variants = doc.get("variants", {"main": {}})
             need(isinstance(variants, dict) and variants, "invalid_variants")
-        except (ValueError, OSError, RecursionError):
+        except (Refusal, ValueError, OSError, RecursionError):
             rows.append(dict(name=name, outcome="error", phase="prepare", reason="invalid_case"))
             continue
         for variant in sorted(variants):
@@ -137,6 +140,8 @@ def publish(root, rows, failure, exited):
         test = ET.SubElement(xml, "testcase", name=row["name"], classname="PawnWire", time=str(row.get("seconds", 0)))
         if row["outcome"] != "pass":
             ET.SubElement(test, row["outcome"], message=row["reason"])
+        if row.get("notice"):
+            ET.SubElement(test, "system-out").text = row["notice"]
     write(root, "suite.json", json.dumps(report, allow_nan=False, indent=2).encode())
     write(root, "junit.xml", ET.tostring(xml, encoding="utf-8", xml_declaration=True))
     need(json.loads((root/"suite.json").read_bytes()) == report and
@@ -147,6 +152,8 @@ def publish(root, rows, failure, exited):
 
 
 def verdict(receipt):
+    if receipt.get("execution_status") == "plan_timeout":
+        return "error", "plan_timeout"
     reason = receipt.get("verdict_reason") or receipt.get("status")
     if reason not in ("wrong_start", "script_error", "assertion_failed", "missing_evidence",
                       "missing_guard_evidence", "adapter_changed", "stale_target", "cleanup_failed",
@@ -212,16 +219,26 @@ def interrupt_batch(editor, pw, case, row):
     need(receipt.get("world") == case.world and receipt.get("suite_case") is True, "wrong_receipt")
     pw.expand_receipt(collect, receipt)
     rows = receipt.get("rows", [])
-    need(receipt.get("cleanup") is True and not receipt.get("input_unknown") and not receipt.get("truncated")
+    need(not receipt.get("input_unknown") and not receipt.get("truncated")
          and all(item.get("world") == case.world and item.get("id") == ident and item.get("step") == i
                  for i, item in enumerate(rows, 1)), "unconfirmed_cleanup")
-    keys = [item for item in rows if "press_tick" in item or item.get("viewport_down")]
-    need(bool(keys) == bool(receipt.get("first_input")) and all(
+    # An inputs row has a count for each control in place of the viewport pair which a key row has.
+    schedules = [item for item in rows if "controls" in item and "press_tick" in item]
+    if receipt.get("cleanup") is not True:
+        # A stopped schedule can send every release and still close before the player processed one.
+        need(not any(item.get("cleanup") is not True and lab_setup.releases_reached(item["controls"])
+                     for item in schedules), "inputs_release_unprocessed")
+        need(False, "unconfirmed_cleanup")
+    keys = [item for item in rows if "controls" not in item and ("press_tick" in item or item.get("viewport_down"))]
+    commands = case._prepared[2].commands
+    need(bool(keys or schedules) == bool(receipt.get("first_input")) and all(
          item.get("viewport_down") is True and item.get("viewport_up") is True
          and type(item.get("release_tick")) is int and item["release_tick"] >= item["press_tick"]
-         for item in keys), "unconfirmed_release")
-    if keys:
-        last = max(item["release_tick"] for item in keys)
+         for item in keys) and all(
+         item["step"] <= len(commands) and commands[item["step"]-1].cmd == "inputs"
+         and lab_setup.delivered_inputs(commands[item["step"]-1], item) for item in schedules), "unconfirmed_release")
+    if keys or schedules:
+        last = max(item["release_tick"] for item in keys + schedules)
         while True:
             state = collect("describe")
             need(state.get("world") == case.world and state.get("target") == case._suite_target,
@@ -232,9 +249,25 @@ def interrupt_batch(editor, pw, case, row):
     row["cleanup"] = True
 
 
-def execute_cases(editor, request, pw, args, cases):
+class Budget:
+    """Stop issuing gameplay commands at the deadline. Only cleanup gets the extra minute."""
+
+    def __init__(self, args):
+        start = time.monotonic()
+        self.end = start + args.total_timeout
+        self.startup = min(self.end, start + args.startup_timeout)
+        self.teardown = False
+
+    def check(self):
+        need(time.monotonic() < self.end + (60 if self.teardown else 0), "suite_timeout")
+
+
+def execute_cases(editor, request, pw, args, cases, budget=None):
     worlds, targets = set(), set()
     for row, case in cases:
+        if budget:
+            budget.teardown = False
+            budget.check()
         begin = time.monotonic()
         row.update(phase="start", reason="start_failed", cleanup=False)
         primary = None
@@ -264,9 +297,13 @@ def execute_cases(editor, request, pw, args, cases):
             if receipt.get("verdict") == "FAIL":
                 row["gameplay_failure"] = True
             row.update(outcome=outcome, reason=reason, receipt=case.output.name, cleanup=receipt.get("cleanup") is True)
+            if receipt.get("notice"):
+                row["notice"] = receipt["notice"]
         except BaseException as exc:
             primary = exc
-            if isinstance(exc, KeyboardInterrupt):
+            if budget:
+                budget.teardown = True
+            if isinstance(exc, KeyboardInterrupt) or (isinstance(exc, Refusal) and str(exc) == "suite_timeout"):
                 row.update(outcome="error", reason="interrupted")
                 try:
                     interrupt_batch(editor, pw, case, row)
@@ -276,6 +313,8 @@ def execute_cases(editor, request, pw, args, cases):
                 row["reason"] = str(exc)
             raise
         finally:
+            if budget:
+                budget.teardown = True
             try:
                 row["stopped"] = False
                 if editor.read("suite_status")["idle"] is True:
@@ -293,7 +332,11 @@ def execute_cases(editor, request, pw, args, cases):
                 row["seconds"] = round(time.monotonic()-begin, 3)
                 with (args.output/"journal.jsonl").open("a", encoding="utf8") as log:
                     log.write(json.dumps(row)+"\n")
-        need(row["cleanup"] and (row["outcome"] != "error" or row["reason"] == "wrong_start"), "uncertain_run")
+        # An inconclusive receipt stays an error. A confirmed stop and idle editor
+        # allow the next case to attempt its own clean start.
+        if budget:
+            budget.teardown = False
+            budget.check()
 
 
 def await_idle(editor, args, deadline):
@@ -321,9 +364,9 @@ def launch(pw, args, cases, exe):
     sessions = Path(os.environ["LOCALAPPDATA"]) / "PawnWire/Sessions"
     argv = [exe, args.project, args.map, "-RenderOffscreen", "-unattended", "-NoLiveCoding", "-nosound",
             "-NoP4", "-NoSplash", "-nocef", "-PawnWire", "-PawnWireDrive", "-PawnWireSuite"]
-    deadline = time.monotonic()+1800
+    budget = Budget(args)
     with owned.child(argv, dict(os.environ, PAWNWIRE_SUITE_OWNER=owner), args.project.parent) as (pid, wait):
-        startup = time.monotonic()+180
+        startup = budget.startup
         while wait(.1) is None and time.monotonic() < startup:
             try:
                 _, name, ticket = pw.select(sessions, pid)
@@ -350,7 +393,7 @@ def launch(pw, args, cases, exe):
                 raise
 
         def send(pipe, op, **kw):
-            need(time.monotonic() < deadline, "suite_timeout")
+            budget.check()
             try:
                 return pw.request(pipe, ticket, op, suite_owner=owner, **kw)
             except KeyboardInterrupt:
@@ -365,11 +408,12 @@ def launch(pw, args, cases, exe):
             if editor.pipe is None:
                 editor.pipe = connect()
             polling = op == "collect" and kw.pop("block", False)
-            until = min(deadline, time.monotonic()+75)
+            until = time.monotonic()+75
             while True:
                 reply = send(editor.pipe, op, **kw)
                 if not polling or reply.get("status") != "running":
                     return reply
+                budget.check()
                 need(reply.get("id", kw["id"]) == kw["id"] and time.monotonic() < until, "collect_timeout")
                 time.sleep(.05)
 
@@ -384,14 +428,15 @@ def launch(pw, args, cases, exe):
                                 **({"row": kw["row"]} if "row" in kw else {"block": True}))
 
         try:
-            await_idle(editor, args, startup)
             try:
-                execute_cases(editor, request, pw, args, cases)
+                await_idle(editor, args, startup)
+                execute_cases(editor, request, pw, args, cases, budget)
             finally:
+                budget.teardown = True
                 if editor.read("suite_status")["idle"] is True:
                     need(request("suite_close")["status"] == "closing", "close_failed")
                     editor.close()
-                    code = wait(45)
+                    code = wait(min(45, max(0, budget.end + 60 - time.monotonic())))
                     need(code == 0, "editor_timeout" if code is None else "editor_nonzero")
                     need(not manifest.exists(), "session_remains")
                     args._exited = True
@@ -442,7 +487,7 @@ def main(args, pw):
         args.output = args.output.resolve()
         need(args.folder.is_dir() and not args.output.is_relative_to(args.folder), "invalid_output")
         args.output.mkdir()
-    except (OSError, ValueError):
+    except (Refusal, OSError, ValueError):
         print("Choose an existing suite folder and a new output directory outside it.", file=sys.stderr)
         return 2
     try:
@@ -473,7 +518,7 @@ def main(args, pw):
         print("Suite stopped during "+phase+" ("+failure+").", file=sys.stderr)
     try:
         code = publish(args.output, rows, failure, exited)
-    except (OSError, ValueError, ET.ParseError):
+    except (Refusal, OSError, ValueError, ET.ParseError):
         print("Could not publish suite results.", file=sys.stderr)
         return 2
     print(json.dumps(dict(status="suite", exit=code, cases=len(rows), closed=exited)))

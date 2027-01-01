@@ -21,9 +21,9 @@ void FProbes::Presentation(FRecorder& R,TArray<UFXSystemComponent*>& Out)
         return FVector::DistSquared(Point,PlayerPos)<Range*Range ||
             (Now<AimUntil && FVector::DistSquared(Point,Impact)<Range*Range);
     };
-    if (Now >= NextWorldFX)
+    if ((R.Retains(TEXT("fx")) || R.OnEvidence) && Now >= NextWorldFX)
     {
-        NextWorldFX = Now + (R.FullCapture() ? .5 : 1.);
+        NextWorldFX = Now + (Detailed(R,TEXT("fx")) ? .5 : 1.);
         for (TObjectIterator<UFXSystemComponent> It; It && Out.Num()<32; ++It)
         {
             auto* C = *It;
@@ -31,7 +31,7 @@ void FProbes::Presentation(FRecorder& R,TArray<UFXSystemComponent*>& Out)
                 Out.Add(C);
         }
     }
-    if (!R.FullCapture())
+    if (!Detailed(R,TEXT("visuals")))
     {
         // Some games create child meshes on a persistent terrain/aim owner.
         // Only inspect these two owners. Do not enable Full material or FX evidence.
@@ -102,7 +102,7 @@ void FProbes::Presentation(FRecorder& R,TArray<UFXSystemComponent*>& Out)
             D->SetStringField(TEXT("evidence"),State);
             D->SetNumberField(TEXT("bounds_cm"),FMath::Sqrt(Bounds.ComputeSquaredDistanceToPoint(PlayerPos)));
             FSample::Vector(D,TEXT("center"),C->Bounds.Origin);
-            if (R.Add(MoveTemp(E))>=0) Visuals.Add(C,State);
+            if (EmitRow(R,MoveTemp(E))>=0) Visuals.Add(C,State);
             ++Sent;
         }
     }

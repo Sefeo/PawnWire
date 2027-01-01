@@ -1,7 +1,10 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 // The Recorder's frame cost, measured in one two-client session by switching its work off and on in short
 // blocks. The method and the pass rule are in docs/validation.md. tests/recorder_blocks.py
-// judges the CSV this writes.
+// judges the CSV this writes. With -PawnWireSingle the session has one standalone player instead. In
+// multiplayer, players are sampled as in Lite, so only this session shows what Full adds: lights with a cube
+// move, switch and hide around the player, and a mapped button is pressed once a second.
+static bool Single=false;
 static void TickBlocks(FRecorder& Recorder)
 {
     constexpr int32 Hz=30, BlockFrames=3*Hz, Settle=Hz, WarmFrames=10*Hz, MemoryFrames=45*Hz;
@@ -11,6 +14,8 @@ static void TickBlocks(FRecorder& Recorder)
     struct FSeat { APlayerController* PC; ACameraActor* Camera; ACharacter* Pawn; double Time=-1; };
     static TArray<FSeat> Seats;
     static TArray<ACharacter*> Pawns;
+    static TArray<APointLight*> Lights;
+    static TArray<UStaticMeshComponent*> Cubes;
     static EPhase Phase=Warm;
     static int32 Frame=0, Step=0, Pair=0, Half=0, Pairs=0;
     static bool OnFirst=false;
@@ -30,7 +35,7 @@ static void TickBlocks(FRecorder& Recorder)
         {
             UWorld* W=C.World();
             if(!W || C.WorldType!=EWorldType::PIE || W->bIsTearingDown) continue;
-            if(W->GetNetMode()==NM_Client)
+            if(W->GetNetMode()==(Single ? NM_Standalone : NM_Client))
             {
                 auto* PC=W->GetFirstPlayerController();
                 if(!PC || !PC->GetCharacter() || !PC->GetCharacter()->GetPlayerState() || !PC->PlayerCameraManager) return;
@@ -38,7 +43,7 @@ static void TickBlocks(FRecorder& Recorder)
             }
             for(TActorIterator<ACharacter> It(W); It; ++It) if(It->GetPlayerState()) Pawns.Add(*It);
         }
-        if(Controllers.Num()!=2 || Pawns.Num()!=6) return;
+        if(Controllers.Num()!=(Single ? 1 : 2) || Pawns.Num()!=(Single ? 1 : 6)) return;
         Controllers.Sort([](const APlayerController& A,const APlayerController& B){
             return A.GetCharacter()->GetPlayerState()->GetPlayerId()<B.GetCharacter()->GetPlayerState()->GetPlayerId();
         });
@@ -55,10 +60,20 @@ static void TickBlocks(FRecorder& Recorder)
             P->GetCharacterMovement()->DisableMovement();
             P->GetCharacterMovement()->SetComponentTickEnabled(false);
         }
+        if(Single)
+        {
+            auto* PC=Seats[0].PC;
+            auto* Subsystem=ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer());
+            if(!Subsystem) { UE_LOG(LogTemp,Error,TEXT("PW_BLOCKS no input subsystem")); Running=false; return; }
+            auto* Context=NewObject<UInputMappingContext>();
+            Context->MapKey(NewObject<UInputAction>(Context,TEXT("IA_BlockTap")),EKeys::U);
+            Subsystem->AddMappingContext(Context,101);
+        }
         int32 Seed=0;
         if(!FParse::Value(FCommandLine::Get(),TEXT("PawnWireSeed="),Seed)) Seed=int32(FPlatformTime::Cycles());
         Random.Initialize(Seed);
         UE_LOG(LogTemp,Display,TEXT("PW_BLOCKS seed=%d"),Seed);
+        UE_LOG(LogTemp,Display,TEXT("PW_BLOCKS players=%d"),Seats.Num());
         Csv=TEXT("phase,pair,half,on,step,game_ms,wall_ms,gc,world_ms,sampling_ms,reports_ms,save_ms,worker_ms,serialization_ms,llm_bytes\n");
         GC=FCoreUObjectDelegates::GetPreGarbageCollectDelegate().AddLambda([]{ SawGC=true; });
         Stage=1;
@@ -108,6 +123,45 @@ static void TickBlocks(FRecorder& Recorder)
         const FRotator Rotation(-12+6*FMath::Sin(Angle*2),45*FMath::Cos(Angle),0);
         S.Camera->SetActorLocationAndRotation(S.Pawn->GetActorLocation()+FVector(0,0,60)-Rotation.Vector()*350,Rotation);
         S.PC->SetControlRotation(Rotation);
+    }
+    if(Single)
+    {
+        // The lights join a second after the start, when the Recorder already watches for new actors. Owned by the
+        // player's pawn, so that it follows all of them. The player walks past them on the same path as above.
+        if(Phase==Warm && Step==Hz && !Lights.Num())
+        {
+            auto* W=Seats[0].PC->GetWorld();
+            auto* Cube=LoadObject<UStaticMesh>(nullptr,TEXT("/Engine/BasicShapes/Cube.Cube"));
+            FActorSpawnParameters Owned;
+            Owned.Owner=Seats[0].Pawn;
+            for(int32 I=0;I<10;++I)
+            {
+                auto* Light=W->SpawnActor<APointLight>(FVector(-450+100*I,I%2 ? 420 : -80,330),FRotator::ZeroRotator,Owned);
+                if(!Light || !Cube) { UE_LOG(LogTemp,Error,TEXT("PW_BLOCKS no light or cube")); Running=false; return; }
+                Light->GetLightComponent()->SetMobility(EComponentMobility::Movable);
+                Light->GetLightComponent()->SetCastShadows(false);
+                auto* Part=NewObject<UStaticMeshComponent>(Light);
+                Part->SetStaticMesh(Cube);
+                Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+                Part->SetupAttachment(Light->GetRootComponent());
+                Part->SetRelativeScale3D(FVector(.3));
+                Part->RegisterComponent();
+                Lights.Add(Light);
+                Cubes.Add(Part);
+            }
+        }
+        // All of it follows the frame number, so both blocks of a pair do the same work.
+        for(int32 I=0;I<Lights.Num();++I)
+        {
+            Lights[I]->SetActorLocation(FVector(-450+100*I+60*FMath::Sin(Angle*2+I),(I%2 ? 420 : -80)+60*FMath::Cos(Angle*2+I),330));
+            const bool Lit=(Frame/(2*Hz)+I)%2!=0;
+            Lights[I]->GetLightComponent()->SetIntensity(Lit ? 2000.f : 0.f);
+            Cubes[I]->SetVisibility(!Lit || I%3!=0);
+        }
+        const int32 Beat=Frame%Hz;
+        if((Beat==0 || Beat==Hz/4) && Seats[0].PC->PlayerInput)
+            Seats[0].PC->PlayerInput->InputKey(FInputKeyEventArgs::CreateSimulated(EKeys::U,
+                Beat==0 ? IE_Pressed : IE_Released,Beat==0 ? 1.f : 0.f,1));
     }
     ++Frame;
 

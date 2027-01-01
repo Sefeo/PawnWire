@@ -156,7 +156,8 @@ bool FRoster::Sync(FObservationSink& Recorder)
         UPlayerInput* PlayerInput=PC ? PC->PlayerInput.Get() : nullptr;
         bool Rebind=Node->Raw.Get()!=PlayerInput || Node->Raw.IsStale() || Node->Controller.Get()!=PC || Node->Pawn.Get()!=P || Node->Pawn.IsStale() ||
             Node->Driver.Get()!=W->GetNetDriver() || Node->Driver.IsStale();
-        if(Node->Inputs.Sync(PC ? Cast<UEnhancedPlayerInput>(PC->PlayerInput) : nullptr,Rebind)) Changed=true;
+        // New mappings alone refresh the list. The target and the held keys stay.
+        Node->Inputs.Sync(PC ? Cast<UEnhancedPlayerInput>(PC->PlayerInput) : nullptr,Rebind);
         if(Rebind) {Node->Held.Reset();Node->Recorded.Reset();Node->Bound=Revision+1;Changed=true;}
         if(PC && PC->PlayerState) Node->State=PC->PlayerState;
         Node->Raw=PlayerInput;
@@ -276,7 +277,18 @@ void FRoster::Observe(UWorld* W,FObservationSink& Recorder)
     auto* N=Nodes.FindByPredicate([&](auto& V){return V.World.Get()==W;});
     if(!N) return;
     const double Now=HostMs();
-    if(!Recorder.Enabled()) N->Held.Reset();
+    if (N->CaptureEpoch!=Recorder.CaptureEpoch)
+    {
+        N->CaptureEpoch=Recorder.CaptureEpoch;
+        N->Held.Reset();
+    }
+    // Manual Record refreshes action values without breaking a rolling key pair.
+    if (N->InputEpoch!=Recorder.InputEpoch)
+    {
+        N->InputEpoch=Recorder.InputEpoch;
+        N->Recorded.Reset();
+    }
+    if(!Recorder.Retains(TEXT("peer_input"))) N->Held.Reset();
     const bool Private=Recorder.Enabled() && PrivateInput(W);
     if(Private) N->Held.Reset();
     const bool Public=Recorder.Enabled() && N->Raw.IsValid() && !Private &&
@@ -307,12 +319,40 @@ void FRoster::Observe(UWorld* W,FObservationSink& Recorder)
         for(FKey K:{EKeys::MouseX,EKeys::MouseY,EKeys::MouseWheelAxis})
             if(float V=N->Raw->GetRawKeyValue(K)) Record(K,TEXT("axis"),V);
     }
-    if(Public && N->Inputs.Owner.IsValid())
+    if(Public && Recorder.Retains(TEXT("peer_input")) && N->Inputs.Owner.IsValid())
     {
+        const auto& Duplicates=N->Inputs.AmbiguousNames;
+        // A held action which the mappings no longer have, or whose name is now shared, ends by name.
+        for (auto It=N->Held.CreateIterator(); It; ++It)
+        {
+            const FName Name=It->Key;
+            if (!Duplicates.Contains(Name) && N->Inputs.Actions.ContainsByPredicate([Name](const FBinding& B){
+                return B.Asset.IsValid() && B.Asset->GetFName()==Name; })) continue;
+            if (!It->Value.IsNearlyZero())
+            {
+                auto Gone=Recorder.Make(TEXT("peer_input"),TEXT("reset"),FName(*N->Seat));
+                Gone.Action=Name;
+                Gone.PeerWorld=FName(*N->Id);
+                Gone.Tick=N->Tick;
+                Gone.Sim=W->GetTimeSeconds();
+                Recorder.Add(MoveTemp(Gone));
+            }
+            It.RemoveCurrent();
+        }
+        if (!Duplicates.IsEmpty())
+        {
+            for (FName Key:Duplicates)
+            {
+                auto Conflict=Recorder.Make(TEXT("peer_input"),TEXT("name_conflict"),TEXT("mapping"));
+                Conflict.Action=Key;
+                Recorder.Add(MoveTemp(Conflict));
+            }
+        }
         for(const auto& A:N->Inputs.Actions)
         {
             if(!A.Asset.IsValid()) continue;
             auto Key=A.Asset->GetFName();
+            if (Duplicates.Contains(Key)) continue;
             auto Value=N->Inputs.Owner->GetActionValue(A.Asset.Get()).Get<FVector>();
             if(N->Held.FindRef(Key).Equals(Value,.001)) continue;
             if(N->Held.Num()>=64 && !N->Held.Contains(Key)) break;
@@ -327,7 +367,7 @@ void FRoster::Observe(UWorld* W,FObservationSink& Recorder)
         N->Sample=Now;
         if (!N->Seat.IsEmpty() && N->Pawn.IsValid())
             Recorder.SampleLocalFacts(*N->Pawn.Get(),N->Id,N->Seat,N->Tick);
-        for(auto& Owner:Nodes) if(!Owner.Seat.IsEmpty())
+        if (Recorder.Retains(TEXT("peers"))) for(auto& Owner:Nodes) if(!Owner.Seat.IsEmpty())
         {
             auto* P=Resolve(*N,Owner);
             if(P) Recorder.PeerSample(N->Id,N->Server?TEXT("@s"):N->Seat,Owner.Seat,Role(P),N->Tick,P->GetActorLocation(),W->GetTimeSeconds(),GuidOf(N->Driver.Get(),P),

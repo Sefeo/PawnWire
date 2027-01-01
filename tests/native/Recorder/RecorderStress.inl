@@ -16,6 +16,17 @@ static void StressSave(FRecorder& R,bool Manual)
     UE_LOG(LogTemp,Display,TEXT("PW_REQUEST cycle=%d id=%s manual=%d second=%d"),Cycle,*R.LastId,Manual,Second);
 }
 
+// What Unreal's memory tracking holds under the capture tag. -1 when the editor runs without it.
+static int64 StressTagged()
+{
+#if ENABLE_LOW_LEVEL_MEM_TRACKER
+    if(FLowLevelMemTracker::IsEnabled())
+        return FLowLevelMemTracker::Get().GetTagAmountForTracker(ELLMTracker::Default,
+            FName(TEXT("PawnWireCapture")),ELLMTagSet::None);
+#endif
+    return -1;
+}
+
 static void StressTick(FRoster& Peers,FRecorder& R)
 {
     Active=&R;
@@ -37,6 +48,9 @@ static void StressTick(FRoster& Peers,FRecorder& R)
             auto* PC=World.GetFirstPlayerController();
             return PC ? PC->GetCharacter() : nullptr;
         });
+        // The long session keeps the longest history, so that ever longer windows are saved until its first change of
+        // mode. The restart sessions keep the usual 30 s.
+        if(StressSeconds) R.SetSeconds(600);
         R.EveryTick(true);
         R.bTail=!StressSeconds && Cycle%3==1 && Cycle<StressCycles;
         Since=Now;
@@ -88,8 +102,8 @@ static void StressTick(FRoster& Peers,FRecorder& R)
     }
     if(Second%15==0)
     {
-        UE_LOG(LogTemp,Display,TEXT("PW_SAMPLE second=%d used=%lld queue=%lld reads=%d %s"),
-            Second,R.TrialUsed(),R.TrialQueue(),StressReads,*R.Summary());
+        UE_LOG(LogTemp,Display,TEXT("PW_SAMPLE second=%d used=%lld queue=%lld reads=%d tagged=%lld %s"),
+            Second,R.TrialUsed(),R.TrialQueue(),StressReads,StressTagged(),*R.Summary());
     }
     if(Second==StressSeconds)
     {
@@ -101,20 +115,30 @@ static void StressTick(FRoster& Peers,FRecorder& R)
     if(Second>StressSeconds+5 && !R.Pending) Running=false;
 }
 
+static double Cleared=0;
 DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FDrainCycle,FAutomationTestBase*,Test);
 bool FDrainCycle::Update()
 {
     if(!Active) return true;
     auto& R=*Active;
-    if((GEditor->PlayWorld || R.Pending || R.TrialQueue()) && GetCurrentRunTime()<30) return false;
-    StressReports.Reset();
-    Test->TestTrue(TEXT("PIE and writer stopped"),!GEditor->PlayWorld && !R.Pending && !R.TrialQueue() && !R.InPlay() && !R.Recording());
-    Test->TestEqual(TEXT("PIE retained last sampling choice"),R.EveryTick(),StressSeconds==0);
-    R.EveryTick(false);
-    R.SetMode(EHistory::Off);
+    if(!Cleared)
+    {
+        if((GEditor->PlayWorld || R.Pending || R.TrialQueue() || R.TrialPacking()) && GetCurrentRunTime()<30) return false;
+        StressReports.Reset();
+        Test->TestTrue(TEXT("PIE and writer stopped"),!GEditor->PlayWorld && !R.Pending && !R.TrialQueue() && !R.InPlay() && !R.Recording());
+        Test->TestEqual(TEXT("PIE retained last sampling choice"),R.EveryTick(),StressSeconds==0);
+        R.EveryTick(false);
+        R.SetMode(EHistory::Off);
+        Cleared=FPlatformTime::Seconds();
+        return false;
+    }
+    // The memory tracker adds up what its threads report once a frame, so the freed history leaves its total later.
+    if(FPlatformTime::Seconds()-Cleared<2) return false;
     Test->TestTrue(TEXT("Cleared session"),R.TrialClean() && R.TrialUsed()==FCaptureBudget::Headroom && StressReads>0);
-    UE_LOG(LogTemp,Display,TEXT("PW_DRAIN cycle=%d used=%lld peak=%lld reads=%d"),Cycle,R.TrialUsed(),R.TrialPeak(),StressReads);
+    UE_LOG(LogTemp,Display,TEXT("PW_DRAIN cycle=%d used=%lld peak=%lld reads=%d tagged=%lld"),
+        Cycle,R.TrialUsed(),R.TrialPeak(),StressReads,StressTagged());
     R.SetMode(EHistory::Full);
+    Cleared=0;
     Active=nullptr;
     return true;
 }

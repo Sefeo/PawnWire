@@ -425,12 +425,19 @@ def compiler_limits(engine):
             banned.append((_version(low), _version(high)))
         minimum, sdk_min, sdk_max = (_version(limits[k]) for k in ("MinimumVisualCppVersion", "MinVersion", "MaxVersion"))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return [], (14, 38, 33130), (10, 0, 22621), (10, 9, 99999), "14.44"
+        return [], (14, 38, 33130), (10, 0, 22621), (10, 9, 99999), "14.44", []
     preferred = limits.get("PreferredVisualCppVersions")
     wanted = ".".join(map(str, minimum))
     if isinstance(preferred, list) and preferred and isinstance(preferred[0], str):
         wanted = preferred[0].split("-")[0]
-    return banned, minimum, sdk_min, sdk_max, wanted
+    ranges = []
+    for span in preferred if isinstance(preferred, list) else []:
+        try:
+            low, high = span.split("-")
+            ranges.append((_version(low), _version(high)))
+        except (AttributeError, ValueError):
+            continue
+    return banned, minimum, sdk_min, sdk_max, wanted, ranges
 
 
 def msvc_exclusion(version, banned, minimum):
@@ -445,14 +452,15 @@ def msvc_exclusion(version, banned, minimum):
 
 
 def find_compiler(engine):
-    banned, minimum, sdk_min, sdk_max, wanted = compiler_limits(engine)
+    banned, minimum, sdk_min, sdk_max, wanted, ranges = compiler_limits(engine)
     msvc, sdk = compiler_versions(), sdk_versions()
     reasons = {v: reason for v in msvc if (reason := msvc_exclusion(v, banned, minimum))}
     good = [v for v in msvc if v not in reasons]
+    preferred = [v for v in good if any(low <= v <= high for low, high in ranges)]
     good_sdk = [v for v in sdk if sdk_min <= v <= sdk_max]
     text = lambda versions: [".".join(map(str, v)) for v in versions]
     rejected = dict(zip(text(reasons), reasons.values()))
-    return {"msvc": text(good), "msvc_rejected": list(rejected), "msvc_exclusions": rejected,
+    return {"msvc": text(good), "msvc_preferred": text(preferred), "msvc_rejected": list(rejected), "msvc_exclusions": rejected,
             "windows_sdk": text(good_sdk),
             "ok": bool(good and good_sdk), "wanted": wanted}
 
@@ -1380,7 +1388,7 @@ def compiler_pin(compiler):
     # Older UBT can prefer a locally installed compiler that PawnWire excludes.
     # Leave a studio SDK and ordinary single-policy installations under UBT control.
     if compiler and compiler.get("msvc_rejected") and compiler["msvc"] and not os.environ.get("UE_SDKS_ROOT"):
-        return max(compiler["msvc"], key=_version)
+        return max(compiler.get("msvc_preferred") or compiler["msvc"], key=_version)
     return None
 
 
@@ -2331,7 +2339,7 @@ def text(answer):
         lines.append(f"The project's {', '.join(kept_build['folders'])} stay, because {kept_build['because']}.")
     if stays := answer.get("recordings"):
         lines.append(f"Recordings and session files stay in {stays['folder']} ({stays['bytes'] / 1e6:.1f} MB). Clips are "
-                     "plain text. Nothing there was deleted.")
+                     "not encrypted. Nothing there was deleted.")
     if (case := answer.get("case")) and status in ("planned", "installed"):
         lines.append(("Its case needs Unreal started with -PawnWire -PawnWireDrive -PawnWireSetup. Open " if case["setup"]
                       else "To run its case, set Tools > PawnWire > Live access to Play and control, open ") +

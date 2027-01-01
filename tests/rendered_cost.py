@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import sys
 
-from cli.clips import load
+from cli.clips import load, read_block
 
 
 def distribution(values):
@@ -30,7 +30,7 @@ def measure(root, hz, minutes, treatment, profile):
         for folder in (directory / "PawnWire/Clips").glob("*"):
             info = load(folder / "manifest.json")
             for block in info["blocks"]:
-                load(folder / block["file"], block["crc"])
+                read_block(folder, block)
             saved.append({k:info[k] for k in ("mode","duration","drops","save")})
         if any(clip["mode"] != ("Manual" if treatment.startswith("Manual") else
                                 "Full" if treatment == "Dense" else treatment) for clip in saved):

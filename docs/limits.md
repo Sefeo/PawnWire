@@ -7,11 +7,11 @@ Read the part for what you want to do before you rely on a result. The words use
 - **Refused:** PawnWire says no.
 - **Never tried:** it may work or not.
 
-The [validation record](validation.md#pawn-and-input-checks-in-12-rc1) covers 1.2 RC1 and earlier tests. Most checks used Epic templates and test projects.
+The [validation record](validation.md) lists what was tested for each version. Most checks used Epic templates and test projects.
 
 ## Your project
 
-**Recorded regression tests (preview).** [Draft and review](cases.md#from-a-recorded-bug-to-a-test) cover separate digital key presses and queryable game facts in one standalone Play. Overlapping keys, axes, missing edges and ambiguous recordings need human review. Exact starting comparisons accept strings, booleans and safe integers. The Bridge samples the selected facts twice, including just before input. It cannot restore saves, reset external systems or prove that undeclared state matches the recording.
+**Recorded regression tests (preview).** [Draft and review](cases.md#from-a-recorded-bug-to-a-test) cover key and button presses, also overlapping ones, and queryable game facts in one standalone Play. Mouse and stick motion and the wheel are not replayed. Missing edges and ambiguous recordings need human review. Exact starting comparisons accept strings, booleans and safe integers. The Bridge samples the selected facts twice, including just before input. It cannot restore saves, reset external systems or prove that undeclared state matches the recording.
 
 **Unattended folders (preview).** Use a disposable, already built Windows editor project and one level. The [suite runner](cases.md#run-a-folder-unattended) runs offscreen with sound and embedded Chromium disabled. Games that need browser widgets, sound output, multiplayer, Lab interventions or visual assertions need separate testing. Keep draft files out of the folder. A worker crash can leave an unfinished receipt. Require the completion file as well as the exit status.
 
@@ -19,7 +19,7 @@ The [validation record](validation.md#pawn-and-input-checks-in-12-rc1) covers 1.
 
 **Visible editor startup.** On the test machine, Unreal reported graphics device loss shortly after Play began in 3 of 11 visible automated starts. Ten later starts at the original timing completed without device loss. The cause is unknown. If the editor crashes, keep its log and check the game state before repeating an action. See [the startup checks](validation.md#pre-freeze-verification-on-27-december-2026).
 
-**1.2 RC1 targets** Win64 Unreal Editor 5.7, 5.8 and 5.9, Play in Editor, a possessed pawn and Enhanced Input. Walking checks need Character Movement. Gamepad tests used simulated input. Physical controllers and hot-plug behavior remain unverified.
+**1.5 RC1 targets** Win64 Unreal Editor 5.7, 5.8 and 5.9, Play in Editor, a possessed pawn and Enhanced Input. Walking checks need Character Movement. Gamepad tests used simulated input. Physical controllers and hot-plug behavior remain unverified.
 
 **Refused:** packaged games. PawnWire's modules are excluded from Shipping builds, and that exclusion was checked at startup and registration, not by playing a packaged game.
 
@@ -111,6 +111,9 @@ See [repeatable checks](cases.md).
 - If your project's own automation test expects a message, PawnWire does not see it either.
 - Error text has drive paths shortened. A network path, or a person's name in a message, is kept.
 - A real fatal error was never run. After a hard crash there is no result to recover.
+- A single-player case cannot go on after a pawn change, such as entering a vehicle or respawning. It ends with `target_changed`. Recordings do follow the new pawn.
+- After a pawn change in a Lab case, PawnWire does not run your project's cleanup code. Cleanup stays blocked, and you need a fresh Play.
+- A Lab case can read at most eight game facts in one frame. A setup that needs more fails.
 
 ## Recording
 
@@ -118,27 +121,37 @@ See [record a bug](recording.md).
 
 **Refused:** packaged games, and recording without Editor Play.
 
-**Single-player pawn recordings** follow possession. A car or custom pawn can supply position, reported velocity, view and mapped action values. Ground state and Character-specific probes still require a walking Character. Missing velocity is unknown. On UE 5.7, a pawn without a standard velocity provider can use an active Mover component's native velocity. The Mover example does not establish navigation or prediction support. Game-specific [adapter reports](adapters.md#record-state-in-clips) require **Full** history or **Record**.
+Rolling history targets 1 to 600 seconds. The 64 MiB recorder budget includes reservations and shared work with pending saves. Total editor memory can be higher. Check the retained duration and track coverage separately. A grouped event crossing a window boundary can be omitted with a gap.
+
+**Single-player pawn recordings** follow possession. A car or custom pawn can supply position, reported velocity, view and mapped action values. Ground state and Character-specific probes still require a walking Character. Missing velocity is unknown. On UE 5.7, a pawn without a standard velocity provider can use an active Mover component's native velocity. The Mover example does not establish navigation or prediction support. Game-specific [adapter reports](adapters.md#record-state-in-clips) depend on the chosen recording detail. In Custom, select project reports and include samples when needed.
 
 The [simultaneous controls](cases.md#simultaneous-controls) command requires drive access and one possessed local pawn. It sends gameplay viewport events. Physical controller discovery, hot-plugging and UI focus navigation are outside this check.
 
 **Never tried, or not finished:**
 
 - Exhaustive checks of privacy and focus, including what is recorded as the console opens and closes, and turning capture off during a recording.
-- A physical keyboard, beyond a few attended checks of the save shortcut.
+- A physical keyboard, beyond a few attended checks of the save shortcut, loss of focus and a password box.
 - Very large floods of spawns or logs, a full drive, and peak memory use.
 - Frame rates above 60: the test computer could not hold 120.
 
 **Know this:**
 
-- A crash or forced exit can leave a recording incomplete, and the unsaved history is lost. Session files can remain after a crash. Clips never expire automatically. The recorder stops writing at the 2 GiB storage quota.
+- A crash or forced exit can leave a recording incomplete, and the unsaved history is lost. Session files can remain after a crash. Clips never expire automatically. At the 2 GiB storage quota a manual recording stops and keeps what fit, and a rolling save is refused.
+- If Unreal exits while Play still runs (Ctrl+C, closing the log console, or code which forces the exit), PawnWire can touch a destroyed object while it shuts down. The editor may then crash on the way out, and a clip still being saved can be lost. End Play first.
+- If the writer falls behind for most of a minute during heavy play, for example on a stalled disk or with several ten-minute saves in a row on a slow PC, unsaved history can be lost.
+- Saving ten busy minutes took 4.3 s on the test PC. Play goes on meanwhile. Unreal waits for the save when you quit.
+- At the recorder's memory limit, which only very busy games reach, the seconds which pass while a save is written can be lost. Older history stays, later clips report the gap, and a tail ends early.
+- A manual recording which fails before its first block still shows REC until you press Stop.
+- At the recorder's memory limit, Save can be refused during a manual recording.
+- At that limit, a clip which starts just after a gap can miss a key which was already held, also when it reports no drops.
+- Detailed rows have their own limit. One 2-second block of history held 499 changed rows of a small report with three fields, so about 250 a second for all reports and players together. Four such reports in all, so two for each of two players, which change every tick reach that at 60 ticks a second. Above it, rows are dropped and the clip gives the number: ten of them at about 25 ticks a second lost about 2%. A report with more or longer fields counts for more.
 - There are no pictures in a clip.
 - A clip saved in a format this version does not read is missing from the **Saved clips** window, without a message. The command line says `clip_format`.
 - The recorder sees keys that reach the game's viewport and the events it watches. Input consumed before that is not seen, and a brief effect can leave no event.
 - A missing row proves nothing. Sampling misses brief changes.
 - Key filtering is best effort. Custom chat or login fields may be missed.
 - One clip from a private test game had missing ticks. The cause was never confirmed.
-- The only whole-frame cost measured is for [Lite history](recording.md#limits). Nothing is claimed for Full.
+- The [cost of recording](../Benchmarks.md#what-does-recording-cost) was measured as an average on one PC in two test scenes: Lite with two players and Full with one. The cost in a busy game, and of **Every-tick state**, was not.
 
 ## Visual checks
 

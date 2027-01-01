@@ -1,7 +1,10 @@
 # Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 import json
+import os
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
@@ -39,6 +42,61 @@ class Suite(unittest.TestCase):
             suite.await_idle(editor, self.args, float("inf"))
         with self.assertRaisesRegex(suite.Refusal, "startup_failed"):
             suite.await_idle(editor, self.args, 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows editor launch")
+    def test_total_timeout_stops_play_and_closes_editor(self):
+        self.assertEqual((self.args.startup_timeout, self.args.total_timeout), (180, 1800))
+        args = pw.parse(["suite", str(self.folder), "--project", str(self.args.project), "--map", self.args.map,
+                         "--output", str(self.output), "--startup-timeout", "90", "--total-timeout", "5"])
+        self.output.mkdir()
+        rows = []
+        cases = suite.discover(pw, args, rows)
+        plugin = args.project.parent / suite.installer.PLUGIN
+        plugin.mkdir(parents=True)
+        manifest = args.project.parent / "PawnWire/Sessions/42.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps(dict(plugin=str(plugin))))
+        clock = Mock(return_value=100)
+        wait = Mock(side_effect=[None, 0])
+        editor = Mock()
+        editor.read.side_effect = [dict(play_package=args.map, idle=False),
+                                   dict(project="WireTest", drive=True, world="w", target="t"),
+                                   dict(idle=False), dict(idle=True), dict(idle=True)]
+
+        def response(pipe, ticket, op, **kwargs):
+            if op == "play":
+                return dict(mine=True)
+            if op == "submit":
+                return dict(status="running", id="batch")
+            if op == "collect":
+                clock.return_value = 105
+                return dict(status="running", id="batch")
+            self.assertEqual(op, "suite_close")
+            manifest.unlink()
+            return dict(status="closing")
+
+        def execute(request, case):
+            case.batch_id = "batch"
+            return pw.managed_receipt(request, dict(id="batch", expected_world=case.world))
+
+        with (patch.dict(os.environ, LOCALAPPDATA=str(args.project.parent)),
+              patch.object(suite.owned, "child", return_value=nullcontext((42, wait))),
+              patch.object(suite.time, "monotonic", clock),
+              patch.object(pw, "select", return_value=(None, "pipe", "ticket")),
+              patch.object(suite.play, "Editor", return_value=editor),
+              patch.object(suite, "await_idle") as idle,
+              patch.object(suite.play, "_start", return_value={"status":"ok"}),
+              patch.object(suite.play, "_stop", return_value={"status":"ok"}) as stop,
+              patch.object(suite, "interrupt_batch") as interrupt,
+              patch.object(pw, "execute", execute), patch.object(pw, "request", response),
+              self.assertRaisesRegex(suite.Refusal, "suite_timeout")):
+            suite.launch(pw, args, cases, "mock")
+        idle.assert_called_once_with(editor, args, 105)
+        stop.assert_called_once()
+        interrupt.assert_called_once()
+        self.assertTrue(args._exited and rows[0]["stopped"])
+        self.assertEqual(rows[0]["reason"], "suite_timeout")
+        self.assertFalse(manifest.exists())
 
     def test_frozen_variants(self):
         control = dict(version=1, variants={"second": {}, "first": {}},
@@ -131,6 +189,72 @@ class Suite(unittest.TestCase):
         for diag in (None, {}, dict(row["diagnostics"], ensure=True), dict(row["diagnostics"], unscoped_error=True)):
             self.assertEqual(suite.verdict(dict(failed, diagnostics=diag))[0], "error")
 
+    def test_expected_errors_reach_guarded_and_ordinary_plans(self):
+        allow = [dict(category="LogGame", contains="missing optional table")]
+        for doc in (case(), dict(version=1, steps=case()["steps"][1:], checks=case()["checks"])):
+            self.save(dict(doc, allow_errors=allow))
+            _, prepared = suite.discover(pw, self.args, [])[0]
+            self.assertEqual(prepared._prepared[1].allow_errors, allow)
+            for bad in [allow * 9, [dict(category="LogGame")], [dict(category="LogGame", contains="short")]]:
+                self.save(dict(doc, allow_errors=bad))
+                with self.assertRaises(suite.Refusal):
+                    suite.discover(pw, self.args, [])
+        diagnostic = dict(ensure=False, unscoped_error=False, script_error="")
+        clean = dict(execution_status="completed", diagnostics=diagnostic, verdict="PASS", clean_pass=True,
+                     status="completed", suite_case=True, modified=False, cleanup=True, checks=[dict(verdict="PASS")])
+        self.assertEqual(suite.verdict(clean)[0], "pass")
+        self.assertEqual(suite.verdict(dict(clean, diagnostics=dict(diagnostic, unscoped_error=True)))[0], "error")
+        diagnostic = dict(diagnostic, script_error="unexpected")
+        self.assertEqual(suite.verdict(dict(execution_status="completed", diagnostics=diagnostic,
+            verdict="FAIL", verdict_reason="script_error", status="assertion_failed", suite_case=True,
+            modified=False, cleanup=True, checks=[dict(verdict="PASS")])), ("failure", "script_error"))
+
+    def test_inconclusive_continues_only_after_confirmed_stop(self):
+        self.output.mkdir()
+        for i in range(3):
+            (self.folder/f"{i}.pw.json").write_text(json.dumps(case()))
+
+        def execute(request, args):
+            args.batch_id = args.world
+            receipt = dict(id=args.world, world=args.world, execution_status="completed", status="completed",
+                           verdict="PASS", clean_pass=True, checks=[dict(verdict="PASS")], cleanup=True,
+                           suite_case=True, modified=False, diagnostics=dict(ensure=False, unscoped_error=False,
+                                                                           script_error=""))
+            if args.world == "w3":
+                receipt["notice"] = "Recorded at 120 fps, replayed at 48. Movement may differ."
+            if args.world == "w1":
+                receipt.update(execution_status="plan_timeout", status="plan_timeout", cleanup=False)
+            elif args.world == "w2":
+                receipt.update(verdict="FAIL", verdict_reason="assertion_failed", status="assertion_failed",
+                               checks=[dict(verdict="FAIL")])
+            args.output.write_bytes(json.dumps(receipt).encode())
+            args._suite_receipt = receipt
+            return receipt
+
+        for died in (False, True):
+            rows = []
+            cases = suite.discover(pw, self.args, rows)
+            editor = Mock()
+            editor.read.side_effect = [reply for i in range(4) for reply in (
+                dict(play_package=self.args.map, idle=False),
+                dict(project="WireTest", drive=True, world=f"w{i}", target=f"t{i}"), dict(idle=False),
+                OSError("editor exited") if died and i == 1 else dict(idle=True))]
+            with patch.object(suite.play, "_start", return_value={"status":"ok"}), \
+                 patch.object(suite.play, "_stop", return_value={"status":"ok"}), patch.object(pw, "execute", execute):
+                if died:
+                    with self.assertRaises(OSError):
+                        suite.execute_cases(editor, lambda *a, **kw: dict(mine=True), pw, self.args, cases)
+                    self.assertEqual([row["reason"] for row in rows[2:]], ["blocked", "blocked"])
+                else:
+                    suite.execute_cases(editor, lambda *a, **kw: dict(mine=True), pw, self.args, cases)
+                    self.assertEqual([row["outcome"] for row in rows], ["pass", "error", "failure", "pass"])
+                    self.assertEqual(rows[1]["reason"], "plan_timeout")
+                    self.assertEqual([row.get("notice", "")[:8] for row in rows], ["", "", "", "Recorded"])
+                    self.assertEqual(suite.publish(self.output, rows, "", True), 2)
+                    cases = ET.parse(self.output/"junit.xml").getroot()
+                    self.assertEqual([case.findtext("system-out", "")[:8] for case in cases],
+                                     ["", "", "", "Recorded"])
+
     def test_missing_or_wrong_world_never_sends_case(self):
         self.output.mkdir()
         for cause in ("wrong_package", "uncertain_owner", "no_world", "lost_drive"):
@@ -217,3 +341,28 @@ class Suite(unittest.TestCase):
             editor.read.return_value = dict(receipt, **bad)
             with self.assertRaises(suite.Refusal):
                 suite.interrupt_batch(editor, pw, case, {})
+
+        # An inputs row has no viewport fields. It confirms its release with a count for each control.
+        schedule = SimpleNamespace(cmd="inputs", controls=[dict(key="W", start=0, ticks=5)])
+        case._prepared = (None, None, SimpleNamespace(commands=[schedule]), None, None)
+        control = dict(key="W", sent=1, observed=1, release_attempts=1, releases_observed=1)
+        row = dict(id="id", world="world", step=1, press_tick=10, release_tick=15, cleanup=True, controls=[control])
+        def read(changed, **top):
+            editor.reset_mock()
+            done = dict(receipt, first_input=dict(step=1, tick=10, cmd="inputs"),
+                        rows=[dict(row, **changed)], **top)
+            editor.read.side_effect = lambda op, **kw: (
+                dict(world="world", target="player", tick=16) if op == "describe" else done)
+            result = {}
+            suite.interrupt_batch(editor, pw, case, result)
+            return result
+        self.assertTrue(read({})["cleanup"])
+        lost = dict(controls=[dict(control, releases_observed=0)])
+        stopped = dict(cleanup=False, release_tick=12)
+        for changed, top, reason in (
+                (lost, {}, "unconfirmed_release"), (dict(lost, cleanup=False), dict(cleanup=False), "unconfirmed_cleanup"),
+                (stopped, dict(cleanup=False), "inputs_release_unprocessed"),
+                (dict(release_tick=12), {}, "unconfirmed_release")):
+            with self.subTest(changed=changed), self.assertRaises(suite.Refusal) as refused:
+                read(changed, **top)
+            self.assertEqual(refused.exception.args[0], reason)

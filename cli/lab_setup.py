@@ -85,6 +85,8 @@ def validate_body(commands):
         if (step.cmd == "key" and step.key and step.key.lower() != "escape" and not step.modifiers
                 and not step.scroll and step.hold_s is None and not step.observe and not step.target):
             continue
+        if step.cmd == "inputs" and not step.target:
+            continue
         if step.cmd == "adapter":
             info = getattr(step, "scenario", None)
             if info is None and not step.fields and not step.peer:
@@ -93,7 +95,7 @@ def validate_body(commands):
                     and not set(info) - {"name", "mode", "args", "bind"}):
                 step.scenario = info
                 continue
-        raise ValueError("Lab cases support ticks-based keys, waits and zero-argument fact reads or binds")
+        raise ValueError("Lab cases support ticks-based keys and inputs, waits and zero-argument fact reads or binds")
 
 
 def signature(text):
@@ -145,6 +147,51 @@ def fact_matches(step, row):
         return False
 
 
+def schedule_matches(controls, evidence):
+    """Buttons send once per press. Axes sample every tick and release between runs."""
+    expected = {}
+    ends = {}
+    for item in sorted(controls, key=lambda c: c["start"]):
+        name = item["key"].casefold()
+        samples, releases = expected.get(name, (0, 0))
+        axis = "value" in item
+        samples += item["ticks"] if axis else 1
+        if not axis or ends.get(name) != item["start"]:
+            releases += 1
+        expected[name] = samples, releases
+        ends[name] = item["start"] + item["ticks"]
+    if not isinstance(evidence, list) or len(evidence) != len(expected):
+        return False
+    for row in evidence:
+        if not isinstance(row, dict) or not isinstance(row.get("key"), str):
+            return False
+        counts = expected.pop(row["key"].casefold(), None)
+        if not counts:
+            return False
+        for key, count in zip(("sent", "observed", "release_attempts", "releases_observed"),
+                              (counts[0], counts[0], counts[1], counts[1])):
+            if type(row.get(key)) is not int or row[key] != count:
+                return False
+    return not expected
+
+
+def releases_reached(evidence):
+    """Every press and release which was sent reached the viewport. It does not say that the player processed them."""
+    counts = ("sent", "observed", "release_attempts", "releases_observed")
+    return (isinstance(evidence, list) and bool(evidence)
+            and all(isinstance(row, dict) and all(type(row.get(k)) is int for k in counts)
+                    and row["sent"] == row["observed"] and row["release_attempts"] == row["releases_observed"]
+                    and bool(row["sent"]) == bool(row["release_attempts"]) for row in evidence))
+
+
+def delivered_inputs(step, row):
+    """A whole schedule ran: every interval was sent and released over the scheduled ticks, and cleanup confirmed."""
+    down, up = row.get("press_tick"), row.get("release_tick")
+    span = max(c["start"] + c["ticks"] for c in step.controls) - min(c["start"] for c in step.controls)
+    return (row.get("cleanup") is True and type(down) is int and type(up) is int and up - down == span
+            and schedule_matches(step.controls, row.get("controls")))
+
+
 def evidence_gap(result, state, commands, run_id):
     """Disposal has no source step. It must follow input and precede observed absence."""
     control = commands[0].cmd not in ("guard", "setup")
@@ -173,7 +220,8 @@ def evidence_gap(result, state, commands, run_id):
     for i, (row, step) in enumerate(zip(rows, commands), 1):
         if (row.get("cmd") != step.cmd or row.get("skipped") or type(row.get("step")) is not int
                 or row["step"] != i
-                or row.get("status") != {"wait": "completed", "key": "delivered"}.get(step.cmd, "ok")):
+                or row.get("status") != {"wait": "completed", "key": "delivered",
+                                         "inputs": "delivered"}.get(step.cmd, "ok")):
             return missing
         if guarded and step.cmd == "guard" and (row.get("quality") != "observed" or row.get("source") != "guard"):
             return missing
@@ -197,6 +245,12 @@ def evidence_gap(result, state, commands, run_id):
             if guarded and up - down != step.ticks:
                 return missing
             first = first or dict(step=i, tick=down, cmd="key")
+            last = row["tick"]
+        if step.cmd == "inputs":
+            down, up = row.get("press_tick"), row.get("release_tick")
+            if row.get("id") != run_id or not delivered_inputs(step, row) or not last <= down <= up <= row["tick"]:
+                return missing
+            first = first or dict(step=i, tick=down, cmd="inputs")
             last = row["tick"]
         if (row.get("modified") or row.get("setup")) and result.get("modified") is not True:
             return missing

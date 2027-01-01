@@ -72,6 +72,17 @@ class ManagedCase(unittest.TestCase):
                 self.assertEqual(result.get(field), saved.get(field))
         return saved
 
+    def test_managed_input_duration(self):
+        self.state["capabilities"]["inputs"] = True
+        self.doc["steps"][1] = "inputs --ticks 5 --button W@2+3"
+        self.case.write_text(json.dumps(self.doc))
+        self.rows[1].update(cmd="inputs", cleanup=True, scheduled_tick=1,
+                            controls=[dict(key="W", sent=1, observed=1, release_attempts=1, releases_observed=1)])
+        self.result["first_input"]["cmd"] = "inputs"
+        self.check_run("PASS")
+        self.rows[1]["release_tick"] = self.rows[1]["press_tick"]
+        self.check_run("INCONCLUSIVE")
+
     def test_submit_once_paged_and_failed_assertion(self):
         del self.result["rows"]
         self.result.update(row_count=3)

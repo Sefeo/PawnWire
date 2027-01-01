@@ -315,6 +315,25 @@ def evaluate(result, checks, bindings):
     return outcomes
 
 
+def rate_notice(recorded, rows):
+    """A case replays ticks, so a different frame rate changes how long each control is held."""
+    best = None
+    for row in rows:
+        ends = [row.get(k) for k in ("press_tick", "release_tick", "press_sim_s", "release_sim_s")]
+        if row.get("cmd") != "inputs" or any(type(v) not in (int, float) for v in ends):
+            continue
+        ticks, seconds = ends[1] - ends[0], ends[3] - ends[2]
+        # A few frames say nothing about the rate. Take the longest schedule.
+        if ticks >= 10 and seconds > 0 and (not best or ticks > best[0]):
+            best = ticks, seconds
+    if not recorded or not best:
+        return None
+    rate = best[0] / best[1]
+    if max(rate, recorded) / min(rate, recorded) <= 1.25:
+        return None
+    return f"Recorded at {recorded:.0f} fps, replayed at {rate:.0f}. Movement may differ."
+
+
 def distance_to_path(points, anchor, dims=3):
     """Continuous closest approach along measured straight segments only."""
     best = math.inf
@@ -433,6 +452,10 @@ def expand(doc, variant_name):
     if not isinstance(doc["steps"], list):
         raise ValueError("expected a list of case steps")
     allowed_errors(doc)
+    recorded = doc.get("recorded_fps")
+    if "recorded_fps" in doc and not (type(recorded) in (int, float) and 1 <= recorded <= 1000):
+        raise ValueError("recorded_fps is the frame rate of the recording, a number from 1 to 1000. "
+                         "Remove it to run the case without the comparison")
     if "motion_index" in doc and (type(doc["motion_index"]) is not int or doc["motion_index"] < 0):
         raise ValueError("invalid motion index")
     spec = doc.get("trajectory", {})
@@ -608,6 +631,9 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
         if args.frames and result["status"]=="completed" and not result.get("sheet"):
             result["status"]="sheet_unavailable"
         result.update(variant=args.variant, map=state["map"],project=state["project"])
+        # A notice only. Many cases do not depend on distance, so the verdict stays.
+        if notice := rate_notice(doc.get("recorded_fps"), result.get("rows", [])):
+            result["notice"] = notice
         bindings={}
         if managed and type(result.get("step")) is int and 1 < result["step"] <= len(compiled.commands):
             result["case_step"] = compiled.source_steps[result["step"] - 2]
@@ -717,7 +743,7 @@ def run(call, args, parse, compile_plan, run_plan, metrics):
                 sheet=result.get("sheet"),sheet_error=result.get("sheet_error"),
                 step=result.get("step"),setup=result.get("setup"),client=result["client"],
                 **{k:result[k] for k in ("reason","execution_status","verdict","verdict_reason","first_failure",
-                   "clean_pass","modified","diagnostics","cleanup","world","id",*BATCH_EVIDENCE,*lab_setup.EVIDENCE,"truncated") if k in result})
+                   "clean_pass","modified","diagnostics","cleanup","world","id","notice",*BATCH_EVIDENCE,*lab_setup.EVIDENCE,"truncated") if k in result})
 
 
 def ascii_plot(views, labels):

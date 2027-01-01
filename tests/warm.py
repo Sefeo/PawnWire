@@ -347,7 +347,8 @@ def main():
         name, _, only = module.partition(":")
         # Keep each disruptive Lab selector's evidence when a single invocation
         # spans several fresh Play sessions.
-        stem = name + "-" + only if name == "lab_setup_live" and only.isalpha() else name
+        stem = (name + "-" + only if name in ("lab_setup_live", "goal_capture_live", "bug_live", "guard_live")
+                and re.fullmatch("[a-z_]+", only) else name)
         log, begin, error, old = folder / (stem + ".log"), time.monotonic(), None, world(pid)
         with log.open("w", encoding="utf8") as out, redirect_stdout(out), redirect_stderr(out):
             try:

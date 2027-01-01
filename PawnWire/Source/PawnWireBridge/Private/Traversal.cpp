@@ -1,5 +1,6 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #include "Traversal.h"
+#include "InputSchedule.h"
 #include "StatePath.h"
 #include "NavigationSystem.h"
 #include "NavigationPath.h"
@@ -311,9 +312,7 @@ FString FTraversal::Prepare(const FObject& Q, const FLiveReads& Reads, const FCa
     {
         if (Name.IsEmpty() || Name.Len()>64) return TEXT("invalid_key");
         Key = FKey(FName(*Name,FNAME_Find));
-        if (!Key.IsValid() || Key.IsAnalog() || Key.IsGamepadKey() || Key.IsModifierKey() ||
-            Key==EKeys::Escape || Key==EKeys::Tilde || Key==EKeys::AnyKey ||
-            (Key.ToString().StartsWith(TEXT("F")) && Key.ToString().Mid(1).IsNumeric())) return TEXT("unsupported_key");
+        if (!PlainButton(Key)) return TEXT("unsupported_key");
         return {};
     };
     if (Q->HasField(TEXT("modifiers")))

@@ -143,6 +143,26 @@ class Cases(unittest.TestCase):
             result = self.execute(steps, checks=[["start.x", "==", 1]])
             self.assertEqual(result["verdict"], verdict, result)
 
+    def test_a_replay_at_another_rate_says_so(self):
+        steps = ["inputs --ticks 290 --button W@0+288", "bind start game.fact"]
+        self.state["capabilities"]["inputs"] = True
+        for label, sim, recorded, notice in (
+                ("slow", 6.0, 120, "Recorded at 120 fps, replayed at 48. Movement may differ."),
+                ("same", 2.4, 120, None), ("close", 2.9, 120, None), ("unrecorded", 6.0, None, None),
+                ("unmeasured", None, 120, None)):
+            self.receipt = self.case.with_name(label + ".json")
+            row = dict(step=1, cmd="inputs", status="delivered", cleanup=True, press_tick=10, release_tick=298)
+            if sim:
+                row.update(press_sim_s=1.0, release_sim_s=1.0 + sim)
+            self.extra = dict(inherited_modified=False, after_input=False,
+                              first_input=dict(step=1, tick=10, cmd="inputs"),
+                              rows=[row, dict(step=2, cmd="bind", fields=dict(x=1))])
+            extra = dict(recorded_fps=recorded) if recorded else {}
+            with self.subTest(label):
+                result = self.execute(steps, checks=[["start.x", "==", 1]], **extra)
+                self.assertEqual((result["verdict"], result.get("notice")), ("PASS", notice))
+                self.assertEqual(json.loads(self.receipt.read_text()).get("notice"), notice)
+
     def test_case_pins_player_before_submit(self):
         multiplayer = Path(__file__).resolve().parents[1] / "docs/examples/replica-motion.pw.json"
         with self.assertRaisesRegex(ValueError, "version 1"):

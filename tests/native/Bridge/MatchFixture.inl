@@ -186,6 +186,8 @@ TSharedPtr<FJsonObject> PawnWireMatchProbe(UWorld* Server,UWorld* Seat,UWorld* B
         Match.PriorityContext=High;
         return Done(true);
     }
+    if(Command==TEXT("shadow") || Command==TEXT("drop") || Command==TEXT("restore"))
+        return Done(MappingTrial(PC,Command));
     // "extra" binds a new action, as a weapon does. "remap" adds a key to the named action.
     if(Command==TEXT("extra") || Command==TEXT("remap"))
     {

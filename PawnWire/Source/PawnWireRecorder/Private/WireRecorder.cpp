@@ -3,10 +3,12 @@
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
 #include "Components/BoxComponent.h"
+#include "Editor.h"
 #endif
 #include "Interfaces/IPluginManager.h"
 #if PW_TEST_HOST
 #include "TestBlocker.h"
+#include "InputKeyEventArgs.h"
 #include "RenderTimer.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
@@ -40,13 +42,7 @@ void UCaptureListener::Hit(AActor* Self, AActor* Other, FVector, const FHitResul
     if (!IsInGameThread()) return;
     if (!Owner) return;
     if (Self == Owner->Player.Get()) { Owner->Contact(Other,Info); return; }
-    if (++Owner->FrameBudget > 20) { Owner->Drop(TEXT("actors")); return; }
-    auto E = Owner->Make(TEXT("actors"),TEXT("hit"),TEXT("callback"));
-    E.Detail = MakeShared<FJsonObject>();
-    E.Detail->SetStringField(TEXT("object"),GetNameSafe(Self));
-    E.Detail->SetStringField(TEXT("other"),GetNameSafe(Other));
-    FSample::Vector(E.Detail,TEXT("impact"),Info.ImpactPoint);
-    Owner->Add(MoveTemp(E));
+
 }
 void UCaptureListener::StartMontage(UAnimMontage* Montage)
 {
@@ -86,12 +82,15 @@ void UCaptureListener::DeactivateFX(UActorComponent* Component)
 
 namespace PawnWire
 {
-static constexpr int32 DetailBytes = 6144;
 static constexpr int32 DetailBudget = 1800*1024;
+// Contacts and their snapshots may take this many of a block's rows, and four fifths of its detail budget.
+static constexpr int32 IncidentRowLimit = 240;
+static constexpr int32 IncidentByteLimit = DetailBudget*4/5;
 static constexpr int32 MiB = 1024*1024;
 static double Clock() { return FPlatformTime::Seconds(); }
 static FString ModeName(EHistory Mode)
 {
+    if (Mode==EHistory::Custom) return TEXT("Custom");
     return Mode == EHistory::Full ? TEXT("Full") : Mode == EHistory::Lite ? TEXT("Lite") : TEXT("Manual");
 }
 
@@ -107,32 +106,58 @@ FObservation FRecorder::Make(FName Track, FName Kind, FName Source) const
     return Row;
 }
 
-void FRecorder::Drop(FName Track, int32 Count, FName Reason)
+void FRecorder::Drop(FName Track, int32 Count, FName Reason, ECaptureView View)
 {
-    if (Count <= 0 || !Current) return;
-    Drops += Count;
-    LastLoss = Clock();
-    Current->Lost.FindOrAdd(Track) += Count;
-    Current->LossWindows.FindOrAdd(Track).Include(Reason, LastLoss, LastLoss);
+    if (Count<=0 || !Current || !Retains(Track)) return;
+    const double At=SaveCutoff ? SaveCutoff : Clock();
+    if (FullProbes && View!=ECaptureView::Rolling)
+    {
+        if (!Current->ManualLoss) Current->ManualLoss=MakeUnique<FTrackLosses>();
+        Current->ManualLoss->Record(Track,Reason,At,Count);
+    }
+    if (View==ECaptureView::Manual) return;
+    Drops+=Count;
+    LastLoss=At;
+    Current->Record(Track,Reason,At,Count);
 }
 
 int32 FRecorder::Add(FObservation E)
 {
     if (!Current || !Enabled()) return INDEX_NONE;
-    // Reserve capacity for markers and diagnostics even in a debris storm.
-    const bool Critical = E.Track == TEXT("markers") || E.Track == TEXT("diagnostics");
-    // Process log rows have three short strings. Retain the conservative estimate for arbitrary objects.
-    const int32 Extra = !E.Detail ? 0 : E.Source==TEXT("process_log") ?
-        1024 + 2*(Field(E.Detail,TEXT("category")).Len()+Field(E.Detail,TEXT("message")).Len()) : DetailBytes;
-    if (Current->Rows.Num() >= (Critical ? 4096 : 3968) || Current->Bytes + Extra > (Critical ? 2*MiB : DetailBudget))
+    if (Mode==EHistory::Custom && E.Track==TEXT("adapters") && E.Kind==TEXT("probe") && !Detailed(E.Track)) return INDEX_NONE;
+    if (E.Kind==TEXT("name_conflict") && (E.Track==TEXT("actions") || E.Track==TEXT("peer_input")))
     {
-        Drop(E.Track, 1, Current->Rows.Num() >= (Critical ? 4096 : 3968) ? TEXT("block_rows") : TEXT("block_bytes"));
+        if (Retains(E.Track))
+        {
+            (E.Track==TEXT("actions") ? Current->ActionsConflict : Current->PeerConflict).Observe(E.Action,E.Time);
+            LastConflictName=E.Action;
+            LastActionConflict=E.Time;
+        }
         return INDEX_NONE;
     }
-    Current->Bytes += Extra;
-    if (!E.Seq) E.Seq = ++Sequence;
+    // Bridge consumes callbacks independently of recorder eligibility or pressure.
     if (OnEvidence && (E.Track==TEXT("contacts") || E.Track==TEXT("anim") || E.Track==TEXT("fx")))
+    {
+        if (!E.Seq) E.Seq=++Sequence;
         OnEvidence(E);
+    }
+    return StoreObservation(MoveTemp(E));
+}
+
+int32 FRecorder::StoreObservation(FObservation E)
+{
+    if (!Retains(E.Track)) return INDEX_NONE;
+    // Reserve capacity for markers and diagnostics even in a debris storm.
+    const bool Critical = E.Track == TEXT("markers") || E.Track == TEXT("diagnostics");
+    // A detailed row counts its real size, nested objects included.
+    const int64 Extra=FChunk::DetailCost(E.Detail)+E.ReplicaGuid.GetAllocatedSize();
+    if (Current->Rows.Num() >= (Critical ? 4096 : 3968) || Current->Bytes + Extra > (Critical ? 2*MiB : DetailBudget))
+    {
+        Drop(E.Track,1,Current->Rows.Num()>=(Critical ? 4096 : 3968) ? TEXT("block_rows") : TEXT("block_bytes"),E.View);
+        return INDEX_NONE;
+    }
+    Current->Bytes += int32(Extra);
+    if (!E.Seq) E.Seq = ++Sequence;
     return Current->Rows.Add(MoveTemp(E));
 }
 
@@ -146,51 +171,104 @@ void FRecorder::Signal(FName Name, FName Source, FName Action, int64 FrameNumber
     Add(MoveTemp(E));
 }
 
+// The window's time is the only limit here. Memory is limited where a block is admitted.
 void FRecorder::Evict(double Now)
 {
-    int64 Mem = 0;
-    for (const auto& B : History) Mem += B->Cost();
-    while (History.Num() && (History[0]->End <= Now - 30 || Mem > (World.IsValid() && World->GetNetMode()!=NM_Standalone ? 36 : 60) * MiB))
+    while (History.Num() && History[0]->End < Now - HistorySeconds)
     {
-        Mem -= History[0]->Cost();
-        Begin = History[0]->End;
+        Begin = FMath::Max(Begin,History[0]->End);
         History.RemoveAt(0,1,EAllowShrinking::No);
     }
 }
 
-void FRecorder::Seal(double Now)
+// Lowers the charge of blocks which the writer has packed. Only the game thread lends and takes back credit.
+void FRecorder::Settle()
 {
+    for (int32 I=Packing.Num()-1; I>=0; --I)
+        if (const int64 Bytes=Packing[I]->Settled.load())
+        {
+            Packing[I]->Charge.Shrink(Bytes);
+            Packing.RemoveAtSwap(I,1,EAllowShrinking::No);
+        }
+}
+
+void FRecorder::Seal(double Now,double CutClock)
+{
+    const double Started=Clock();
+    Settle();
     bSealRejected = false;
-    if (Current && (Current->Rows.Num() || Current->Lost.Num()))
+    // What a block which gives way loses, for the next block to report.
+    struct FGap { int32 Count=0; double From=DBL_MAX; };
+    TMap<FName,FGap> Carried;
+    if (Network && World.IsValid() && World->GetNetMode()!=NM_Standalone)
+        if (auto Net=Network()) LastNetwork=Net;
+    if (Current && (Current->Rows.Num() || Current->Lost.Num() || Current->ManualLoss ||
+                    Current->ActionsConflict.Count || Current->PeerConflict.Count))
     {
         Current->End = Now;
+        if (FullProbes && Current->Lost.Num() && !Current->ManualLoss) Current->ManualLoss=MakeUnique<FTrackLosses>();
+        Current->DropsThrough=Drops;
         Current->Charge.Pool = Writer.Budget;
-        while (!Current->Charge.Grow(Current->Cost()))
+        // Finish the loss records while the block is still this thread's.
+        Current->CompactLedger();
+        if (Current->ManualLoss) Current->ManualLoss->CompactLedger();
+        const int64 Resident=Current->RawBound();
+        const int64 IndexBytes=Mode==EHistory::Off ? 0 : Current->IndexCost();
+        while (!Current->Charge.Grow(Resident+IndexBytes))
         {
-            if (History.IsEmpty())
+            // A block which a pending save or the writer still holds would free nothing, so the new one gives way.
+            if (History.IsEmpty() || !History[0].IsUnique())
             {
-                // All remaining blocks are pinned. Never publish a truncated
-                // manual clip or a rolling save with its marker missing.
+                // A manual recording keeps what it already wrote. A save which is taking its tail has its
+                // marker, so it ends the tail at the last block which fit.
                 bSealRejected = true;
                 if (Manual) Writer.FailCapacity(Manual);
-                for (const auto& C : Saving) Writer.FailCapacity(C);
-                Drops += Current->Rows.Num();
-                LastLoss = Begin = Now;
-                Message=TEXT("Capture budget full. Wait for pending saves.");
+                for (const auto& C : Saving) C->TailEnd = FMath::Min(C->TailEnd,Current->Start);
+                auto Lose=[&](FName Track,int32 Count) {
+                    auto& Gap=Carried.FindOrAdd(Track);
+                    Gap.Count+=Count;
+                    // A loss carried into this block began before it.
+                    const FLossWindow* Earlier=Current->LossWindows.Find(Track);
+                    Gap.From=FMath::Min(Gap.From,Earlier ? FMath::Min(Earlier->First,Current->Start) : Current->Start);
+                };
+                for (const auto& Pair:Current->Lost) Lose(Pair.Key,Pair.Value);
+                // Rows which only a manual recording has are no loss of history.
+                for (const auto& Row:Current->Rows)
+                    if (Row.View!=ECaptureView::Manual) { Lose(Row.Track,1); ++Drops; }
+                LastLoss = Now;
+                if (History.IsEmpty()) { Begin = Now; Carried.Reset(); }
+                RefuseSave(TEXT("Capture budget full. Wait for pending saves."));
                 break;
             }
-            Begin = History[0]->End;
+            Begin = FMath::Max(Begin,History[0]->End);
+            PressureFloor=Begin;
+            Pressure=Pending ? TEXT("Pending saves") : TEXT("Memory cap");
             History.RemoveAt(0,1,EAllowShrinking::No);
         }
         if (!bSealRejected)
         {
-            if (Mode != EHistory::Off) History.Add(Current);
+            if (Mode != EHistory::Off)
+            {
+                // Split the already admitted charge without releasing its reservation.
+                Current->IndexCredit=MakeShared<FCaptureCharge>();
+                Current->IndexCredit->Pool=Writer.Budget;
+                Current->Charge.Bytes-=IndexBytes;
+                Current->IndexCredit->Bytes=IndexBytes;
+            }
             if (Manual) Writer.Write(Manual, Current, Now);
-            for (const auto& C : Saving) Writer.Write(C, Current, FMath::Min(Now,C->Mark+C->Tail));
+            for (const auto& C : Saving) Writer.Write(C, Current, FMath::Min3(Now,C->Mark+C->Tail,C->TailEnd));
+            if (Mode != EHistory::Off)
+            {
+                // From here the rows belong to the writer's pipe.
+                History.Add(Current);
+                Packing.Add(Current);
+                Writer.Pack(Current);
+            }
         }
     }
     ++ReportBlock; // Never extend a row after its chunk is sealed.
     Probes.TravelRows=0;
+    if (FullProbes) FullProbes->TravelRows=0;
     RecentContacts.Reset();
     LastSample = 0;
     Current.Reset();
@@ -200,33 +278,51 @@ void FRecorder::Seal(double Now)
         Current->Possession=Possession;
         Current->NoBody=!CapturedBody.IsValid();
         Current->Generic=CapturedBody.IsValid() && !Player.IsValid();
-        Current->Rows.Reserve(512);
+        Current->Rows.Reserve(Mode==EHistory::Custom && !Detailed(TEXT("motion")) && !TickReports ? 32 : 512);
         Current->Start = Now;
-        Current->Held = Held;
+        for (const auto& Pair:Carried)
+            Current->RecordSpan(Pair.Key,TEXT("recording_limit"),Pair.Value.From,Now,Pair.Value.Count);
+        for (const auto& Action:Held)
+            if (!Action.Value.IsNearlyZero()) Current->Held.Add(Action.Key,Action.Value);
         Current->Keys = Probes.Held;
         for (const auto& Axis:Probes.Previous)
             if (Axis.Value!=0) Current->Pad.Add(Axis.Key,Axis.Value);
     }
-    Evict(Now);
+    Evict(CutClock ? CutClock : Now);
+    // Keep room for one more seal without discarding pinned saves. A block which something else still
+    // holds would free nothing yet.
+    while (!CutClock && !Pending && History.Num() && History[0].IsUnique() &&
+        Writer.Budget->Used.load()>FCaptureBudget::Limit-4*MiB)
+    {
+        PressureFloor=Begin=FMath::Max(Begin,History[0]->End);
+        Pressure=TEXT("Memory cap");
+        History.RemoveAt(0,1,EAllowShrinking::No);
+    }
+    SealUs+=(Clock()-Started)*1e6;
 }
 
 void FRecorder::Clear()
 {
     Current.Reset();
     History.Reset();
+    Packing.Reset();
     TagSamples.Reset();
     ReportSeats.Reset();
     Held.Reset();
     RecentContacts.Reset();
     Blocker.Reset();
+    PressureFloor=0; Pressure.Reset(); LastNetwork.Reset(); CachedSamples=-1;
     Begin = Ended = LastSample = LastBind = 0;
+    LastActionConflict=0;
     Peak = Samples = Drops = LastLoss = 0;
+    SealUs = 0;
 }
 
 void FRecorder::Hooks(bool Enable)
 {
     if (bHooks == Enable) return;
     bHooks = Enable;
+    DiagnosticsEnabled=Enable && Retains(TEXT("diagnostics"));
     if (Enable)
     {
         Listener.Reset(NewObject<UCaptureListener>());
@@ -248,7 +344,7 @@ void FRecorder::Hooks(bool Enable)
 #else
         FCoreDelegates::OnEnsureFailed.RemoveAll(this);
 #endif
-        Probes.Flush(*this,TEXT("end"));
+        FlushProbes(TEXT("end"));
         Unbind();
         Listener->Owner = nullptr;
         Listener.Reset();
@@ -289,7 +385,7 @@ void FRecorder::EnterBody(UWorld* W,const FString& Id,APawn* Body,int64 FrameNum
     if ((!Possession && W->GetNetMode()==NM_Standalone) || CapturedBody.Get()!=Body ||
         CapturedBody.IsStale() || Player.Get()!=Walker || Player.IsStale())
     {
-        Probes.Flush(*this,TEXT("possession"));
+        FlushProbes(TEXT("possession"));
         Seal(Clock());
         Bind(Walker);
         CapturedBody=Body;
@@ -307,10 +403,17 @@ void FRecorder::EnterBody(UWorld* W,const FString& Id,APawn* Body,int64 FrameNum
         Probes.Held.Reset();
         Probes.Previous.Reset();
         Probes.Axes.Reset();
+        if (FullProbes) FullProbes->Axes.Reset();
         if (bKeys) Add(Make(TEXT("keys"),TEXT("reset"),TEXT("mapping")));
         Add(Make(TEXT("actions"),TEXT("reset"),TEXT("mapping")));
     }
     if (!Body && Possession) InputFocus(PrivateInput());
+}
+
+// A note only. Keys stay held, and ObserveActions ends the actions which are gone.
+void FRecorder::Remapped()
+{
+    if (Possession) Add(Make(TEXT("actions"),TEXT("mapping_changed"),TEXT("mapping")));
 }
 
 void FRecorder::Leave()
@@ -327,9 +430,36 @@ void FRecorder::Leave()
     World.Reset();
 }
 
+bool FRecorder::Retains(FName Track) const
+{
+    if (!Enabled()) return false;
+    if (Mode!=EHistory::Custom || Track==TEXT("markers") || Track==TEXT("keys")) return true;
+    const FString* Choice=Profile.Values.Find(Track);
+    if (!Choice || *Choice==TEXT("off")) return false;
+    if (Track==TEXT("visuals") && World.IsValid() && World->GetNetMode()!=NM_Standalone) return false;
+    return true;
+}
+
+bool FRecorder::Detailed(FName Track) const
+{
+    if (Mode!=EHistory::Custom) return FullCapture();
+    const auto* V=Profile.Values.Find(Track);
+    return V && (*V==TEXT("detailed") || *V==TEXT("follow") || *V==TEXT("samples") ||
+        *V==TEXT("tick") || *V==TEXT("overlaps") || (Track==TEXT("visuals") && *V==TEXT("on")));
+}
+
+void FRecorder::ApplyProfile(const FHistoryProfile& New)
+{
+    if (Locked() || !New.Valid() ||
+        (Mode==EHistory::Custom && Profile.Values.OrderIndependentCompareEqual(New.Values))) return;
+    if (Mode==EHistory::Custom) SetMode(EHistory::Off);
+    Profile=New;
+    SetMode(EHistory::Custom);
+}
+
 void FRecorder::SetMode(EHistory New)
 {
-    if (Manual || New == Mode) return;
+    if (Locked() || New == Mode) return;
     ReportActive=false;
     if (Current && World.IsValid())
     {
@@ -338,7 +468,10 @@ void FRecorder::SetMode(EHistory New)
     }
     Clear();
     Mode = New;
-    Message.Reset();
+    ++InputEpoch;
+    ++CaptureEpoch;
+    DiagnosticsEnabled=false;
+    ResetReportSession();
 }
 
 TSharedPtr<FClip> FRecorder::NewClip(double Start)
@@ -359,6 +492,23 @@ TSharedPtr<FClip> FRecorder::NewClip(double Start)
     C->Map = Map;
     C->World = Generation;
     if(Network) C->Network=Network();
+    if (!C->Network && Ended) C->Network=LastNetwork;
+    if (Mode==EHistory::Custom)
+    {
+        // Keep multiplayer identity without retaining disabled peer settings.
+        if (C->Network && !Retains(TEXT("peers"))) C->Network=MakeShared<FJsonObject>();
+        C->Policy=MakeShared<FJsonObject>();
+        for (const auto& O:HistoryOptions)
+        {
+            FString Value=Profile.Values.FindChecked(O.Track);
+            const FName Track(O.Track);
+            if (Value!=TEXT("off") && (C->Network ? Track==TEXT("visuals") :
+                (Track==TEXT("peers") || Track==TEXT("peer_input")))) Value=TEXT("unavailable");
+            C->Policy->SetStringField(O.Track,Value);
+        }
+        C->Policy->SetStringField(TEXT("markers"),TEXT("on"));
+        C->Policy->SetStringField(TEXT("keys"),bKeys ? TEXT("on") : TEXT("off"));
+    }
     C->Start = Start;
     C->InitialLoss = Drops;
     ++Pending;
@@ -377,8 +527,8 @@ void FRecorder::Complete(TSharedPtr<FClip> C, double End)
 void FRecorder::Close(double Now)
 {
     Seal(Now);
-    if (Manual) { Complete(Manual,Now); Manual.Reset(); }
-    for (auto& C : Saving) Complete(C,FMath::Min(Now,C->Mark+C->Tail));
+    if (Manual) { Complete(Manual,Now); StopFullView(); Manual.Reset(); }
+    for (auto& C : Saving) Complete(C,FMath::Min3(Now,C->Mark+C->Tail,C->TailEnd));
     Saving.Reset();
 }
 
@@ -401,7 +551,8 @@ void FRecorder::Toggle()
     if (!InPlay()) return;
     if (Manual)
     {
-        Probes.Flush(*this,TEXT("record_stop"));
+        if (FullProbes) FullProbes->Flush(*this,TEXT("record_stop"));
+        else Probes.Flush(*this,TEXT("record_stop"));
         Manual->Press = Clock();
         Manual->MarkerSeq = Mark(TEXT("stop"));
         Snapshot(Blocker.Get(), TEXT("stop"),Manual->MarkerSeq);
@@ -411,20 +562,25 @@ void FRecorder::Toggle()
         const double Now = Clock();
         Seal(Now);
         Complete(Manual,Now);
+        StopFullView();
         Manual.Reset();
         if (Mode == EHistory::Off) Clear();
     }
     else if (Pending < 4)
     {
-        if (Current) { Probes.Flush(*this,TEXT("boundary")); Seal(Clock()); }
+        if (Current)
+        {
+            if (Mode!=EHistory::Lite) Probes.Flush(*this,TEXT("boundary"));
+            Seal(Clock());
+        }
         Manual = NewClip(Clock());
         Manual->Mode = TEXT("Manual");
-        Manual->Detail = TEXT("Full");
+        Manual->Detail = Mode==EHistory::Custom ? TEXT("Custom") : TEXT("Full");
         ++CaptureEpoch;
         TagSamples.Reset();
         ReportSeats.Reset();
-        // Never carry a pre-record position into the first movement interval.
-        for (auto& T:Probes.Travel) T.Time=-1;
+        // Lite keeps its own continuous intervals. Its manual observer starts fresh.
+        if (Mode!=EHistory::Lite) for (auto& T:Probes.Travel) T.Time=-1;
         if (!Current)
         {
             Writer.BeginSession();
@@ -432,64 +588,215 @@ void FRecorder::Toggle()
             Seal(Begin);
             Hooks(true);
         }
-        Probes.Baseline = 0;
-        Probes.Visuals.Reset();
+        if (Mode==EHistory::Lite) StartFullView();
+        else { Probes.Baseline=0; Probes.Visuals.Reset(); }
         Mark(TEXT("record"));
     }
+}
+
+// The writer cannot go on with the manual recording. End it as Stop does, without the stop marker.
+void FRecorder::EndManual()
+{
+    Complete(Manual,Clock());
+    StopFullView();
+    Manual.Reset();
+    if (Mode == EHistory::Off) { Hooks(false); Clear(); }
+}
+
+void FRecorder::RefuseSave(const FString& Reason)
+{
+    Refusals=Refusal==Reason ? Refusals+1 : 1;
+    Refusal=Reason;
+    Failure=Message=Refusals==1 ? Reason : FString::Printf(TEXT("%s (%d)"),*Reason,Refusals);
+    ++AlertRevision;
+}
+
+void FRecorder::Warn(const FString& Warning)
+{
+    Refusal.Reset();
+    Refusals=0;
+    if (Alerts.Num()==8)
+    {
+        Alerts.RemoveAt(0,1,EAllowShrinking::No);
+        ++OlderAlerts;
+    }
+    Alerts.Add(Warning);
+    Failure=Message=Warning;
+    ++AlertRevision;
+}
+
+void FRecorder::DismissWarning()
+{
+    if (Refusals) { Refusal.Reset(); Refusals=0; }
+    else if (!Alerts.IsEmpty()) Alerts.Pop(EAllowShrinking::No);
+    Failure=Alerts.IsEmpty() ? FString() : Alerts.Last();
+    if (Alerts.IsEmpty()) OlderAlerts=0;
 }
 
 void FRecorder::Save()
 {
     PW_SPAN(SavePrep);
     PW_RECORDER_MEMORY();
-    if (!CanSave()) return;
+    if (!CanSave())
+    {
+        if (Pending>=4) RefuseSave(TEXT("Four saves pending. Wait for a receipt before saving again."));
+        return;
+    }
+    Settle();
+    if (Pending)
+    {
+        int64 Need=4*MiB;
+        for (const auto& B:History)
+            if (B->IndexCredit && !B->IndexCredit.IsUnique()) Need+=B->IndexCredit->Bytes;
+        if (Need>FCaptureBudget::Limit-Writer.Budget->Used.load())
+        {
+            RefuseSave(TEXT("Capture budget busy. Wait for pending saves."));
+            return;
+        }
+    }
     const double Press = Ended ? Ended : Clock();
     int64 Marker = 0;
     if (InPlay())
     {
+        // A rejected save snapshot belongs to the same window as its marker.
+        TGuardValue<double> Cutoff(SaveCutoff,Press);
         Drain();
-        Probes.Flush(*this,TEXT("save"));
+        const int32 First=Current->Rows.Num();
+        FlushProbes(TEXT("save"));
         Marker = Mark(TEXT("save"));
         if (!Marker)
         {
-            Message=TEXT("Clip not saved. Marker capacity exhausted.");
+            RefuseSave(TEXT("Clip not saved. Marker capacity exhausted."));
             return;
         }
         Snapshot(Blocker.Get(),TEXT("save"),Marker);
         Snapshot(Player.Get(),TEXT("save"),Marker);
+        for (int32 I=First; I<Current->Rows.Num(); ++I) Current->Rows[I].Time=Press;
     }
     const double Now = Ended ? Ended : Clock();
-    Seal(Now);
+    Seal(Now,Press);
     if (bSealRejected || History.IsEmpty()) { LastId.Reset(); return; }
-    auto C = NewClip(FMath::Max(Begin,Press-30));
+    auto C = NewClip(FMath::Max(Begin,Press-HistorySeconds));
+    C->RequestedSeconds=HistorySeconds;
+    C->HistoryReason=Reason();
     C->Press = Press;
     C->MarkerSeq = Marker;
     C->Mark = Press;
     C->Tail = bTail && !Ended ? 3 : 0;
-    if (!Writer.WriteHistory(C,History,Now))
+    if (!Writer.WriteHistory(C,History,FMath::Min(Now,Press+C->Tail)))
     {
         --Pending;
         LastId.Reset();
-        Message=TEXT("Clip not saved. Save queue full. Wait for pending saves and try again.");
+        RefuseSave(TEXT("Clip not saved. Capture budget busy. Wait for pending saves."));
         return;
     }
     if (C->Tail) Saving.Add(C);
-    else Complete(C,Now);
+    else Complete(C,Press);
 }
 
-FString FRecorder::Summary() const
+void FRecorder::SetSeconds(int32 Value)
+{
+    if (Locked() || Value<1 || Value>600 || Value==HistorySeconds) return;
+    const double Now=Ended ? Ended : Clock();
+    if (Begin) Begin=FMath::Max(Begin,Now-FMath::Min(HistorySeconds,Value));
+    HistorySeconds=Value;
+    if (Begin) Evict(Now);
+}
+
+double FRecorder::Kept() const
+{
+    return Begin ? FMath::Clamp((Ended ? Ended : Clock())-Begin,0.,double(HistorySeconds)) : 0;
+}
+
+FString FRecorder::Reason() const
+{
+    if (!Begin) return TEXT("Waiting for Play");
+    if (Kept()>=HistorySeconds) return {};
+    if (PressureFloor && PressureFloor>=Begin) return Pressure;
+    return Ended ? TEXT("Play ended") : TEXT("Filling");
+}
+
+// AtMost is set when the window's start divides a slot of added-up losses, which then counts whole.
+int64 FRecorder::WindowDrops(bool* AtMost) const
+{
+    const double Start=FMath::Max(Begin,(Ended ? Ended : Clock())-HistorySeconds);
+    int64 Count=0;
+    auto AddBlock=[&](const FChunk& B){
+        if (B.Start>=Start && !B.Lost.IsEmpty())
+        {
+            for (const auto& Pair:B.Lost) Count+=Pair.Value;
+            return;
+        }
+        B.VisitLosses(Start,DBL_MAX,[&](FName,int32 N,FName,double,double,bool Bound){
+            Count+=N;
+            if (Bound && AtMost) *AtMost=true;
+        });
+    };
+    // Only the oldest surviving seal and the open block can straddle the cut.
+    int32 Low=0, High=History.Num();
+    while (Low<High)
+    {
+        const int32 Mid=Low+(High-Low)/2;
+        if (History[Mid]->End<Start) Low=Mid+1;
+        else High=Mid;
+    }
+    if (Low<History.Num())
+    {
+        Count=History.Last()->DropsThrough-History[Low]->DropsThrough;
+        AddBlock(*History[Low]);
+    }
+    if (Current) AddBlock(*Current);
+    return Count;
+}
+
+FString FRecorder::Statistics(bool Detailed,FString* CompactLine) const
+{
+    const int32 N=int32(FMath::Min<int64>(Samples,256));
+    double Total=0;
+    for (int32 I=0;I<N;++I) Total+=Cost[I];
+    FString Result=FString::Printf(TEXT("Budget %.1f / 64 MiB | Sampling "),BudgetMiB());
+    const FString Mean=N ? FString::Printf(TEXT("%.3f ms"),Total/N/1000) : FString(TEXT("--"));
+    Result+=Mean;
+    if (CompactLine) *CompactLine=FString::Printf(TEXT("%d/%ds  %.1f MiB  %s"),
+        int32(Kept()),Seconds(),BudgetMiB(),*Mean);
+    if (Detailed)
+    {
+        if (N)
+        {
+            if (CachedSamples!=Samples)
+            {
+                TArray<double> Times;
+                Times.Append(Cost,N);
+                Times.Sort();
+                CachedP95=Times[(N-1)*95/100]/1000;
+                CachedSamples=Samples;
+            }
+            Result+=FString::Printf(TEXT(" | p95 %.3f ms (%d samples)"),CachedP95,N);
+        }
+        Result+=TEXT("\nIncludes 20 MiB reserved. History in RAM only. No crash recovery.");
+        const int64 Bytes=Writer.StorageBytes();
+        Result+=Bytes<0 ? FString(TEXT("\nClip storage unchecked / 2 GiB")) :
+            FString::Printf(TEXT("\nClip storage at last save %.1f MiB / 2 GiB"),double(Bytes)/MiB);
+        Result+=TEXT(" | Last saved  ");
+        Result+=LastSuccess.IsEmpty() ? TEXT("None this session") : LastSuccess;
+        if (!Failure.IsEmpty()) Result+=TEXT("\n")+Failure;
+    }
+    return Result;
+}
+
+FString FRecorder::Summary(int64 Lost,bool AtMost) const
 {
     if (!Enabled()) return Pending ? TEXT("Off | saving") : TEXT("Off");
-    int64 Bytes = Writer.Queued();
-    for (const auto& B : History) Bytes += B->Bytes + B->Rows.GetAllocatedSize();
-    if (Current) Bytes += Current->Bytes + Current->Rows.GetAllocatedSize();
-    const double Seconds = Begin ? FMath::Clamp((Ended ? Ended : Clock()) - FMath::Max(Begin,LastLoss),0.,30.) : 0;
-    double Total = 0;
-    const int32 N = int32(FMath::Min<int64>(Samples,256));
-    for (int I=0; I<N; ++I) Total += Cost[I];
-    return FString::Printf(TEXT("%s%s %.1fs | %.1f MiB | %.3f ms | %lld drops%s"),
-        Manual ? TEXT("REC ") : TEXT(""), *ModeName(FullCapture() ? EHistory::Full : Mode), Manual ? Clock()-Manual->Start : Seconds,
-        double(Bytes)/MiB, N ? Total/N/1000 : 0, Drops, Pending > int32(Manual.IsValid()) ? TEXT(" saving") : TEXT(""));
+    FString Result=Manual ? FString::Printf(TEXT("REC %.1fs | "),Clock()-Manual->Start) : FString();
+    if (Mode!=EHistory::Off)
+        Result+=FString::Printf(TEXT("%s %.1f / %d s kept  %s"),*ModeName(Mode),Kept(),HistorySeconds,*Reason());
+    Result+=FString::Printf(TEXT(" | %s%lld drops"),AtMost ? TEXT("at most ") : TEXT(""),Lost);
+    if (LastActionConflict && LastActionConflict>=FMath::Max(Begin,(Ended ? Ended : Clock())-HistorySeconds))
+        Result+=TEXT(" | Duplicate action names skipped: ")+LastConflictName.ToString().Left(64);
+    if (Ended) Result+=FString::Printf(TEXT(" | Save within %.0f s"),FMath::Max(0.,60.-(Clock()-Ended)));
+    if (!Saving.IsEmpty()) Result+=TEXT(" | Capturing tail");
+    else if (Pending>int32(Manual.IsValid())) Result+=TEXT(" | saving");
+    return Result;
 }
 
 void FRecorder::RemoveClips(const TSet<FString>& Ids)
@@ -505,26 +812,43 @@ void FRecorder::Update()
     TArray<FString> Done;
     if (Writer.ReceiveRemoved(Done))
     {
+        ++LibraryRevision;
         Library.RemoveAll([&](const FReceipt& Item){return Done.Contains(Item.Id);});
         Message = FString::Printf(TEXT("Removed %d of %d clips"),Done.Num(),Removing.Num());
         if (Done.Num()!=Removing.Num()) Message += TEXT(". Some files could not be removed.");
         Removing.Reset();
     }
+    if (Manual && Manual->Stopped.load()!=EClipStop::None) EndManual();
     FReceipt R;
     while (Writer.Receive(R))
     {
         --Pending;
+        if (R.Error.IsEmpty() && !R.EndedEarly.IsEmpty())
+            Warn(R.Id+TEXT("  Recording stopped early: ")+R.EndedEarly+TEXT(". The clip keeps what fit."));
+        if (R.Error.IsEmpty()) LastSuccess=FText::AsDateTime(R.SavedUtc,TEXT("HH:mm:ss")).ToString();
+        else
+        {
+            FString Hint;
+            if (R.Error==TEXT("quota")) Hint=TEXT("  Free clip storage and retry.");
+            else if (R.Error==TEXT("capture_budget") || R.Error==TEXT("metadata_budget"))
+                Hint=TEXT("  Wait for pending saves or shorten the window.");
+            else if (R.Error==TEXT("index_limit")) Hint=TEXT("  Shorten the recording.");
+            else if (R.Error.Contains(TEXT("write_failed"))) Hint=TEXT("  Check free space and permissions.");
+            Warn(R.Id+TEXT("  ")+R.Error+Hint);
+        }
         Message = R.Error.IsEmpty() ? TEXT("Saved ") + FText::AsDateTime(R.SavedUtc,TEXT("HH:mm:ss")).ToString() + TEXT("  ") + R.Id : R.Error;
         if (R.Error.IsEmpty())
         {
             Library.RemoveAll([&](const FReceipt& Item){return Item.Id == R.Id;});
+            ++LibraryRevision;
             Library.Insert(R,0);
         }
     }
+    Settle();
     const double Now = Clock();
     if (Ended && Now-Ended > 60) Clear();
     if (!Current || Ended) return;
-    FrameBudget = 0;
+    ManualFrameBudget=FrameBudget = 0;
     Drain();
     if (World.IsValid() && World->IsPaused() != bPaused)
     {
@@ -539,7 +863,7 @@ void FRecorder::Update()
         if (Now >= C->Mark+C->Tail)
         {
             Seal(Now);
-            Complete(C,C->Mark+C->Tail);
+            Complete(C,FMath::Min(C->Mark+C->Tail,C->TailEnd));
             Saving.RemoveAt(I);
         }
     }
@@ -554,6 +878,7 @@ void FRecorder::Shutdown()
 
 void FRecorder::Unbind()
 {
+    if (FullProbes) { FullProbes->Stop(*this); FullProbes->Manual=true; }
     Probes.Stop(*this);
     if (Player.IsValid()) Player->OnActorHit.RemoveAll(Listener.Get());
     if (Anim.IsValid())
@@ -582,6 +907,8 @@ void FRecorder::Bind(ACharacter* Pawn)
     if (!Pawn) return;
     Player = Pawn;
     Probes.Start(*this);
+    if (FullProbes) FullProbes->Start(*this);
+    // A live Bridge goal can start after binding.
     Pawn->OnActorHit.AddUniqueDynamic(Listener.Get(), &UCaptureListener::Hit);
     Snapshot(Pawn, TEXT("possession"));
     LastBind = 0;
@@ -607,6 +934,7 @@ static bool SameValue(const TSharedPtr<FJsonValue>& A,const TSharedPtr<FJsonValu
         const double X=A->AsNumber(), Y=B->AsNumber();
         return FMemory::Memcmp(&X,&Y,sizeof(double))==0;
     }
+    if (A->Type==EJson::String) return A->AsString().Equals(B->AsString(),ESearchCase::CaseSensitive);
     return FJsonValue::CompareEqual(*A,*B);
 }
 
@@ -617,7 +945,7 @@ static bool SameFields(const FData& A,const FData& B)
     auto It=B->Values.CreateConstIterator();
     for (const auto& Pair:A->Values)
     {
-        if (It.Key()!=Pair.Key || !SameValue(It.Value(),Pair.Value)) return false;
+        if (!FStringView(*It.Key()).Equals(FStringView(*Pair.Key),ESearchCase::CaseSensitive) || !SameValue(It.Value(),Pair.Value)) return false;
         ++It;
     }
     return true;
@@ -635,7 +963,7 @@ void FRecorder::EveryTick(bool Enable)
 {
     TickReports=Enable;
     ResetReportSession();
-    if (!Enable) { SparseNames.Reset(); SparseSeats.Reset(); }
+    // Keep the seat and source selection until the editor exits.
 }
 
 void FRecorder::SelectReport(const FString& Key,bool Seat,bool Enable)
@@ -649,7 +977,7 @@ void FRecorder::SelectReport(const FString& Key,bool Seat,bool Enable)
 FString FRecorder::ReportLabel() const
 {
     if (!TickReports) return {};
-    if (!FullCapture() || !InPlay() || CaptureReports().IsEmpty() || (!ReportActive && !ReportGap)) return TEXT(" [Tick: armed]");
+    if (!Detailed(TEXT("adapters")) || !InPlay() || CaptureReports().IsEmpty() || (!ReportActive && !ReportGap)) return TEXT(" [Tick: armed]");
     return ReportGap ? TEXT(" [Tick: gaps]") : TEXT(" [Tick: active]");
 }
 
@@ -657,7 +985,7 @@ void FRecorder::ObserveReports(APawn& Pawn,const FString& Id,const FString& Seat
 {
     PW_SPAN(Reports);
     const auto& Sources=CaptureReports();
-    if (!Current || Ended || !FullCapture() || Sources.IsEmpty()) return;
+    if (!Current || Ended || !Detailed(TEXT("adapters")) || Sources.IsEmpty()) return;
     if (Blocked)
     {
         ReportSeats.Remove(Seat);
@@ -748,7 +1076,7 @@ void FRecorder::SampleReport(const FCaptureReport& Source,const FResolvedReport&
     if (!FJsonSerializer::Serialize(Data.ToSharedRef(),TJsonWriterFactory<>::Create(&ReportScratch)) ||
         FTCHARToUTF8(*ReportScratch).Length()>4096)
     {
-        Drop(TEXT("adapters"));
+        Drop(TEXT("adapters"),1,TEXT("track_limit"),FullProbes ? ECaptureView::Manual : ECaptureView::Both);
         ReportGap|=Dense;
         State.Samples.Remove(Source.Name);
         return;
@@ -760,6 +1088,7 @@ void FRecorder::SampleReport(const FCaptureReport& Source,const FResolvedReport&
     Data->SetStringField(TEXT("peer"),Seat);
     Data->SetStringField(TEXT("world"),State.WorldId);
     auto E=Make(TEXT("adapters"),TEXT("snapshot"),TEXT("adapter"));
+    if (FullProbes) E.View=ECaptureView::Manual;
     E.Tick=TickNumber;
     E.Sim=W->GetTimeSeconds();
     E.Detail=MoveTemp(Data);
@@ -779,7 +1108,7 @@ void FRecorder::SampleReport(const FCaptureReport& Source,const FResolvedReport&
 // Peer sampling requires explicit opt-in. Never poll arbitrary adapter queries.
 void FRecorder::SampleLocalFacts(APawn& Pawn,const FString& Id,const FString& Seat,int64 TickNumber)
 {
-    if (!FullCapture() || FAdapters::Capabilities().IsEmpty()) return;
+    if (!Detailed(TEXT("adapters")) || FAdapters::Capabilities().IsEmpty()) return;
     for (const auto& Pair:FAdapters::Capabilities())
     {
         const auto& C=Pair.Value;
@@ -787,6 +1116,7 @@ void FRecorder::SampleLocalFacts(APawn& Pawn,const FString& Id,const FString& Se
             (Seat==TEXT("standalone") || C.bMultiplayer);
         if ((!Poll && C.CaptureTags.IsEmpty()) || C.CaptureTags.Num()>7 || FAdapters::ResolveCapability(C.Name)!=&C) continue;
         auto E=Make(TEXT("adapters"),TEXT("fact"),TEXT("adapter"));
+        if (FullProbes) E.View=ECaptureView::Manual;
         auto& Prev=TagSamples.FindOrAdd(Seat+TEXT("/")+C.Name);
         int32 Bits=0;
         for (const auto& Tag:C.CaptureTags) Bits=(Bits<<1) | int32(Pawn.ActorHasTag(Tag.Value));
@@ -801,7 +1131,7 @@ void FRecorder::SampleLocalFacts(APawn& Pawn,const FString& Id,const FString& Se
                 !FJsonSerializer::Serialize(Result.ToSharedRef(),TJsonWriterFactory<>::Create(&Value)) ||
                 FTCHARToUTF8(*Value).Length()>1024)
             {
-                Drop(TEXT("adapters"));
+                Drop(TEXT("adapters"),1,TEXT("track_limit"),FullProbes ? ECaptureView::Manual : ECaptureView::Both);
                 continue;
             }
             if (!Baseline && Prev.Value==Value) continue;
@@ -844,13 +1174,15 @@ void FRecorder::BodyFrame(APawn& Body,APlayerController* PC,const FCatalog& Cata
     const double Now = Clock();
     Tick = FrameNumber;
     Probes.Sample(*this,PC,Now);
-    if (FullCapture() && !CaptureReports().IsEmpty())
+    if (FullProbes) FullProbes->Sample(*this,PC,Now);
+    if (Detailed(TEXT("adapters")) && !CaptureReports().IsEmpty())
         ObserveReports(Body,Generation,TEXT("standalone"),Tick,Probes.bPrivate);
     SampleLocalFacts(Body,Generation,TEXT("standalone"),Tick);
     if (Pawn && Now - LastBind > .25)
     {
         LastBind = Now;
         Probes.Components(*this);
+        if (FullProbes) FullProbes->Components(*this);
         auto* Instance = Pawn->GetMesh() ? Pawn->GetMesh()->GetAnimInstance() : nullptr;
         if (Instance != Anim.Get())
         {
@@ -869,30 +1201,11 @@ void FRecorder::BodyFrame(APawn& Body,APlayerController* PC,const FCatalog& Cata
             }
         }
         Systems.RemoveAll([](const auto& S){ return !S.IsValid(); });
-        TInlineComponentArray<UFXSystemComponent*> Components;
-        Pawn->GetComponents(Components);
-        for (const auto& T : Probes.Actors)
-        {
-            if (!T.Actor.IsValid()) continue;
-            TInlineComponentArray<UFXSystemComponent*> Extra;
-            T.Actor->GetComponents(Extra);
-            Components.Append(Extra);
-        }
-        TArray<UFXSystemComponent*> WorldFX;
-        Probes.Presentation(*this,WorldFX);
-        Components.Append(WorldFX);
-        for (auto* FX : Components)
-        {
-            if (Systems.Num() == 16) break;
-            if (!FX || Systems.Contains(FX)) continue;
-            Systems.Add(FX);
-            CompletionHook(FX,Listener.Get(),true);
-            FX->OnComponentActivated.AddUniqueDynamic(Listener.Get(),&UCaptureListener::ActivateFX);
-            FX->OnComponentDeactivated.AddUniqueDynamic(Listener.Get(),&UCaptureListener::DeactivateFX);
-            Effect(FX,FX->IsActive() ? TEXT("already_active") : TEXT("bound"));
-        }
+        ScanEffects(Probes,Pawn);
+        if (FullProbes) ScanEffects(*FullProbes,Pawn);
     }
-    if (PC->PlayerInput!=Catalog.Owner.Get() && (Catalog.Owner.IsValid() || !Held.IsEmpty()))
+    if (!Retains(TEXT("actions"))) Held.Reset();
+    else if (PC->PlayerInput!=Catalog.Owner.Get() && (Catalog.Owner.IsValid() || !Held.IsEmpty()))
     {
         Held.Reset();
         Add(Make(TEXT("actions"),TEXT("reset"),TEXT("owner_changed")));
@@ -900,60 +1213,33 @@ void FRecorder::BodyFrame(APawn& Body,APlayerController* PC,const FCatalog& Cata
     }
     else if (!Probes.bPrivate && Catalog.Owner.IsValid())
     {
-        const auto& Duplicates=Catalog.AmbiguousNames;
-        const bool Lost=!Held.IsEmpty() && Catalog.Actions.ContainsByPredicate([&](const FBinding& B){
-            return B.Asset.IsValid() && !Held.FindRef(B.Asset->GetFName()).IsNearlyZero() &&
-                !Catalog.Owner->FindActionInstanceData(B.Asset.Get());
-        });
-        if (Lost)
-        {
-            Held.Reset();
-            Add(Make(TEXT("actions"),TEXT("reset"),TEXT("instance_lost")));
-            Drop(TEXT("actions"));
-        }
-        if (!Duplicates.IsEmpty()) Drop(TEXT("actions"));
-        for (const auto& B : Catalog.Actions)
-        {
-            if (!B.Asset.IsValid()) continue;
-            const FName Name = B.Asset->GetFName();
-            if (Duplicates.Contains(Name) || !Catalog.Owner->FindActionInstanceData(B.Asset.Get())) continue;
-            const FVector Value = Catalog.Owner->GetActionValue(B.Asset.Get()).Get<FVector>();
-            if (Held.FindRef(Name).Equals(Value, .0001)) continue;
-            if (Held.Num() >= 64 && !Held.Contains(Name)) { Drop(TEXT("actions")); continue; }
-            if (Held.FindRef(Name).IsNearlyZero() != Value.IsNearlyZero() && B.Type == EInputActionValueType::Boolean)
-                Probes.bEdge = true;
-            Held.Add(Name, Value);
-            auto E = Make(TEXT("actions"),TEXT("value"),TEXT("tick_end"));
-            E.Action = Name;
-            E.Position = Value;
-            Add(MoveTemp(E));
-        }
+        ObserveActions(Catalog);
     }
     FVector Eye;
     FRotator Rotation;
     PC->GetPlayerViewPoint(Eye, Rotation);
     const FVector Pos = Body.GetActorLocation(), Look = Rotation.Vector();
-    if (FullCapture() || !LastSample || Now - LastSample >= .2 || !Pos.Equals(LastPos,.5) || !Look.Equals(LastLook,.002))
+    const bool Sampled=!LastSample || Now-LastSample>=.2 || !Pos.Equals(LastPos,.5) || !Look.Equals(LastLook,.002);
+    if (Retains(TEXT("motion")) && (Detailed(TEXT("motion")) || Sampled))
     {
         auto E = Make(TEXT("motion"), TEXT("sample"), TEXT("tick_end"));
-        E.Position = LastPos = Pos;
-        E.Look = LastLook = Look;
+        E.Position=Pos;
+        E.Look=Look;
+        if (FullProbes && !Sampled) E.View=ECaptureView::Manual;
+        else { LastPos=Pos; LastLook=Look; LastSample=Now; }
         E.Eye = Eye;
         E.Fov = PC->PlayerCameraManager ? PC->PlayerCameraManager->GetFOVAngle() : 0;
         E.HasVelocity=ReadPawnVelocity(Body,E.Velocity);
         E.HasGround=Pawn!=nullptr;
         if (Pawn) E.Grounded = Pawn->GetCharacterMovement()->IsMovingOnGround();
         Add(MoveTemp(E));
-        LastSample = Now;
     }
-    const double Time = (Clock()-Now)*1e6;
-    Peak = FMath::Max(Peak,Time);
-    Cost[Samples++ % 256] = Time;
+    Sample((Clock()-Now)*1e6);
 }
 
 void FRecorder::Snapshot(UObject* O, FName Reason, int64 Related)
 {
-    if (!IsValid(O)) return;
+    if (!Retains(TEXT("objects")) || !IsValid(O)) return;
     auto E = Make(TEXT("objects"), Reason, TEXT("game_thread"));
     auto D = E.Detail = InspectObject(O);
     if (Related) D->SetNumberField(TEXT("related"), Related);
@@ -962,11 +1248,72 @@ void FRecorder::Snapshot(UObject* O, FName Reason, int64 Related)
     if (C && C->GetOwner()) Snapshot(C->GetOwner(), Reason, Related);
 }
 
+void FRecorder::ObserveActions(const FCatalog& Catalog)
+{
+    const auto& Duplicates=Catalog.AmbiguousNames;
+    // A held action which the mappings no longer have, or whose name is now shared, ends by name.
+    for (auto It=Held.CreateIterator(); It; ++It)
+    {
+        const FName Name=It->Key;
+        if (!Duplicates.Contains(Name) && Catalog.Actions.ContainsByPredicate([Name](const FBinding& B){
+            return B.Asset.IsValid() && B.Asset->GetFName()==Name; })) continue;
+        if (!It->Value.IsNearlyZero())
+        {
+            auto Gone=Make(TEXT("actions"),TEXT("reset"),TEXT("mapping"));
+            Gone.Action=Name;
+            Add(MoveTemp(Gone));
+        }
+        It.RemoveCurrent();
+    }
+    if (!Duplicates.IsEmpty())
+    {
+        for (FName Name:Duplicates)
+        {
+            auto Conflict=Make(TEXT("actions"),TEXT("name_conflict"),TEXT("mapping"));
+            Conflict.Action=Name;
+            Add(MoveTemp(Conflict));
+        }
+    }
+    const bool Lost=!Held.IsEmpty() && Catalog.Actions.ContainsByPredicate([&](const FBinding& B){
+        return B.Asset.IsValid() && !Held.FindRef(B.Asset->GetFName()).IsNearlyZero() &&
+            !Catalog.Owner->FindActionInstanceData(B.Asset.Get());
+    });
+    if (Lost)
+    {
+        Held.Reset();
+        Add(Make(TEXT("actions"),TEXT("reset"),TEXT("instance_lost")));
+        Drop(TEXT("actions"));
+    }
+    for (const auto& B : Catalog.Actions)
+    {
+        if (!B.Asset.IsValid()) continue;
+        const FName Name = B.Asset->GetFName();
+        if (Duplicates.Contains(Name) || !Catalog.Owner->FindActionInstanceData(B.Asset.Get())) continue;
+        const FVector Value = Catalog.Owner->GetActionValue(B.Asset.Get()).Get<FVector>();
+        if (Held.FindRef(Name).Equals(Value, .0001)) continue;
+        if (Held.Num() >= 64 && !Held.Contains(Name)) { Drop(TEXT("actions")); continue; }
+        if (Held.FindRef(Name).IsNearlyZero() != Value.IsNearlyZero() && B.Type == EInputActionValueType::Boolean)
+        {
+            Probes.bEdge=true;
+            if (FullProbes) FullProbes->bEdge=true;
+        }
+        Held.Add(Name, Value);
+        auto E = Make(TEXT("actions"),TEXT("value"),TEXT("tick_end"));
+        E.Action = Name;
+        E.Position = Value;
+        Add(MoveTemp(E));
+    }
+}
+
 void FRecorder::Contact(AActor* Other, const FHitResult& Hit)
+{
+    ContactAt(Other,Hit,Clock());
+}
+
+void FRecorder::ContactAt(AActor* Other, const FHitResult& Hit,double Now)
 {
     auto* Part = Hit.GetComponent();
     if (!Current || !Part || !Other || !Hit.bBlockingHit) return;
-    const double Now = Clock();
     // Keep the most recent contact per surface, including individual mesh instances.
     // The cache contains only indices in the current unsealed chunk.
     auto* Recent = RecentContacts.FindByPredicate([&](const FRecentContact& Entry){
@@ -974,6 +1321,17 @@ void FRecorder::Contact(AActor* Other, const FHitResult& Hit)
     });
     AActor* Owner = Part->GetOwner();
     FData ComponentState, OwnerState;
+    const bool Inspect=Retains(TEXT("objects")) && Retains(TEXT("contacts"));
+    int64 LiveSeq=0;
+    if (OnEvidence)
+    {
+        auto Live=Make(TEXT("contacts"),TEXT("block"),TEXT("actor_hit"));
+        Live.Detail=Identity(Part);
+        Live.Detail->SetStringField(TEXT("owner"),Other->GetName().Left(128));
+        Live.Seq=LiveSeq=++Sequence;
+        OnEvidence(Live);
+    }
+    if (!Retains(TEXT("contacts"))) return;
     if (Recent && Now - Current->Rows[Recent->Index].Last < .08)
     {
         const int32 Index = Recent->Index;
@@ -983,8 +1341,8 @@ void FRecorder::Contact(AActor* Other, const FHitResult& Hit)
             State->SetNumberField(TEXT("related"), Prev.Seq);
             return FJsonValueObject(State) == FJsonValueObject(Current->Rows[Index + Offset].Detail);
         };
-        if (Owner && Current->Rows.IsValidIndex(Index+2) &&
-            Same(Part, 1, ComponentState) && Same(Owner, 2, OwnerState))
+        if (!Inspect || (Owner && Current->Rows.IsValidIndex(Index+2) &&
+            Same(Part, 1, ComponentState) && Same(Owner, 2, OwnerState)))
         {
             ++Prev.Count;
             Prev.Last = Now;
@@ -994,15 +1352,15 @@ void FRecorder::Contact(AActor* Other, const FHitResult& Hit)
     }
     if (++FrameBudget > 6) { Drop(TEXT("contacts"), 1, TEXT("frame_limit")); return; }
 
-    // Admit the contact and both linked snapshots together. Allow at most
-    // 80% of the detail budget for incidents, even with moving surfaces.
-    const int32 Needed = Owner ? 3 : 2;
-    if ((Current->IncidentRows + Needed)*DetailBytes > DetailBudget*4/5)
+    // Admit the contact and both linked snapshots together, and keep incidents to their share of the block
+    // even with moving surfaces.
+    const int32 Needed = Inspect ? (Owner ? 3 : 2) : 1;
+    if (Current->IncidentRows + Needed > IncidentRowLimit)
     {
         Drop(TEXT("contacts"), 1, TEXT("incident_limit"));
         return;
     }
-    if (Current->Bytes + Needed*DetailBytes > DetailBudget || Current->Rows.Num()+Needed > 3968)
+    if (Current->Bytes >= DetailBudget || Current->Rows.Num()+Needed > 3968)
     {
         Drop(TEXT("contacts"), 1, Current->Rows.Num()+Needed > 3968 ? TEXT("block_rows") : TEXT("block_bytes"));
         return;
@@ -1013,20 +1371,40 @@ void FRecorder::Contact(AActor* Other, const FHitResult& Hit)
     E.Detail->SetStringField(TEXT("owner"), Other->GetName().Left(128));
     if (Hit.Item != INDEX_NONE) E.Detail->SetNumberField(TEXT("item"), Hit.Item);
     FSample::Vector(E.Detail,TEXT("normal"), Hit.ImpactNormal);
-    E.Last = E.Time;
-    const int32 Index = Add(MoveTemp(E));
+    E.Last = E.Time = Now;
+    E.Seq=LiveSeq ? LiveSeq : ++Sequence;
+    int64 Required=FChunk::DetailCost(E.Detail);
+    if (Inspect)
+    {
+        if (!ComponentState) ComponentState=InspectObject(Part);
+        if (Owner && !OwnerState) OwnerState=InspectObject(Owner);
+        for (const auto& State:{ComponentState,OwnerState}) if (State)
+        {
+            State->SetNumberField(TEXT("related"),E.Seq);
+            Required+=FChunk::DetailCost(State);
+        }
+    }
+    if (Current->IncidentBytes+Required > IncidentByteLimit)
+    {
+        Drop(TEXT("contacts"), 1, TEXT("incident_limit"));
+        return;
+    }
+    if (Current->Bytes+Required > DetailBudget)
+    {
+        Drop(TEXT("contacts"),1,TEXT("block_bytes"));
+        return;
+    }
+    const int32 Index = StoreObservation(MoveTemp(E));
     if (Index == INDEX_NONE) return;
-    const int64 Related = Current->Rows[Index].Seq;
-    auto Incident = [&](UObject* Object, FData State){
+    Current->IncidentBytes += int32(Required);
+    for (const auto& State:{ComponentState,OwnerState}) if (State)
+    {
         auto Row = Make(TEXT("objects"), TEXT("incident"), TEXT("game_thread"));
-        Row.Detail = State ? State : InspectObject(Object);
-        Row.Detail->SetNumberField(TEXT("related"), Related);
+        Row.Detail=State;
         Add(MoveTemp(Row));
-    };
-    Incident(Part, ComponentState);
-    if (Owner) Incident(Owner, OwnerState);
+    }
     Current->IncidentRows += Needed;
-    if (!Owner) return;
+    if (Inspect && !Owner) return;
     if (!Recent)
     {
         if (RecentContacts.Num() == 16)
@@ -1078,28 +1456,191 @@ bool FAlternatingContactsTest::RunTest(const FString&)
     for (int32 I : {0,3,6})
         for (int32 J : {1,2})
             TestEqual(TEXT("Linked snapshot"), int64(Rows[I+J].Detail->GetNumberField(TEXT("related"))), Rows[I].Seq);
-    R.Current->IncidentRows = 240;
+    int32 LiveHits=0;
+    R.OnEvidence=[&LiveHits](const FObservation& E){ if (E.Track==TEXT("contacts")) ++LiveHits; };
+    R.Current->IncidentRows = IncidentRowLimit;
     Hit.Item = 1;
     R.Contact(Owner, Hit);
+    TestEqual(TEXT("live callback survives recorder veto"),LiveHits,1);
     TestEqual(TEXT("No partial group"), Rows.Num(), 9);
     TestTrue(TEXT("Incident limit identified"), R.Current->LossWindows.FindRef(TEXT("contacts")).Reason == TEXT("incident_limit"));
     auto Aim = R.Make(TEXT("aim"), TEXT("camera_candidate"), TEXT("edge"));
     Aim.Detail = Identity(Wall);
     TestTrue(TEXT("Aim still admitted"), R.Add(MoveTemp(Aim)) != INDEX_NONE);
+
+    FHistoryProfile Policy;
+    Policy.Values.FindChecked(TEXT("objects"))=TEXT("off");
+    R.ApplyProfile(Policy);
+    R.Current=MakeShared<FChunk>();
+    const double Start=Clock();
+    R.Current->Start=Start;
+    LiveHits=0;
+    int32 Groups=0,Hits=0;
+    for (int32 Block=0; Block<5; ++Block)
+    {
+        for (int32 I=0; I<300; ++I)
+        {
+            R.FrameBudget=0;
+            R.ContactAt(Owner,Hit,Start+2*Block+I/150.);
+        }
+        Groups+=R.Current->Rows.Num();
+        for (const auto& E:R.Current->Rows) if (E.Track==TEXT("contacts")) Hits+=E.Count;
+        R.Seal(Start+2*(Block+1));
+    }
+    TestEqual(TEXT("one wall group per seal without snapshots"),Groups,5);
+    TestEqual(TEXT("all wall hits accounted for"),Hits,1500);
+    TestEqual(TEXT("live hits stay ungrouped"),LiveHits,1500);
+    TestEqual(TEXT("no false contact losses"),R.Drops,int64(0));
+    Hit.Item=2;
+    R.ContactAt(Owner,Hit,Start+10.);
+    Hit.ImpactNormal=FVector::UpVector;
+    R.ContactAt(Owner,Hit,Start+10.01);
+    TestEqual(TEXT("different normals stay separate"),R.Current->IncidentRows,2);
+    R.Current->IncidentRows=IncidentRowLimit;
+    Hit.Item=3;
+    R.ContactAt(Owner,Hit,Start+10.02);
+    TestEqual(TEXT("new instance still subject to limit"),R.Drops,int64(1));
+    R.Shutdown();
+
+    auto Actions=MakeUnique<FRecorder>();
+    Actions->SetMode(EHistory::Lite);
+    Actions->Current=MakeShared<FChunk>();
+    Actions->Current->Start=Clock();
+    FCatalog Catalog;
+    auto* PC=NewObject<APlayerController>(GEditor->GetEditorWorldContext().World()->GetCurrentLevel());
+    auto* Input=NewObject<UEnhancedPlayerInput>(PC);
+    Catalog.Owner=Input;
+    for (FName Name:{FName("IA_Shared"),FName("IA_Shared"),FName("IA_Unique")})
+    {
+        auto* Action=NewObject<UInputAction>(NewObject<UBoxComponent>(),Name);
+        Catalog.Actions.Add(FBinding{Action,Name.ToString(),{},EInputActionValueType::Boolean});
+        Input->InjectInputForAction(Action,FInputActionValue(true));
+    }
+    Input->ProcessInputStack({},1.f/60,false);
+    Catalog.AmbiguousNames.Add(TEXT("IA_Shared"));
+    Actions->Held.Add(TEXT("IA_Shared"),FVector::ForwardVector);
+    for (int32 I=0; I<120; ++I) Actions->ObserveActions(Catalog);
+    TestFalse(TEXT("no stale ambiguous value"),Actions->Held.Contains(TEXT("IA_Shared")));
+    // The held name ends with one named reset, however often the actions are read. Only the unique action has a value.
+    if (!TestEqual(TEXT("one reset and one value"),Actions->Current->Rows.Num(),2)) return false;
+    TestTrue(TEXT("held ambiguous action ends by name"),Actions->Current->Rows[0].Kind==TEXT("reset") &&
+        Actions->Current->Rows[0].Action==FName("IA_Shared"));
+    TestEqual(TEXT("unique action survives"),Actions->Current->Rows[1].Action,FName("IA_Unique"));
+    TestEqual(TEXT("ambiguous actions are not drops"),Actions->WindowDrops(),int64(0));
     return true;
 }
 #endif
 
-void FRecorder::Effect(UActorComponent* C, FName Kind)
+void FRecorder::FlushProbes(FName Reason)
+{
+    Probes.Flush(*this,Reason);
+    if (FullProbes) FullProbes->Flush(*this,Reason);
+}
+
+void FRecorder::StartFullView()
+{
+    FullProbes=MakeUnique<FProbes>();
+    FullProbes->Manual=true;
+    FullProbes->bPrivate=Probes.bPrivate;
+    ManualFrameBudget=0;
+    if (!Player.IsValid()) return;
+    FullProbes->Start(*this);
+    // Re-observe existing interests at the cut, never copy old deltas or travel history.
+    for (const auto& Tracked:Probes.Actors)
+        if (auto* Actor=Tracked.Actor.Get()) FullProbes->Track(*this,Actor,TEXT("already_active"));
+    for (const auto& Point:Probes.Travel)
+        if (auto* Part=Point.Part.Get()) FullProbes->Consider(*this,Part,Point.bRoot);
+    for (const auto& System:Probes.Effects)
+        if (auto* FX=Cast<UFXSystemComponent>(System.Get()))
+        {
+            FullProbes->Effects.Add(FX);
+            Effect(FX,FX->IsActive() ? TEXT("already_active") : TEXT("bound"),ECaptureView::Manual);
+        }
+}
+
+void FRecorder::StopFullView()
+{
+    if (!FullProbes) return;
+    FullProbes->Stop(*this);
+    FullProbes.Reset();
+    // One delegate per component. Leave the Lite observer's bindings in place.
+    for (int I=Systems.Num()-1;I>=0;--I)
+    {
+        auto* FX=Systems[I].Get();
+        if (FX && Probes.Effects.Contains(FX)) continue;
+        if (FX)
+        {
+            CompletionHook(FX,Listener.Get(),false);
+            FX->OnComponentActivated.RemoveAll(Listener.Get());
+            FX->OnComponentDeactivated.RemoveAll(Listener.Get());
+        }
+        Systems.RemoveAtSwap(I);
+    }
+}
+
+void FRecorder::PrepareEvidence()
+{
+    // A pawn component can appear between periodic scans, even when recording FX.
+    if (!Current || !Listener.IsValid() || !Player.IsValid()) return;
+    ScanEffects(Probes,Player.Get());
+    if (FullProbes) ScanEffects(*FullProbes,Player.Get());
+}
+
+void FRecorder::ScanEffects(FProbes& Observer,ACharacter* Pawn)
+{
+    TArray<UFXSystemComponent*> WorldFX;
+    Observer.Presentation(*this,WorldFX);
+    if (!Retains(TEXT("fx")) && !OnEvidence) return;
+    TInlineComponentArray<UFXSystemComponent*> Components;
+    Pawn->GetComponents(Components);
+    for (const auto& T:Observer.Actors)
+    {
+        if (!T.Actor.IsValid()) continue;
+        TInlineComponentArray<UFXSystemComponent*> Extra;
+        T.Actor->GetComponents(Extra);
+        Components.Append(Extra);
+    }
+    Components.Append(WorldFX);
+    for (auto It=Observer.Effects.CreateIterator();It;++It) if (!It->IsValid()) It.RemoveCurrent();
+    for (auto* FX:Components)
+    {
+        if (Observer.Effects.Num()>=16) break;
+        if (!FX || Observer.Effects.Contains(FX)) continue;
+        Observer.Effects.Add(FX);
+        if (!Systems.Contains(FX))
+        {
+            Systems.Add(FX);
+            CompletionHook(FX,Listener.Get(),true);
+            FX->OnComponentActivated.AddUniqueDynamic(Listener.Get(),&UCaptureListener::ActivateFX);
+            FX->OnComponentDeactivated.AddUniqueDynamic(Listener.Get(),&UCaptureListener::DeactivateFX);
+        }
+        Effect(FX,FX->IsActive() ? TEXT("already_active") : TEXT("bound"),Observer.View(*this));
+    }
+}
+
+void FRecorder::Effect(UActorComponent* C, FName Kind, ECaptureView View)
 {
     if (!IsInGameThread() || !IsValid(C)) return;
-    if (++FrameBudget > 24) { Drop(TEXT("fx")); return; }
+    if (!Retains(TEXT("fx")) && !OnEvidence) return;
+    if (FullProbes && View==ECaptureView::Both)
+    {
+        if (!Probes.Effects.Contains(C)) View=ECaptureView::Manual;
+        else if (!FullProbes->Effects.Contains(C)) View=ECaptureView::Rolling;
+    }
+    const bool Limited=Retains(TEXT("fx")) && ++(View==ECaptureView::Manual ? ManualFrameBudget : FrameBudget)>24;
+    if (Limited)
+    {
+        Drop(TEXT("fx"),1,TEXT("frame_limit"),View);
+        if (!OnEvidence) return;
+    }
     auto* FX = Cast<UFXSystemComponent>(C);
     if (!FX) return;
     auto E = Make(TEXT("fx"),Kind,Kind == TEXT("bound") || Kind == TEXT("already_active") ? TEXT("first_observed") : TEXT("callback"));
+    E.View=View;
     E.Detail = Identity(C);
     if (auto* Asset = FX->GetFXSystemAsset()) E.Detail->SetStringField(TEXT("system"),Asset->GetPathName().Left(256));
     E.Detail->SetStringField(TEXT("owner"),GetNameSafe(FX->GetOwner()));
+    if (Limited) { E.Seq=++Sequence; OnEvidence(E); return; }
     FSample::Vector(E.Detail,TEXT("pos"),FX->GetComponentLocation());
     E.Detail->SetStringField(TEXT("parent"), GetNameSafe(FX->GetAttachParent()));
     E.Detail->SetStringField(TEXT("socket"), FX->GetAttachSocketName().ToString());
@@ -1109,7 +1650,7 @@ void FRecorder::Effect(UActorComponent* C, FName Kind)
 
 void FRecorder::Montage(UAnimMontage* M, FName Kind)
 {
-    if (!IsInGameThread() || !IsValid(M)) return;
+    if (!IsInGameThread() || !IsValid(M) || (!Retains(TEXT("anim")) && !OnEvidence)) return;
     auto E = Make(TEXT("anim"), Kind, Kind == TEXT("already_active") ? TEXT("first_observed") : TEXT("callback"));
     E.Detail = Identity(M);
     E.Detail->SetStringField(TEXT("asset"),M->GetPathName().Left(256));
@@ -1137,8 +1678,10 @@ void FRecorder::Montage(UAnimMontage* M, FName Kind)
 
 void FRecorder::Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const FName& Category)
 {
+    if (!DiagnosticsEnabled.load()) return;
     if (Verbosity != ELogVerbosity::Warning && Verbosity != ELogVerbosity::Error) return;
     if (!Mutex.TryLock()) { ++Overflow; return; }
+    if (!DiagnosticsEnabled.load()) {Mutex.Unlock(); return;}
     const bool Error = Verbosity == ELogVerbosity::Error;
     FDiagnostic* Slot = nullptr;
     for (int32 I = 0; I < NumDiagnostics; ++I)
@@ -1164,7 +1707,7 @@ void FRecorder::Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const F
     Mutex.Unlock();
 }
 
-void FRecorder::Ensure(const ANSICHAR*,const ANSICHAR*,int32,const TCHAR*,const TCHAR*) { ++Ensures; }
+void FRecorder::Ensure(const ANSICHAR*,const ANSICHAR*,int32,const TCHAR*,const TCHAR*) { if (DiagnosticsEnabled.load()) ++Ensures; }
 
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
 // Count once per process failure even when the dump is suppressed or repeated.
@@ -1218,6 +1761,7 @@ void FRecorder::Drain()
 
 void FRecorder::Script(const UObject* Context, const FFrame& Stack, const FBlueprintExceptionInfo& Info)
 {
+    if (!DiagnosticsEnabled.load()) return;
     const TCHAR* Type = PawnWireScriptFault(Info.GetType());
     if (!Type || !IsInGameThread() || !IsValid(Context)) return;
     auto* Origin=Context->GetWorld();
@@ -1238,9 +1782,9 @@ void FRecorder::Script(const UObject* Context, const FFrame& Stack, const FBluep
     Add(MoveTemp(E));
 }
 
-void FRecorder::LoadLibrary()
+TArray<FReceipt> FRecorder::ReadLibrary()
 {
-    Library.Reset();
+    TArray<FReceipt> Items;
     TArray<FString> Dirs;
     const FString Root = FClipWriter::Directory();
     IFileManager::Get().FindFiles(Dirs, *(Root/TEXT("*")),false,true);
@@ -1255,7 +1799,7 @@ void FRecorder::LoadLibrary()
         if (ReadJson(Text,Data) && Field(Data,TEXT("project")) == FApp::GetProjectName() &&
             Field(Data,TEXT("id"))==Id && Data->HasTypedField<EJson::Array>(TEXT("blocks")) &&
             Data->HasTypedField<EJson::Number>(TEXT("schema")) &&
-            (Data->GetNumberField(TEXT("schema"))==1 || Data->GetNumberField(TEXT("schema"))==2) &&
+            Data->GetNumberField(TEXT("schema"))>=1 && Data->GetNumberField(TEXT("schema"))<=4 &&
             Data->TryGetNumberField(TEXT("duration"),Seconds) && Data->TryGetNumberField(TEXT("drops"),Loss))
         {
             FDateTime Saved;
@@ -1280,12 +1824,13 @@ void FRecorder::LoadLibrary()
                     Policy->TryGetStringField(TEXT("exclude"), Item.Exclusions) &&
                     Item.Note.Len() <= 512 && Item.Exclusions.Len() <= 256;
             }
-            Library.Add(MoveTemp(Item));
+            Items.Add(MoveTemp(Item));
         }
     }
-    Library.Sort([](const FReceipt& A, const FReceipt& B){
+    Items.Sort([](const FReceipt& A, const FReceipt& B){
         return A.SavedUtc == B.SavedUtc ? A.Id < B.Id : A.SavedUtc > B.SavedUtc;
     });
+    return Items;
 }
 
 bool FRecorder::Share(const FString& Id, bool Grant, const FString& Note, const FString& Exclude)
@@ -1300,6 +1845,7 @@ bool FRecorder::Share(const FString& Id, bool Grant, const FString& Note, const 
     {
         // Only shared.json authorizes reads. Keep the policy locally for explicit restoration.
         if (!Files.Move(*Withdrawn, *Path, true)) return false;
+        ++LibraryRevision;
         Item->Access = EClipAccess::Withdrawn;
         return true;
     }
@@ -1319,6 +1865,7 @@ bool FRecorder::Share(const FString& Id, bool Grant, const FString& Note, const 
         !FFileHelper::SaveStringToFile(Out,*Temp,FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM) ||
         !Files.Move(*Path,*Temp)) return false;
     Files.Delete(*Withdrawn,false);
+    ++LibraryRevision;
     Item->Access = EClipAccess::Shared;
     Item->Note = Note;
     Item->Exclusions = Exclude;

@@ -5,6 +5,7 @@ py -3 -m tests.warm match_live
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,6 +15,8 @@ import traceback
 
 from cli import peers, pw
 from .live import session, check, token
+from .record import rec, wait
+from .recorder_pawns import rows
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -295,7 +298,8 @@ def refusals(pid):
     spot.write_text(json.dumps(dict(x=0, y=0, z=200, yaw=0)), encoding="utf8")
     single.write_text(json.dumps(dict(version=1, steps=["do IA_Jump"])), encoding="utf8")
     lines = [line.split(" ") for line in (
-        "state ps:Score", "until speed<5", "do IA_Move", "jump", "key K", "click LeftMouseButton", "mouse 1 1",
+        "state ps:Score", "until speed<5", "do IA_Move", "jump", "key K", "inputs --ticks 3 --button W", "click LeftMouseButton",
+        "mouse 1 1",
         "stroke 1,1,1", "probe W", "traverse h1", "walk 100,200,90", "gesture --watch w --hold LeftMouseButton --drag 1,1,5",
         "experiment --watch w --hold LeftMouseButton --undo Z",
         "explore --watch w --hold LeftMouseButton --undo Z", "frame --watch w", "aim --watch w", "inspect x",
@@ -315,7 +319,8 @@ def refusals(pid):
     works = {"describe", "motion", "case", "collect", "errors", "adapters", "adapter", "fixture", "play",
              "doctor", "session", "compare"}
     offline = {"shell", "if", "else", "end", "await", "capture", "clip", "plot", "pose-compare",
-               "sheet-compare", "pictures", "receipt", "metrics", "wait", "install", "update", "uninstall"}
+               "sheet-compare", "pictures", "receipt", "metrics", "wait", "install", "update", "uninstall",
+               "review", "suite"}    # A draft file, and an editor of its own.
     every = next(a for a in pw._parser()._actions if isinstance(a, argparse._SubParsersAction)).choices
     known = {line[0] for line in lines} | works | offline
     assert set(every) == known, set(every) ^ known
@@ -370,7 +375,8 @@ def join_and_leave(pid):
         result = check(finish(call, run_id), "completed")
         assert not result.get("stopped") and not peers.stopped_seats(result), result
         until(call, lambda s: s["ready"] and len([n for n in s["peers"] if n["seat"]]) == 3, 20)
-        run_id, reply = submit(call, lanes(call, "@c1 [do IA_Move --value=0,-1 --ticks 120]"))
+        # The third client is still settling in, so this run has the same time as the one above.
+        run_id, reply = submit(call, lanes(call, "@c1 [do IA_Move --value=0,-1 --ticks 120]", 20), timeout=20)
         check(reply, "running")
         time.sleep(.3)
         probe(call, "leave", "@c3")
@@ -407,6 +413,35 @@ def new_mapping(pid):
             assert {a["handle"] for a in before} <= {a["handle"] for a in after}, (before, after)
 
 
+def mapping_track(pid):
+    """A peer's recording ends a held action by name when its name becomes shared or its mapping goes."""
+    start(pid, 2, "dedicated")
+    with session(pid) as call:
+        rec(call, "full")
+        key = rec(call, "record")["id"]
+        try:
+            for change, expected in (("shadow", {}), ("drop", {"@c1": "mapping_changed"})):
+                run_id, reply = submit(call, lanes(call, "@c1 [do IA_Move --value=0,1 --ticks 120]"))
+                check(reply, "running")
+                time.sleep(.5)
+                probe(call, change, "@c1")
+                time.sleep(.3)
+                result = check(finish(call, run_id), "completed")
+                assert peers.stopped_seats(result) == expected and result["input_released"], result
+                probe(call, "restore", "@c1")
+                time.sleep(.3)
+        finally:
+            assert rec(call, "record")["id"] == key
+            wait(call)
+        track = [r for r in rows(Path(os.environ["LOCALAPPDATA"]) / "PawnWire/Clips" / key)["peer_input"]
+                 if r["source"] == "@c1" and r.get("action") == "IA_Move" and r["event"] != "name_conflict"]
+        ends = [(r["event"], any(r.get("value", []))) for r in track]
+        print(ends)
+        # Each change ends the action which was held, so the next row starts from idle.
+        assert [e for e, _ in ends].count("reset") == 2, ends
+        assert all(ends[i-1] == ("value", True) for i, (event, _) in enumerate(ends) if event == "reset"), ends
+
+
 def mapping_priority(pid):
     start(pid, 2, "dedicated")
     with session(pid) as call:
@@ -432,7 +467,8 @@ def mapping_priority(pid):
 
 
 CHECKS = [setups, causes, refusals, undriven_death, one_player_listen, kill_respawn_move, lost_pawn,
-          join_and_leave, new_mapping, mapping_priority, long_motion, expected_error, separate_process]
+          join_and_leave, new_mapping, mapping_track, mapping_priority, long_motion, expected_error,
+          separate_process]
 
 
 def selected(only):

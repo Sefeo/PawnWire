@@ -89,7 +89,23 @@ def shutdown_during_revoke(pid):
                 expected="delivered")
 
 
-def verify(pid):
+def repeat_shutdown(pid, runs=10):
+    """The shutdown case alone, many times. It once ended as `disconnected`, and a race shows only in a count."""
+    with session(pid) as call:
+        state = check(call("describe"), "ok")
+        if state["recorder"]:
+            check(call("recorder_test", command="off"), "ok")
+        command(call, "until", "grounded=true", "--timeout", "5s")
+    for number in range(1, runs + 1):
+        shutdown_during_revoke(pid)
+        print("shutdown run", number, "of", runs, "PASS")
+    with session(pid) as call:
+        check(call("finish_benchmark", expected_world=check(call("describe"), "ok")["world"]), "ok")
+
+
+def verify(pid, only=()):
+    if only == ["shutdown"]:
+        return repeat_shutdown(pid)
     with session(pid) as call:
         recorder = check(call("describe"), "ok")["recorder"]
     if not recorder:

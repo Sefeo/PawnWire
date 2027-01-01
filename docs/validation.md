@@ -1,10 +1,147 @@
 # What was tested
 
-Use this page to decide how far to trust PawnWire. The development summary covers tests through 25 December 2026. Later sections record the [frozen-code rematch](#scripted-rematch-on-27-december-2026), [recording cost](#recording-cost-on-27-december), [repeatability](#repeatability-on-27-december) and [release verification](#pre-freeze-verification-on-27-december-2026). Results PawnWire can be quoted on are in [Benchmarks.md](../Benchmarks.md).
+Use this page to decide how far to trust PawnWire. The sections for each version come first, newest on top, and [1.5 RC1](#longer-recordings-in-15-rc1) holds the current measurements. The development summary covers tests through 25 December 2026. Later sections record the [frozen-code rematch](#scripted-rematch-on-27-december-2026), [recording cost](#recording-cost-on-27-december), [repeatability](#repeatability-on-27-december) and [release verification](#pre-freeze-verification-on-27-december-2026) of 1.0. Results PawnWire can be quoted on are in [Benchmarks.md](../Benchmarks.md).
 
 Each section names its source records under its heading; a point which comes from a different record names it. Most records stay in the private development archive, so they are named and not linked. Commit IDs such as `ae25375` belong to that private history and cannot be checked out from the public repository. What you can compare are the [file hashes](#builds-file-hashes-and-reproduction).
 
 **Words used here:** an *adapter* is a project's own add-on which reports facts from its game, a *clip* is a saved recording, a *case* is a repeatable check, and *stock MCP* is Unreal's own MCP server without PawnWire. `Recorder`, `Bridge` and `Both` name [what is installed](install.md#choices). A *test host* is a throwaway project with test fixtures.
+
+## Longer recordings in 1.5 RC1
+
+On 31 December 2026 and 1 January 2027 we tested a local build of `1.5.0-rc.1` on Windows 11 with MSVC 14.50.35732 and Unreal 5.7.4, 5.8.4 and 5.9.0. The product code of every run below equals commit `78c9435`, unless a line says otherwise. The [release wheel and its rehearsal](#release-wheel-and-rehearsal-on-1-january) are recorded below.
+
+**On all three engines**
+
+- **Recorder.** 16 of 16 starts passed: panel, Lite, two players, the writer and the writer under pressure on each engine, and killing the editor at four points of a save on 5.9.
+- **Live checks.** Recording a bug and turning it into a test, guarded starts, allowed and unlisted errors, Lab setups, simultaneous inputs, changed input mappings and the two-player checks passed. Two of the two-player checks ran on 5.9 only, because they need Unreal's MCP server with its Python tools.
+- **Update.** Install of 1.4 RC1, update to a development wheel, a change of modules and rollback after a planted build failure passed.
+
+**On 5.9 only:** a folder of four cases which had to end as allowed error, timeout, failure and pass, and a run which reached its total time limit. Both released input, closed the editor and left the project unchanged.
+
+**Offline:** 888 tests, no failure, one skipped because it needs PowerShell 7.
+
+**Three faults found and fixed on the way**
+
+1. At the recorder's memory limit, a pending save made it throw away the unsaved history. 1.4 has the same fault.
+2. The plugin refused every guarded case with an allowed error. Only the command line tool had been changed.
+3. The combat example adapter read a destroyed object when Unreal exits. It crashed one 5.8 editor while closing. 1.4 ships with this fault.
+
+Each fix was seen to fail on the code before it, then to pass.
+
+**Old and new clips.** A test writer saved the same 145,274 rows, 600 seconds, in both formats on 5.7. Format 3 took 44,751,583 bytes in 4,575 files and 9.6 s. Format 4 took 5,608,397 bytes in 2 files and 2.5 s. One run each, before the fixes above. The writer got its blocks unpacked there, so 2.5 s is not the time of a real save.
+
+**Not run for this version:** a physical controller, a recorded bug in a separate game, the blind agent trials, the Lyra runs, and a crash or exit during Play. Known limits are in [limits](limits.md#recording).
+
+### Ten busy minutes on 1 January
+
+Record: release-1.5.0.md. UE 5.9.0 CL 61469031, WireTest, Recorder only, 30 fps cap, low graphics, offscreen. The [command, load and rule](../Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep) were fixed after four pilots of 20 seconds.
+
+| Pilot, reports for each player | Rows a second | Rows lost in the two clips |
+|---|---:|---:|
+| 3, with 3 fields | 223 | 0 and 0. Load too light |
+| 5, with 3 fields | 319 | 98 and 120 |
+| 5, with 1 field | 322 | 2 and 2 |
+| 4, with 3 fields, and a mapped button. Used | 323 | 0 and 0 |
+
+A two-second block held 499 report rows where rows were lost and 408 in the load used.
+
+- **With `-LLM`:** two clips of 600 s, 196,869 and 196,988 rows, 5,101,601 and 5,107,277 bytes, no loss. Writing took 18,575.5 and 33,021.3 ms. Peak 22.831 MiB tagged and 51.721 MiB admission.
+- **Without `-LLM`:** 193,929 and 194,029 rows, 4,988,565 and 4,991,120 bytes, no loss. Writing took 4,278.9 and 4,247.5 ms. Admission peak 28.288 MiB. The tagged peak cannot be read.
+- A separate pass over the four clips found every report of both players on every tick, with a longest gap of 64 ms.
+- While the first clip without tracking was written, the second recorded 110 ticks, 38.9 ms apart on average and 47.0 ms at most. The 14,795 ticks before it had 40.2 and 64.0 ms.
+
+The untracked run first ended without a verdict, because the script refused a run without `-LLM`. It gained the `--untracked` option afterward and judged the same folder. No rule changed.
+
+SHA-256 prefixes of the two report.json files were `627fdd7a2963509c` and `1d3379cedf18e9a2`.
+
+### A recorded bug as a test on 1 January
+
+UE 5.9.0, WireTest with Both and the Workshop sample, staged by `stage_double_use.py`. `bug_live` recorded the planted double use, drafted it, reviewed it and wrote one case, SHA-256 prefix `babf26c4aa296672`. `bug_repeat_live` then alternated the broken and the fixed game in 60 fresh Plays and ran the case twice in each. Broken 30 of 30 `FAIL` with 2 uses, fixed 30 of 30 `PASS` with 1 use, 60 of 60 second runs `wrong_start` without input. The module took 87.5 s. The result bug-repeat.json has the prefix `4fac64f0c287aadd`.
+
+### Repeatability on 1 January
+
+UE 5.9.0, WireTest with Bridge only, new offscreen editor, the command in [Benchmarks](../Benchmarks.md#does-the-same-multiplayer-test-give-the-same-answer). The module took 1,146.9 s. Listen server without and with 80 ms outbound lag, then dedicated without and with lag, each passed 20 of 20 with 200, 200, 220 and 220 checks. No changes, failures or unjudged checks. Widest sampling gaps in ms were 62.8, 66.4, 60.7 and 61.5. Additional one-shot listen-1, dedicated-1 and dedicated-4 passed 6, 8 and 11 checks with maximum gaps of 48.3, 47.0 and 187.4 ms. On dedicated-4, `until @c4[1]` was already true. SHA-256 prefix of repeat.json `df421f99158ab980`.
+
+### Long session on 1 January
+
+`Test-RecorderStress.ps1` with its defaults, two clients on a dedicated server, 11:41 to 12:14. A shorter run of 3 sessions and 2 minutes passed first.
+
+- **Restart:** 20 sessions, 20 clips, no loss. Tagged memory after emptying was 21,060 bytes after the first and 40,160 after the last. About 1 KB a session fits the list of saved clips, which gains an entry with each one. That is read and calculated, not traced.
+- **Churn:** 1,800 s, 70 clips (50 Full, 19 Lite, 1 manual), no loss. The save at second 615 held 600 s. The manual recording held 658.0 s and 19,729 every-tick reports for each player, with no tick missing. 77,504 bytes after emptying, 2.9 MiB at most in a sample, admission peak 25.0 MiB.
+
+SHA-256 prefixes of the two results.json files were `e3e1be4cb9ef7a25` and `dd66f6b159d9fed5`.
+
+### Recording cost on 1 January
+
+The [commands, rule and results](../Benchmarks.md#what-does-recording-cost). WireTest, Recorder only, offscreen, low graphics, `-LLM` on. No garbage collection in a measured frame.
+
+| Run | Mean (95% range), ms | Spread | Recorder's own work, mean and p95 | Seed | report.json |
+|---|---:|---:|---:|---:|---|
+| Two players, Lite | 0.2361 (0.1322 to 0.3399) | 0.2780 | 0.1074, 0.1459 | 231112642 | `ac2954aed161c248` |
+| Two players, Lite, repeated | 0.0997 (0.0598 to 0.1396) | 0.1068 | 0.1080, 0.1392 | -1678563344 | `e09efa96eaa72d2e` |
+| Two players, set to Full | 0.0951 (0.0436 to 0.1466) | 0.1379 | 0.1100, 0.1437 | 1231178221 | `490c7aa87f72c097` |
+| One player, Full | 0.0797 (0.0075 to 0.1519) | 0.5174 | 0.1605, 0.4304 | 1014866896 | `6766a968c034b241` |
+
+- **First run, verdict `no_claim`.** Files were deleted and terminal commands ran on the PC during it. Of nine clearly slow blocks eight were recording and one was paused, so outside load alone may not explain it. In the repeat nobody used the PC and other programs took 69 processor seconds in 528 s.
+- **Set to Full with two players** was meant to measure Full. Its clips hold the same rows as Lite, so it does not. The script now refuses such a run.
+- **One player, Full.** Other programs took 392 processor seconds in 1,524 s. Frames without recording took 6.9 ms in the first 142 pairs and 8.3 ms in the last 58, when a few paused blocks were 2 to 3 ms slower. The first 142 pairs alone give 0.136 ms (0.085 to 0.187) and the median of all pairs is 0.152, close to the recorder's own 0.161. This split was chosen after seeing the data. It explains the gap and is not a result.
+- These runs cannot show that 1.5 is faster or slower than the 0.100 ms of [27 December](#recording-cost-on-27-december). One run is accurate to about 0.06 ms.
+
+### Checks by hand on 1 January
+
+Record: release-1.5.0.md. UE 5.9.0, WireTest, Recorder only, a visible editor, **Full** with **Keys** on, a person at the PC. Test fixtures showed a password box in the game view and forced one write failure.
+
+| Check | Result |
+|---|---|
+| Save with F9 | Passed. F9 in the game view saved a clip. With an editor panel focused it saved nothing |
+| Focus lost while a movement key was held | Passed. The character went from 600 cm/s to 0 and stayed there, also after focus returned. The clip marks the reset and the resume, and has no release row for the key |
+| Password box | Passed. F9 did nothing while typing in it. The clip saved right after held no key rows |
+| Recording which ends early | Passed. After the write failure the recording kept 2.0 s, with `ended_early` `write_failed` and 150 rows counted as dropped, and could be read. The next recording ran 13.8 s without loss. The words of the message on screen were not noted |
+| Physical controller | Not tried. None was at hand |
+| A bug in a separate game | Not tried. No known bug was at hand |
+
+SHA-256 prefixes: Attended.inl `26456e4ee8db5ab5`, RecorderPIE.inl `9404eaa864f6971e`, RecorderSmoke.inl `a4fa066be90c3cf0` (one comment changed after the build), UnrealEditor-PawnWireRecorder.dll `56b6d949202be622`.
+
+### Release wheel and rehearsal on 1 January
+
+Record: release-1.5.0.md. The wheel is `pawnwire-1.5.0rc1-py3-none-any.whl`. Its SHA-256 is `c0fd60cfd00fc6738c0a8402116d45c54b9ca3c3f65e4f497e553962c6511cfa`. We built it twice with uv 0.14.0, from two fresh clones of commit `49a7155`, with the same result. That commit differs from `78c9435` in documents, test fixtures and one sentence of the skill, not in the plugin or the code of the command line tool. The 888 offline tests ran on it with no failure and the same one skipped.
+
+**UE 5.9.0, full rehearsal.** All 13 scripted steps passed in 1,395 s, with MSVC 14.50.35732 on engine CL 61469031. They covered a C++ install of 1.4 RC1 and the update from it, Shipping exclusion, a prebuilt plugin, Bridge only, rollback after a planted build failure, removal, a fresh Blueprint install, Recorder only, the Reader and its removal, and Shipping builds with the example adapters and one planted reference. We also cooked a C++ Shipping game, checked its receipt, staged files and manifests, and launched it for 20 seconds: PawnWire and the Combat adapter stayed out.
+
+**UE 5.7 and 5.8.** Not rehearsed again. An earlier build of 1.5, wheel SHA-256 prefix `402d4c0266b87047`, passed four steps on each: C++ install of 1.4 RC1, update, Bridge only and rollback. The release wheel differs from it in the plugin's release number and one sentence of the skill.
+
+**Versions.** `doctor` reported 1.5.0-rc.1 for both the command line tool and the plugin, and protocol 1. It ran against an editor on a copy of a project which the release wheel had installed into, with the adapters removed because they had no editor build there.
+
+**Old and new clips.** The release wheel's command line tool showed and gave the coverage of 80 clips of format 1, 4 of format 2 and 4 of format 3, saved by test builds which reported 1.4.0-rc.1. The tool of the released 1.4.0-rc.1 wheel refused a 1.5 clip with `clip_format`.
+
+### Hashes for 1 January
+
+SHA-256 prefixes, files as checked out on Windows. The scripts marked with two values gained options between the first runs and the single-player and long-session runs. Their rules for the earlier runs did not change.
+
+```
+041c1ffdb1cdb14a  PawnWire/Source/PawnWireRecorder/Private/WireRecorder.cpp
+0814999a9b9ad352  PawnWire/Source/PawnWireRecorder/Private/WireClip.cpp
+e9993571891e708d  PawnWire/Source/PawnWireBridge/Private/WirePeers.cpp
+94ee095e8c4aa9db  PawnWire/Source/PawnWireBridge/Private/WirePeerState.cpp
+8d562591274a1065  cli/peers.py
+a2e7a46b60d18ea6  cli/pw.py
+ef551270e1c5777c, 0578c7544038da45  tests/long_run.py
+3241398008ab0210, 14bd078cf24259b9  tests/recorder_blocks.py
+084c95ae8066fe73, c614c01121ea2a1b  tests/native/Recorder/BlockTrial.inl
+1ffe486957c68080, f258ebdf0f68cd74  tests/native/Recorder/RecorderPIE.inl
+bd458cd0d8be50d8  tests/native/Recorder/PeerTrial.inl
+6de9a5933e4e7a64  tests/native/Recorder/RecorderStress.inl
+1857406eabbd1898  tests/recorder_stress.py
+6af9da389bc4108c  tests/repeat_live.py
+dd3bd7c3d0bf0ded  tests/match_live.py
+f16c861585069432  tests/bug_live.py
+3deb7ff39428b3aa  tests/bug_repeat_live.py
+874d2b6431a6c299  tests/stage_double_use.py
+eeb8bf2f9fbfb90a, 62367d4a4b4df9b1  Recorder only, UnrealEditor-PawnWireRecorder.dll
+861f2030d541300d  Bridge only, UnrealEditor-PawnWireBridge.dll
+f1b04529c4d8038f  Both, UnrealEditor-PawnWireBridge.dll
+79d802b4b8aec6ed  Both, UnrealEditor-PawnWireRecorder.dll
+```
 
 ## Bug to test in 1.4 RC1
 

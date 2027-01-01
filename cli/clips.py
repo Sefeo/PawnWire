@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 import zlib
 
 
@@ -149,7 +150,8 @@ def read_options(read, motion=False):
     read.add_argument("--after", type=seconds, default=.55)
 
 
-SCHEMA = 2      # Newest format. Stable Character and peer clips can still use 1.
+SCHEMA = 4
+SUPPORTED_SCHEMAS = (1, 2, 3, SCHEMA)
 TRACKS = set("diagnostics objects anim fx markers contacts input actions motion keys state actors "
              "aim environment gas visuals adapters peers peer_input".split())
 
@@ -165,12 +167,24 @@ def unique_fields(pairs):
     return obj
 
 
+# Format 4 keeps every block of a clip in blocks.bin. A block is this header and then its zlib stream:
+# marker, stored size, unpacked size, CRC of the stored bytes, track, first and last microsecond, row count.
+DATA = "blocks.bin"
+RECORD = struct.Struct("<4sIII16sqqI")
+MARKER = b"PWB1"
+LIMIT = 8 * 1024**2    # For a file of its own, and for a block once unpacked.
+
+
 def load(path, crc=None):
-    if linked(path) or path.stat().st_size > 8 * 1024**2:
+    if linked(path) or path.stat().st_size > LIMIT:
         raise ValueError("invalid clip file")
     raw = path.read_bytes()
     if crc is not None and f"{zlib.crc32(raw):08x}" != crc:
         raise ValueError("damaged clip block")
+    return parse(raw)
+
+
+def parse(raw):
     try:
         data = json.loads(raw, object_pairs_hook=unique_fields)
     except RecursionError:
@@ -180,8 +194,89 @@ def load(path, crc=None):
     return data
 
 
+def read_block(folder, block):
+    """The JSON of one block, in either layout. An index entry which names a file is a file of its own.
+    Only the bytes of this block are read, so a block which the grant excludes is never loaded."""
+    if "file" in block:
+        return load(folder / block["file"], block["crc"])
+    path = folder / DATA
+    if linked(path):
+        raise ValueError("invalid clip file")
+    with path.open("rb") as stream:
+        stream.seek(block["offset"])
+        head = stream.read(RECORD.size)
+        stored = stream.read(block["stored"])
+    expected = (MARKER, block["stored"], block["size"], int(block["crc"], 16),
+                block["track"].encode("utf-8").ljust(16, b"\0"),
+                round(block["from"] * 1e6), round(block["to"] * 1e6), block["n"])
+    if (len(head) != RECORD.size or len(stored) != block["stored"] or RECORD.unpack(head) != expected
+            or zlib.crc32(stored) != expected[3]):
+        raise ValueError("damaged clip block")
+    inflate = zlib.decompressobj()
+    try:
+        raw = inflate.decompress(stored, block["size"] + 1)
+    except zlib.error:
+        raise ValueError("damaged clip block") from None
+    if len(raw) != block["size"] or not inflate.eof or inflate.unused_data:
+        raise ValueError("damaged clip block")
+    return parse(raw)
+
+
 def names(csv):
     return {x.strip().lower() for x in (csv or "").split(",") if x.strip()}
+
+
+# Formats 3 and 4 store the effective capture choices of a Custom clip apart from its sharing grant.
+DETAILS = {
+    "motion": ("sampled", "tick"), "aim": ("edge", "follow"),
+    "environment": ("basic", "overlaps"), "actors": ("sampled", "detailed"),
+    "state": ("basic", "detailed"), "adapters": ("events", "samples"),
+    "fx": ("standard", "detailed"),
+}
+
+
+def capture_policy(meta):
+    custom = meta.get("capture_detail") == "Custom" or meta.get("mode") == "Custom"
+    if meta["schema"] < 3 or (meta["schema"] == 4 and not custom):
+        if custom or "capture_policy" in meta:
+            raise ValueError("Custom capture requires clip format 3 or 4")
+        return {}
+    policy = meta.get("capture_policy")
+    if (meta.get("mode") not in ("Custom", "Manual") or meta.get("capture_detail") != "Custom"
+            or not isinstance(policy, dict) or policy.keys() != TRACKS or policy.get("markers") != "on"
+            or type(meta.get("motion_samples")) is not int
+            or not 0 <= meta["motion_samples"] <= meta["counts"].get("motion", 0)):
+        raise ValueError("invalid Custom capture policy")
+    def valid_time(t):
+        return type(t) in (float, int) and math.isfinite(t) and t >= 0
+    duration = meta["duration"]
+    if (not all(valid_time(meta.get(k)) for k in ("save", "duration"))
+            or meta["save"] > duration or type(meta.get("viewport_keys")) is not bool
+            or any(type(n) is not int or n < 0 for n in meta["counts"].values())
+            or any(not valid_time(b["from"]) or not valid_time(b["to"]) or b["to"] > duration
+                   for b in meta["blocks"])):
+        raise ValueError("invalid Custom timing or counts")
+    for track, detail in policy.items():
+        if detail not in ("off", "unavailable", *DETAILS.get(track, ("on",))):
+            raise ValueError("invalid capture detail")
+    disabled = {k for k, v in policy.items() if v in ("off", "unavailable")}
+    transitions = meta.get("input_transitions", [])
+    if not isinstance(transitions, list) or any(k not in ("keys", "actions") for k in transitions):
+        raise ValueError("invalid input transitions")
+    indexed = {b["track"].lower() for b in meta["blocks"]}
+    indexed.update(transitions)
+    for point in meta.get("highlights", []):
+        track = point["track"].lower()
+        if "key" in point and track != "keys":
+            raise ValueError("highlight contradicts capture policy")
+        indexed.add(track)
+    for key in ("counts", "gaps", "loss_windows"):
+        indexed.update(k.lower() for k in meta.get(key, {}))
+    if (indexed - TRACKS or indexed & disabled or
+            ("keys" in disabled and any(meta.get(k) for k in ("viewport_keys", "mouse_axes", "wheel_up", "wheel_down"))) or
+            (policy["adapters"] != "samples" and meta.get("every_tick_samples"))):
+        raise ValueError("evidence contradicts capture policy")
+    return policy
 
 
 class UnknownFormat(ValueError):
@@ -208,8 +303,8 @@ class Clip:
         self.share.setdefault("revision", "legacy")
         self.info = load(self.base / "manifest.json")
         found = self.info.get("schema")
-        if type(found) is not int or found not in (1, SCHEMA):
-            raise UnknownFormat(f"clip_format: this clip has format {json.dumps(found)[:20]}, but this CLI reads formats 1 and {SCHEMA}. "
+        if type(found) is not int or found not in SUPPORTED_SCHEMAS:
+            raise UnknownFormat(f"clip_format: this clip has format {json.dumps(found)[:20]}, but this CLI reads formats 1 to {SCHEMA}. "
                                 "Use the CLI of the PawnWire version that saved the clip, or a newer one.")
         if self.info.get("id") != key:
             raise ValueError("clip ID mismatch: the clip's folder and its manifest.json name different clips")
@@ -217,23 +312,40 @@ class Clip:
         if not isinstance(blocks, list) or len(blocks) > 12000:
             raise ValueError("invalid clip index")
         files = set()
+        end = 0
         for b in blocks:
             if (not isinstance(b, dict) or not isinstance(b.get("track"), str)
                     or b["track"].lower() not in TRACKS
-                    or not isinstance(b.get("file"), str) or b["file"] in files
-                    or not re.fullmatch(r"[0-9]{5}\.json", b["file"])
                     or not isinstance(b.get("crc"), str)
                     or not re.fullmatch(r"[0-9a-f]{8}", b["crc"])
                     or not all(isinstance(b.get(k), (float, int)) and math.isfinite(b[k])
                                for k in ("from", "to"))
                     or b["to"] < b["from"]):
                 raise ValueError("invalid clip block index")
-            files.add(b["file"])
+            if found < 4:
+                if (not isinstance(b.get("file"), str) or b["file"] in files
+                        or not re.fullmatch(r"[0-9]{5}\.json", b["file"])):
+                    raise ValueError("invalid clip block index")
+                files.add(b["file"])
+            else:
+                # The records follow one another in the order of the index, with nothing between them.
+                if ("file" in b or any(type(b.get(k)) is not int for k in ("offset", "stored", "size", "n"))
+                        or b["offset"] != end or not 0 < b["stored"] <= LIMIT or not 0 < b["size"] <= LIMIT
+                        or not 0 <= b["n"] < 2**32 or len(b["track"]) > 16):
+                    raise ValueError("invalid clip block index")
+                end += RECORD.size + b["stored"]
+        if found >= 4:
+            if type(self.info.get("data_bytes")) is not int or self.info["data_bytes"] != end:
+                raise ValueError("invalid clip block index")
+            data = self.base / DATA
+            if end and (not data.is_file() or linked(data) or data.stat().st_size != end):
+                raise ValueError(f"damaged clip: {DATA} does not have the length in its manifest.json")
         if (not isinstance(self.info.get("counts"), dict) or
                 not isinstance(self.info.get("gaps", {}), dict) or
                 any(type(n) is not int or n < 0 for n in
                     [self.info.get("drops"), *self.info.get("gaps", {}).values()])):
             raise ValueError("invalid clip counts")
+        self.policy = capture_policy(self.info)
         if self.excluded:
             # A total over the original clip can disclose losses on private tracks.
             # Legacy clips without attribution cannot prove zero visible losses.
@@ -249,6 +361,33 @@ class Clip:
         self.saved_local = self.saved.astimezone().isoformat(timespec="seconds")
         self.blocks = [b for b in self.info["blocks"] if b["track"].lower() not in self.excluded]
         self.decoded = 0
+
+    def at_most(self, track=None):
+        """Whether a visible loss count is an upper bound. Many losses are added up in 100 ms steps,
+        and a window which starts or ends inside a step counts all of it."""
+        windows = self.info.get("loss_windows")
+        return isinstance(windows, dict) and any(
+            isinstance(window, dict) and window.get("at_most") is True
+            for name, window in windows.items()
+            if name.lower() not in self.excluded and track in (None, name))
+
+    def ended_early(self):
+        """Why a manual recording stopped by itself, or nothing."""
+        why = self.info.get("ended_early")
+        return why if why in ("index_limit", "store_full", "memory", "write_failed") else None
+
+    @property
+    def pawns(self):
+        """Whether motion and input blocks say whose they are. Format 4 states it, earlier ones by their number."""
+        return self.info["schema"] in (2, 3) or (self.info["schema"] >= 4 and self.info.get("pawns") is True)
+
+    def block_size(self, block):
+        """The unpacked bytes of a block, which is what a limit on reading counts."""
+        return (self.base / block["file"]).stat().st_size if "file" in block else block["size"]
+
+    def omissions(self, tracks):
+        return {k: ("disabled (custom)" if self.policy[k] == "off" else "unavailable")
+                for k in sorted(tracks - self.excluded) if self.policy.get(k) in ("off", "unavailable")}
 
     def legacy_input(self):
         # Early 0.4 manifests spent all their highlights on axes. Recover just
@@ -276,12 +415,53 @@ class Clip:
         self.info.update(mouse_axes=axes,wheel_up=up,wheel_down=down)
         self.info["highlights"] = sorted(points+[r for r in self.info.get("highlights",[]) if r["track"]!="keys"], key=lambda r:r["s"])
 
+    def add_action_conflicts(self, result, tracks=None):
+        conflicts = self.info.get("action_name_conflicts", {})
+        # Early format 4 trials listed tracks only.
+        if isinstance(conflicts, list) and all(isinstance(k, str) for k in conflicts):
+            conflicts = {k: dict(names=[], more=True) for k in conflicts}
+        if not isinstance(conflicts, dict):
+            raise ValueError("invalid action name conflicts")
+        visible = {}
+        for track, notice in conflicts.items():
+            if (track not in ("actions", "peer_input") or not isinstance(notice, dict)
+                    or type(notice.get("more")) is not bool or not isinstance(notice.get("names"), list)
+                    or len(notice["names"]) > 8
+                    or any(not isinstance(n, str) or not 0 < len(n) <= 64 for n in notice["names"])):
+                raise ValueError("invalid action name conflicts")
+            if (track not in self.excluded and self.policy.get(track) not in ("off", "unavailable")
+                    and (not tracks or track in tracks)):
+                visible[track] = dict(names=list(notice["names"]), more=notice["more"])
+        if visible:
+            result["action_name_conflicts"] = visible
+
+    @staticmethod
+    def trim_conflict(result):
+        notices = result.get("action_name_conflicts", {}).values()
+        largest = max(notices, key=lambda n: len(n["names"]), default=None)
+        if not largest or not largest["names"]:
+            return False
+        largest["names"].pop()
+        largest["more"] = True
+        return True
+
     def show(self, build=False, multiplayer=False):
         m = self.info
         result = dict(id=m["id"], saved=self.saved_local, map=m["map"], duration=round(m["duration"], 3),
                       save=round(m["save"], 3), drops=m["drops"], mode=m["mode"])
+        self.add_action_conflicts(result)
+        if self.at_most():
+            result["drops_at_most"] = True
+        if self.ended_early():
+            result["ended_early"] = self.ended_early()
         if self.excluded:
             result["drop_scope"] = "visible_tracks"
+        if self.policy:
+            result["coverage"] = "custom"
+            result["disabled"] = sorted(k for k, v in self.policy.items() if v == "off" and k not in self.excluded)
+        if "requested_history_s" in m:
+            result["requested_history_s"] = m["requested_history_s"]
+            result["history_reason"] = m.get("history_reason", "unknown")
         if "tail_actual" in m:
             result.update(tail_requested=m["tail_requested"], tail_actual=m["tail_actual"])
         if "network" in m:
@@ -290,7 +470,7 @@ class Clip:
             raise ValueError("clip has no multiplayer metadata")
         if "capture_detail" in m:
             result["capture_detail"] = m["capture_detail"]
-        if "network" in m and "peers" not in self.excluded:
+        if "network" in m and "peers" not in self.excluded and not self.omissions({"peers"}):
             result["network"] = {p:{k:v for k,v in settings.items()
                 if k.startswith("NetPkt") or k in ("seat","transport","status","WorldId","PIEInstance") or v}
                 for p,settings in m["network"].items()}
@@ -308,7 +488,7 @@ class Clip:
                 result["gaps"] = {k:v for k,v in m["gaps"].items() if k.lower() not in self.excluded}
             if self.share["note"]:
                 result["note"] = self.share["note"]
-            if "mouse_axes" in m and "keys" not in self.excluded:
+            if "mouse_axes" in m and "keys" not in self.excluded and not self.omissions({"keys"}):
                 result["mouse"] = dict(axes=m["mouse_axes"], up=m["wheel_up"], down=m["wheel_down"])
             if "highlights" in m:
                 visible = [r for r in m["highlights"] if r["track"].lower() not in self.excluded]
@@ -349,8 +529,13 @@ class Clip:
                 result["peer_fields"] = "source=view action=pawn_owner"
         while not fits(result, 2048 if "network" in result or multiplayer else 1024):
             result["shortened"] = True
+            if self.trim_conflict(result):
+                continue
             if result.get("rows"):
                 result["rows"].pop()
+            elif "disabled" in result:
+                del result["disabled"]
+                result["coverage"] = "see clip coverage"
             elif "network" in result:
                 del result["network"]
                 result["network_omitted"]=True
@@ -366,14 +551,33 @@ class Clip:
         return result
 
     def payload(self, block):
-        if not re.fullmatch(r"[0-9]{5}\.json", block["file"]):
-            raise ValueError("invalid block name")
         self.decoded += 1
-        payload = load(self.base / block["file"], block["crc"])
+        payload = read_block(self.base, block)
         rows = payload.get("rows")
         if (not isinstance(rows, list) or len(rows) != block["n"]
                 or any(not isinstance(row, dict) for row in rows)):
             raise ValueError("invalid clip rows")
+        if self.policy:
+            track = block["track"].lower()
+            if (("axes" in payload and track != "keys") or
+                    ("held" in payload and track not in ("actions", "keys")) or
+                    any(row.get("track", track) != track or
+                        (track != "keys" and "key" in row) or
+                        (track == "aim" and self.policy[track] == "edge" and
+                         str(row.get("source")).lower() == "follow") or
+                        (track == "environment" and self.policy[track] == "basic" and
+                         str(row.get("data", {}).get("field")).lower() == "overlaps") or
+                        (track == "adapters" and self.policy[track] == "events" and
+                         (row["event"].lower() in ("snapshot", "probe") or
+                          (row["event"].lower() == "fact" and "pawn" in row.get("data", {})))) or
+                        any(type(row[k]) not in (int, float) for k in ("from", "t", "last") if k in row) or
+                        not 0 <= row.get("from", row["t"]) <= row["t"] <= row.get("last", row["t"]) <= self.info["duration"]
+                        for row in rows)):
+                raise ValueError("invalid Custom payload")
+        if block["track"].lower() == "markers" and ("peers" in self.excluded or self.omissions({"peers"})):
+            for row in rows:
+                if str(row.get("event", "")).lower() == "fixture":
+                    row.pop("data", None)
         return payload
 
     def event(self, anchor):
@@ -394,6 +598,11 @@ class Clip:
         return row["t"], row["seq"]
 
     def impact(self, args):
+        required = {"anim", "contacts", "fx"}
+        if self.policy and required & self.excluded:
+            raise ValueError("track unavailable")
+        if self.omissions(required):
+            return dict(id=args.id, status="unavailable", unavailable=self.omissions(required))
         if not 0 <= args.max_ms <= 30000:
             raise ValueError("invalid timing limit")
         events = [self.event(key) for key in (args.input, args.montage, args.contact, args.activation)]
@@ -412,6 +621,8 @@ class Clip:
         ms = (fx["sim"] - hit["sim"]) * 1000
         result = dict(id=args.id, ordered=ordered, elapsed_ms=round(ms, 4), max_ms=args.max_ms,
                       timing="unknown", same_attack="unverified", drops=self.info.get("drops"), rows=[])
+        if self.at_most():
+            result["drops_at_most"] = True
         if self.excluded:
             result["drop_scope"] = "visible_tracks"
         if result["drops"] == 0 and hit.get("count", 1) == 1:
@@ -465,7 +676,7 @@ class Clip:
                 if inspect_block:
                     inspect_block(block, payload)
                 identity = {}
-                if self.info["schema"] == 2 and track in ("motion", "actions", "keys", "input"):
+                if self.pawns and track in ("motion", "actions", "keys", "input"):
                     if "possession" in payload:
                         identity = dict(possession=payload["possession"], body_kind=payload.get("body_kind"))
                         if (type(identity["possession"]) is not int or identity["possession"] < 1 or
@@ -473,7 +684,7 @@ class Clip:
                             raise ValueError("invalid clip possession")
                     elif track in ("motion", "actions"):
                         raise ValueError("missing clip possession")
-                axes = payload.get("axes") if track == "keys" and self.info["schema"] == 2 else None
+                axes = payload.get("axes") if track == "keys" and self.pawns else None
                 if (payload.get("held") or axes) and not a.at and start <= block["from"] <= end:
                     baseline = dict(t=block["from"], seq=-1, event="baseline", held=payload.get("held", {}), track=track, **identity)
                     if axes:
@@ -515,6 +726,8 @@ class Clip:
     def source_coverage(self, args):
         if "adapters" in self.excluded:
             raise ValueError("track unavailable")
+        if self.policy and self.policy["adapters"] != "samples":
+            raise ValueError("adapter samples unavailable in Custom")
         query = argparse.Namespace(tracks="adapters", severity=None, object=None, fields=None,
                                    start=None, to=None, at=None, around=None)
         sources = {}
@@ -553,6 +766,8 @@ class Clip:
                 item["clipped"] = True
                 previous.pop(key, None)
         result = dict(id=args.id, rows=[], adapter_drops=self.info.get("gaps", {}).get("adapters", 0))
+        if self.at_most("adapters"):
+            result["adapter_drops_at_most"] = True
         tag = hashlib.sha256(compact([args.id, self.share["revision"], sorted(self.excluded), "sources"]).encode()).hexdigest()[:12]
         if args.cursor and not re.fullmatch(tag + r"-[0-9]{1,3}", args.cursor):
             raise ValueError("expired or mismatched cursor")
@@ -576,7 +791,28 @@ class Clip:
         # Paused throughout, or shorter than one tick. Then nobody's movement could be sampled.
         if len(times) > 1 and len(set(times)) == 1:
             return "game_time_stood_still"
-        return "no_pawn_sampled" if self.info["schema"] == 2 else "no_walking_character_sampled"
+        return "no_pawn_sampled" if self.pawns else "no_walking_character_sampled"
+
+    def loss_window(self, track):
+        windows = self.info.get("loss_windows")
+        window = windows.get(track) if isinstance(windows, dict) else None
+        if isinstance(window, dict):
+            first, last = window.get("first"), window.get("last")
+            if (window.get("reason") in ("block_bytes", "block_rows", "frame_limit", "incident_limit",
+                                        "track_limit", "window_boundary", "recording_limit", "multiple")
+                    and all(type(t) in (int, float) for t in (first, last))
+                    and 0 <= first <= last <= self.info["duration"]):
+                if "ranges" in window:
+                    spans = window["ranges"]
+                    if (not isinstance(spans, list) or not 1 <= len(spans) <= 16
+                            or any(not isinstance(pair, list) or len(pair) != 2
+                                   or any(type(t) not in (int, float) for t in pair)
+                                   or not first <= pair[0] <= pair[1] <= last for pair in spans)
+                            or spans[0][0] != first or spans[-1][1] != last
+                            or any(a[1] >= b[0] for a, b in zip(spans, spans[1:]))):
+                        return None
+                return window
+        return None
 
     def coverage(self):
         m = self.info
@@ -588,7 +824,7 @@ class Clip:
             "environment": "floor_volume", "gas": "sampled_specs_tags",
             "anim": "montages", "fx": "tracked_components" if current else "player_only",
             "diagnostics": "filtered_logs", "markers": "recorder"}
-        if m["schema"] == 2:
+        if self.pawns:
             descriptions["motion"] = "possessed_pawn_camera"
         if "network" in m:
             descriptions.update(peers="replicated_pawn_roots",peer_input="local_action_changes",
@@ -597,24 +833,44 @@ class Clip:
             descriptions["adapters"] = "project_capabilities"
         if m.get("presentation") == "nearby_world_and_tracked":
             descriptions.update(visuals="component_hints",fx="nearby_and_tracked")
+        if self.policy:
+            descriptions.update(adapters="project_capabilities", visuals="component_hints",
+                                peers="replicated_pawn_roots", peer_input="local_action_changes")
         result = dict(id=m["id"], mode=m["mode"], drops=m["drops"], rows=[])
+        self.add_action_conflicts(result)
+        if self.at_most():
+            result["drops_at_most"] = True
+        if self.ended_early():
+            result["ended_early"] = self.ended_early()
         if self.excluded:
             result["drop_scope"] = "visible_tracks"
         full = m.get("capture_detail", m["mode"]) == "Full"
         for track, scope in descriptions.items():
             row = {"track": track}
+            if track in result.get("action_name_conflicts", {}):
+                row["action_name_conflicts"] = result["action_name_conflicts"][track]
             if track == "adapters":
                 row["source"] = "adapter"
             if track in self.excluded:
                 row["status"] = "excluded"
+            elif self.policy.get(track) == "off":
+                row.update(status="disabled", reason="custom")
+            elif self.policy.get(track) == "unavailable":
+                row.update(status="unavailable", reason="context")
             elif not current and track in ("keys","state","actors","aim","environment","gas"):
                 row["status"] = "unsupported"
-            elif (track == "visuals" and not full) or (track == "keys" and not m.get("viewport_keys")) or (
+            elif (track == "visuals" and not full and not self.policy) or (track == "keys" and not m.get("viewport_keys")) or (
                     not current and track in ("anim", "fx") and not full):
                 row["status"] = "disabled"
             else:
+                if self.policy:
+                    row["detail"] = self.policy[track]
+                    if track == "environment" and self.policy[track] == "basic":
+                        row["overlaps"] = "disabled (custom)"
+                if track in ("keys", "actions") and track in m.get("input_transitions", []):
+                    row["partial"] = "focus or settings changed"
                 count = m["counts"].get(track, 0)
-                if track == "motion" and m["schema"] == 2:
+                if track == "motion" and self.pawns:
                     count = m.get("motion_samples")
                     if type(count) is not int or not 0 <= count <= m["counts"].get(track, 0):
                         raise ValueError("invalid motion sample count")
@@ -626,17 +882,15 @@ class Clip:
                     row["reason"] = self.no_motion()
                 if lost:
                     row["lost"] = lost
-                    windows = m.get("loss_windows")
-                    window = windows.get(track) if isinstance(windows, dict) else None
-                    if isinstance(window, dict):
-                        first, last = window.get("first"), window.get("last")
-                        if (window.get("reason") in ("block_bytes", "block_rows", "frame_limit",
-                                                     "incident_limit", "track_limit", "window_boundary", "multiple")
-                                and all(type(t) in (int, float) for t in (first, last))
-                                and 0 <= first <= last <= m["duration"]):
-                            row.update(loss_reason=window["reason"], first_loss_s=round(first, 4),
-                                       last_loss_s=round(last, 4))
+                    if self.at_most(track):
+                        row["lost_at_most"] = True
+                    if window := self.loss_window(track):
+                        row.update(loss_reason=window["reason"], first_loss_s=round(window["first"], 4),
+                                   last_loss_s=round(window["last"], 4))
             result["rows"].append(row)
+        # The track row shares its notice with the header. Shorten both together.
+        while "action_name_conflicts" in result and not fits(result) and self.trim_conflict(result):
+            pass
         return result
 
     def summary(self, args):
@@ -665,6 +919,11 @@ class Clip:
         origin=None
         previous=None
         last_display=-1
+        motion_loss = []
+        if "motion" in allowed and self.info.get("gaps", {}).get("motion"):
+            # Legacy clips may have a count but no reliable time bounds.
+            window = self.loss_window("motion") or {"first":0, "last":self.info["duration"]}
+            motion_loss = window.get("ranges", [(window["first"], window["last"])])
         last = stall = None
         moving = flagged = False
         animations = []
@@ -695,23 +954,28 @@ class Clip:
                     continue
                 if not columns:
                     origin=t
-                columns.setdefault(peer,{"offset_ms":round((t-origin)*1000,1)})[row["action"]]=[
-                    round(x,1) for x in row["pos"]]
+                if "pos" in row:
+                    columns.setdefault(peer,{"offset_ms":round((t-origin)*1000,1)})[row["action"]]=[
+                        round(x,1) for x in row["pos"]]
                 continue
             if track=="keys" and row.get("WorldId"):
                 if (not requested or row["source"] in requested) and event in ("down","up","axis"):
                     yield 0,dict(out,peer=row["source"],key=row.get("key"),**(
-                        {"value":row["value"]} if event=="axis" else {}))
+                        {"value":row.get("value")} if event=="axis" else {}))
                 continue
             if track=="peer_input":
                 if not requested or row["source"] in requested:
-                    yield 0,dict(out,peer=row["source"],action=row["action"],value=row["value"])
+                    yield 0,dict(out,peer=row["source"],action=row["action"],value=row.get("value"))
                 continue
             if track == "motion" and event == "sample":
-                pos = row["pos"]
-                if last and self.info["schema"] == 2 and ("velocity" not in row or "velocity" not in last or
-                             ("sim" in row and "sim" in last and row["sim"] <= last["sim"]) or
-                             self.info.get("gaps", {}).get("motion")):
+                pos = row.get("pos")
+                if pos is None:
+                    last = stall = None
+                    continue
+                if last and any(last["t"] <= end and t >= start for start, end in motion_loss):
+                    last = stall = None
+                if last and ("velocity" not in row or "velocity" not in last or
+                             (self.pawns and "sim" in row and "sim" in last and row["sim"] <= last["sim"])):
                     last = stall = None
                 if last:
                     dt = t - last["t"]
@@ -729,9 +993,11 @@ class Clip:
                     flagged = True
                     yield 0, dict(out, event="stuck_candidate", since=round(stall[0],3))
             elif track == "actions":
-                if event == "reset":
+                # A named reset ends that action only, so it reads like its release below.
+                if event == "reset" and not row.get("action"):
                     moving = False
-                values = row.get("held", {}) if event=="baseline" else {row.get("action",""):row.get("value",[])}
+                values = row.get("held", {}) if event=="baseline" else {
+                    row.get("action",""):[] if event=="reset" else row.get("value",[])}
                 for action, value in values.items():
                     if action.lower() in ("move","ia_move","ia_movement"):
                         moving = math.hypot(*value) > .25
@@ -779,18 +1045,19 @@ class Clip:
                     if data.get("clipped") or row.get("partial_group"):
                         point["partial_group"] = True
                 prior = snapshots.pop(key, None)
-                if data["status"] == "ok" and not data.get("truncated"):
+                fields = data.get("fields")
+                if data["status"] == "ok" and not data.get("truncated") and isinstance(fields, dict):
                     if prior:
                         adjacent = (prior[2] is None and end_tick is None) or (
                             prior[2] is not None and end_tick is not None and prior[2]+1 == row["tick"])
                         if prior[0] != data["generation"] or not adjacent:
                             point["discontinuity"] = True
-                        elif compact(prior[1]) != compact(data["fields"]):
+                        elif compact(prior[1]) != compact(fields):
                             point["before"] = prior[1]
                     if len(snapshots) >= 512:
                         snapshots.clear()
                     if not data.get("clipped"):
-                        snapshots[key] = data["generation"], data["fields"], end_tick
+                        snapshots[key] = data["generation"], fields, end_tick
                 yield 0, point
             elif track=="markers" or (track=="actors" and event not in ("sample","baseline","travel")):
                 yield 0, dict(out, object=data.get("object","")[:64])
@@ -814,12 +1081,32 @@ class Clip:
                 raise ValueError("expired or mismatched cursor")
             resume, offset = int(match[1]), int(match[2])
         result = dict(id=args.id, drops=self.info["drops"], rows=[])
+        if self.at_most():
+            result["drops_at_most"] = True
         if self.excluded:
             result["drop_scope"] = "visible_tracks"
+        if self.policy:
+            requested = {"diagnostics"} if args.severity else names(args.tracks)
+            if requested & self.excluded:
+                raise ValueError("track unavailable")
+            if args.object and not requested:
+                requested = {"objects"}
+            missing = self.omissions(requested)
+            if missing:
+                result["unavailable"] = missing
+                if requested == missing.keys():
+                    result["status"] = "unavailable"
+                    return result
         if args.operation == "summarize":
             result["inferences"] = "candidates"
         if args.operation == "inspect":
             result["anchor"] = args.event
+        if args.operation in ("read", "summarize"):
+            selected = {"diagnostics"} if args.severity else names(args.tracks)
+            self.add_action_conflicts(result, selected or ({"objects"} if args.object else None))
+            # Reserve space for at least one fragment and its continuation cursor.
+            while not fits(result, 800) and self.trim_conflict(result):
+                pass
         # Stream time blocks. Large values continue as fragments of a JSON row.
         def pieces():
             stream = self.summary(args) if args.operation == "summarize" else self.rows(args, resume)
@@ -832,12 +1119,13 @@ class Clip:
                         point["ms"] = round((data["to_sim"] - data["from_sim"]) * 1000, 1)
                     row = dict(seq=row["seq"], id=f"e{row['seq']}", t=round(row.get("from", row["t"]), 3),
                                **point, **({"partial": True} if row.get("partial_group") else {}))
-                if fits(row, 1580):
+                if fits(row, 1580) and fits(dict(result, rows=[row], next="x"*32)):
                     yield group, row
                 else:
                     raw = compact(row)
-                    for i in range(0, len(raw), 520):
-                        yield group, dict(seq=row["seq"], offset=i, fragment=raw[i:i+520], more=i+520 < len(raw))
+                    width = 160 if result.get("unavailable") or result.get("action_name_conflicts") else 520
+                    for i in range(0, len(raw), width):
+                        yield group, dict(seq=row["seq"], offset=i, fragment=raw[i:i+width], more=i+width < len(raw))
         rows = result["rows"]
         for group, items in itertools.groupby(pieces(), key=lambda item: item[0]):
             for i, (_, row) in enumerate(items):

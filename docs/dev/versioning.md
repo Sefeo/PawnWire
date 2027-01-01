@@ -44,7 +44,7 @@ Product versions identify releases. Each interface has its own compatibility rul
 | Interface | Decision |
 |---|---|
 | Live protocol | Raise the C++ and Python constants together if either older side could misread a message. An optional field or new operation alone needs no bump. |
-| Clip schema | Change it when the stored format requires different interpretation. Update the writer and both readers. Test old clips and explicit refusal of unknown formats. |
+| Clip schema | Change it when the stored format requires different interpretation. Update the writer and both readers. Every clip is written in schema 4. Schemas 1 to 3 stay readable. Test old clips and explicit refusal of unknown formats. |
 | Case format | Version 1 selects single-player cases and version 2 selects multiplayer. Preserve both. Introduce another format only with a defined reader and compatibility plan. |
 | Compiled adapter | When the checked declarations change, increment `PAWNWIRE_ADAPTER_VERSION`, add the new declaration fingerprint to [the version tests](../../tests/test_versions.py) and verify stale adapters require a rebuild. Never overwrite the old fingerprint to make a test pass. |
 | JSON adapter | Version the file format independently of the compiled header. Preserve existing declarations or provide a tested migration. |

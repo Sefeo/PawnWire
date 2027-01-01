@@ -26,9 +26,11 @@ void FRecorder::SetKeys(bool Enable)
 {
     if (bKeys == Enable) return;
     bKeys = Enable;
+    ++InputEpoch;
     Probes.Previous.Reset();
     Probes.Held.Reset();
     Probes.Axes.Reset();
+    if (FullProbes) FullProbes->Axes.Reset();
     if (Current && InPlay())
         Add(Make(TEXT("keys"),Enable ? TEXT("resume") : TEXT("reset"),TEXT("settings")));
 }
@@ -37,8 +39,10 @@ void FRecorder::InputFocus(bool Private)
 {
     if (!Current || Probes.bPrivate == Private) return;
     Probes.bPrivate = Private;
+    if (FullProbes) FullProbes->bPrivate=Private;
     Probes.Held.Reset();
     Probes.Axes.Reset();
+    if (FullProbes) FullProbes->Axes.Reset();
     Probes.Previous.Reset();
     Held.Reset();
     if (bKeys) Add(Make(TEXT("keys"),Private ? TEXT("reset") : TEXT("resume"),TEXT("focus")));
@@ -49,6 +53,7 @@ void FRecorder::Button(FKey Key,bool Down,FName Source)
 {
     if (!Current || !Key.IsValid() || Probes.bPrivate) return;
     Probes.bEdge = true;
+    if (FullProbes) FullProbes->bEdge=true;
     if (!bKeys) return;
     auto E = Make(TEXT("keys"),Down ? TEXT("down") : TEXT("up"),Source);
     E.Action = Key.GetFName();
@@ -63,7 +68,12 @@ void FRecorder::Axis(FKey Key,float Delta)
     InputFocus(PrivateInput());
     if (Probes.bPrivate) return;
     if (Probes.Axes.Num() >= 32 && !Probes.Axes.Contains(Key.GetFName())) { Drop(TEXT("keys")); return; }
-    if (!Key.IsGamepadKey()) { Probes.Axes.FindOrAdd(Key.GetFName()) += Delta; return; }
+    if (!Key.IsGamepadKey())
+    {
+        Probes.Axes.FindOrAdd(Key.GetFName())+=Delta;
+        if (FullProbes) FullProbes->Axes.FindOrAdd(Key.GetFName())+=Delta;
+        return;
+    }
     // A stick reports an absolute state. Never strand a neutral edge in the mouse accumulator.
     const FName Name=Key.GetFName();
     if (Probes.Previous.Num()>=32 && !Probes.Previous.Contains(Name)) { Drop(TEXT("keys")); return; }
@@ -79,11 +89,46 @@ void FRecorder::Axis(FKey Key,float Delta)
     if (Add(MoveTemp(E))!=INDEX_NONE) Probes.Previous.Add(Name,Delta);
 }
 
+ECaptureView FProbes::View(const FRecorder& R) const
+{
+    return Manual ? ECaptureView::Manual : R.FullProbes ? ECaptureView::Rolling : ECaptureView::Both;
+}
+
+bool FProbes::Detailed(const FRecorder& R,FName Track) const
+{
+    return Manual || (!R.FullProbes && R.Detailed(Track));
+}
+
+int32 FProbes::EmitRow(FRecorder& R,FObservation E) const
+{
+    E.View=View(R);
+    return R.Add(MoveTemp(E));
+}
+
+void FProbes::Lost(FRecorder& R,FName Track) const
+{
+    R.Drop(Track,1,TEXT("track_limit"),View(R));
+}
+
+FActorHooks::FConsumer& FProbes::Consumer(FRecorder& R) const
+{
+    return Manual ? R.HooksLive.Manual : R.HooksLive.History;
+}
+
 void FProbes::Start(FRecorder& R)
 {
+    if (!R.Retains(TEXT("actors"))) return;
     R.HooksLive.Start(R.World.Get());
-    auto& Sink=R.HooksLive.History;
-    Sink.Hit=[&R](AActor* A,AActor* B,const FHitResult& H){ R.Listener->Hit(A,B,FVector::ZeroVector,H); };
+    auto& Sink=Consumer(R);
+    Sink.Hit=[this,&R](AActor* A,AActor* B,const FHitResult& H){
+        if (++(Manual ? R.ManualFrameBudget : R.FrameBudget)>20) { Lost(R,TEXT("actors")); return; }
+        auto E=R.Make(TEXT("actors"),TEXT("hit"),TEXT("callback"));
+        E.Detail=MakeShared<FJsonObject>();
+        E.Detail->SetStringField(TEXT("object"),GetNameSafe(A));
+        E.Detail->SetStringField(TEXT("other"),GetNameSafe(B));
+        FSample::Vector(E.Detail,TEXT("impact"),H.ImpactPoint);
+        EmitRow(R,MoveTemp(E));
+    };
     Sink.Spawn=[this,&R](AActor* A){
         if (!R.Player.IsValid() || !IsValid(A) || A == R.Player.Get()) return;
         const bool Owned = A->IsOwnedBy(R.Player.Get()) || A->GetInstigator() == R.Player.Get();
@@ -102,7 +147,7 @@ void FProbes::Start(FRecorder& R)
             E.Detail = MakeShared<FJsonObject>();
             E.Detail->SetStringField(TEXT("object"),Actors[I].Name);
             FSample::Vector(E.Detail,TEXT("pos"),A->GetActorLocation());
-            R.Add(MoveTemp(E));
+            EmitRow(R,MoveTemp(E));
             Actors.RemoveAtSwap(I);
         }
     };
@@ -110,17 +155,17 @@ void FProbes::Start(FRecorder& R)
 
 void FProbes::Stop(FRecorder& R)
 {
-    R.HooksLive.Stop(R.HooksLive.History);
+    R.HooksLive.Stop(Consumer(R));
     *this = FProbes();
 }
 
 void FProbes::Track(FRecorder& R,AActor* A,FName Event)
 {
-    if (!IsValid(A) || A == R.Player.Get() || Actors.ContainsByPredicate([A](const FTracked& T){return T.Actor.Get()==A;})) return;
+    if (!R.Retains(TEXT("actors")) || !IsValid(A) || A == R.Player.Get() || Actors.ContainsByPredicate([A](const FTracked& T){return T.Actor.Get()==A;})) return;
     if (A->IsA<APlayerCameraManager>() || A->IsA<AController>() || A->IsA<AHUD>() || A->IsA<APlayerState>() ||
         A->IsA<APhysicsVolume>() || (A->GetRootComponent() && A->GetRootComponent()->Mobility==EComponentMobility::Static)) return;
-    if (++R.FrameBudget > 24) { R.Drop(TEXT("actors")); return; }
-    if (Actors.Num() >= (R.FullCapture() ? 12 : 6))
+    if (++(Manual ? R.ManualFrameBudget : R.FrameBudget) > 24) { Lost(R,TEXT("actors")); return; }
+    if (Actors.Num() >= (Detailed(R,TEXT("actors")) ? 12 : 6))
     {
         // Prefer a fresh owned actor over a stale, unrelated nearby observation.
         int Victim = INDEX_NONE;
@@ -131,12 +176,12 @@ void FProbes::Track(FRecorder& R,AActor* A,FName Event)
                 !Candidate->IsOwnedBy(R.Player.Get()) && Candidate->GetAttachParentActor()!=R.Player.Get()))
             { Victim=I; break; }
         }
-        if (Victim==INDEX_NONE || R.FrameBudget>24) { R.Drop(TEXT("actors")); return; }
+        if (Victim==INDEX_NONE || (Manual ? R.ManualFrameBudget : R.FrameBudget)>24) { Lost(R,TEXT("actors")); return; }
         auto End = R.Make(TEXT("actors"),TEXT("watch_end"),TEXT("capacity"));
         End.Detail = MakeShared<FJsonObject>();
         End.Detail->SetStringField(TEXT("object"),Actors[Victim].Name);
-        R.Add(MoveTemp(End));
-        if (Actors[Victim].Actor.IsValid()) R.HooksLive.Watch(R.HooksLive.History,Actors[Victim].Actor.Get(),false);
+        EmitRow(R,MoveTemp(End));
+        if (Actors[Victim].Actor.IsValid()) R.HooksLive.Watch(Consumer(R),Actors[Victim].Actor.Get(),false);
         for (int I=Travel.Num()-1;I>=0;--I)
             if (Travel[I].Owner==Actors[Victim].Actor)
             {
@@ -150,7 +195,7 @@ void FProbes::Track(FRecorder& R,AActor* A,FName Event)
     T.Updated = FPlatformTime::Seconds();
     T.Name = A->GetName().Left(128);
     T.Position = A->GetActorLocation();
-    R.HooksLive.Watch(R.HooksLive.History,A);
+    R.HooksLive.Watch(Consumer(R),A);
     Consider(R,A->GetRootComponent(),true);
     ConsiderChildren(R,A);
     auto E = R.Make(TEXT("actors"),Event,TEXT("observed"));
@@ -159,7 +204,7 @@ void FProbes::Track(FRecorder& R,AActor* A,FName Event)
     E.Detail->SetStringField(TEXT("class"),A->GetClass()->GetPathName().Left(256));
     E.Detail->SetNumberField(TEXT("uid"),A->GetUniqueID());
     FSample::Vector(E.Detail,TEXT("pos"),T.Position);
-    R.Add(MoveTemp(E));
+    EmitRow(R,MoveTemp(E));
 }
 
 void FProbes::ConsiderChildren(FRecorder& R,AActor* A)
@@ -174,7 +219,7 @@ void FProbes::ConsiderChildren(FRecorder& R,AActor* A)
 
 void FProbes::Consider(FRecorder& R,USceneComponent* Part,bool Root)
 {
-    if (!IsValid(Part) || !Part->IsRegistered() || Part->Mobility==EComponentMobility::Static ||
+    if (!R.Retains(TEXT("actors")) || !IsValid(Part) || !Part->IsRegistered() || Part->Mobility==EComponentMobility::Static ||
         !R.World.IsValid() || !R.Player.IsValid()) return;
     auto* A=Part->GetOwner();
     if (!IsValid(A) || A==R.Player.Get() || (!Root && A->GetRootComponent()==Part) ||
@@ -183,7 +228,7 @@ void FProbes::Consider(FRecorder& R,USceneComponent* Part,bool Root)
     const FVector Pos=Bounds ? Part->Bounds.Origin : Part->GetComponentLocation();
     if (!Root && (!Part->IsVisible() || Part->Bounds.SphereRadius>1500 ||
         FVector::DistSquared(Pos,R.Player->GetActorLocation())>FMath::Square(5000.))) return;
-    const int Limit=R.FullCapture() ? 12 : 6;
+    const int Limit=Detailed(R,TEXT("actors")) ? 12 : 6;
     int Used=0;
     for (auto& T:Travel)
     {
@@ -210,8 +255,8 @@ void FProbes::Emit(FRecorder& R,FTravel& T,FName Reason)
     // Ignore jitter and short idle animation. Limit extra detail allocations per chunk.
     if (T.Path>=10 && T.Peak>=100 && R.Current)
     {
-        const int Max=R.FullCapture() ? 24 : 12;
-        if (TravelRows>=Max || R.Current->Bytes>1600*1024) R.Drop(TEXT("actors"));
+        const int Max=Detailed(R,TEXT("actors")) ? 24 : 12;
+        if (TravelRows>=Max || R.Current->Bytes>1600*1024) Lost(R,TEXT("actors"));
         else
         {
             ++TravelRows;
@@ -233,7 +278,7 @@ void FProbes::Emit(FRecorder& R,FTravel& T,FName Reason)
             D->SetNumberField(TEXT("near_cm"),FMath::RoundToDouble(T.Closest));
             FSample::Vector(D,TEXT("start"),T.Start);
             FSample::Vector(D,TEXT("finish"),T.End);
-            R.Add(MoveTemp(E));
+            EmitRow(R,MoveTemp(E));
         }
     }
     T.Path=T.Peak=T.Native=0;
@@ -312,7 +357,7 @@ void FProbes::Measure(FRecorder& R,AActor* Destroyed)
 
 void FProbes::Components(FRecorder& R)
 {
-    if (R.FullCapture() && R.Blocker.IsValid())
+    if (Detailed(R,TEXT("state")) && R.Blocker.IsValid())
     {
         auto* C = R.Blocker.Get();
         const FString Flags = FString::Printf(TEXT("%d/%d/%d"),int32(C->GetCollisionEnabled()),
@@ -346,7 +391,7 @@ void FProbes::Aim(FRecorder& R,APlayerController* PC,double Now)
     const bool Edge = bEdge;
     bEdge = false;
     NextTrace = Now + .08;
-    Follow = Edge && R.FullCapture() ? Now + .18 : 0;
+    Follow = Edge && Detailed(R,TEXT("aim")) ? Now + .18 : 0;
     auto Trace = [&](FName Type,FVector Start,FVector Direction,float X,float Y)
     {
         FHitResult Hit;
@@ -379,7 +424,7 @@ void FProbes::Aim(FRecorder& R,APlayerController* PC,double Now)
             FSample::Vector(D,TEXT("impact"),Hit.ImpactPoint);
             if (Hit.PhysMaterial.IsValid()) D->SetStringField(TEXT("material"),Hit.PhysMaterial->GetName());
         }
-        R.Add(MoveTemp(E));
+        EmitRow(R,MoveTemp(E));
     };
     FVector Eye, Dir;
     FRotator Rotation;
@@ -393,7 +438,7 @@ void FProbes::Aim(FRecorder& R,APlayerController* PC,double Now)
 void FProbes::Sample(FRecorder& R,APlayerController* PC,double Now)
 {
     R.InputFocus(R.PrivateInput());
-    const bool Full = R.FullCapture();
+    const bool Full = Detailed(R,TEXT("state"));
     if (Now >= NextAxis && Axes.Num())
     {
         NextAxis = Now + (Full ? .016 : .05);
@@ -403,7 +448,7 @@ void FProbes::Sample(FRecorder& R,APlayerController* PC,double Now)
             auto E = R.Make(TEXT("keys"),TEXT("axis"),TEXT("viewport"));
             E.Action = Pair.Key;
             E.Position.X = Pair.Value;
-            R.Add(MoveTemp(E));
+            EmitRow(R,MoveTemp(E));
         }
         Axes.Reset();
     }
@@ -419,12 +464,13 @@ void FProbes::Sample(FRecorder& R,APlayerController* PC,double Now)
         State(R,PC,Now >= Baseline);
         if (Now >= Baseline) Baseline = Now+5;
     }
-    Aim(R,PC,Now);
-    Measure(R);
+    if (R.Retains(TEXT("aim"))) Aim(R,PC,Now);
+    else {bEdge=false;Follow=AimUntil=0;Target.Reset();}
+    if (R.Retains(TEXT("actors"))) Measure(R);
     for (auto& T : Actors)
     {
         AActor* A = T.Actor.Get();
-        if (!A || Now-T.Last < (Full ? .12 : .4)) continue;
+        if (!A || Now-T.Last < (Detailed(R,TEXT("actors")) ? .12 : .4)) continue;
         T.Last = Now;
         auto* Root = Cast<UPrimitiveComponent>(A->GetRootComponent());
         const bool Physics = Root && Root->IsSimulatingPhysics();
@@ -447,7 +493,7 @@ void FProbes::Sample(FRecorder& R,APlayerController* PC,double Now)
         D->SetBoolField(TEXT("collision"),A->GetActorEnableCollision());
         FSample::Vector(D,TEXT("pos"),T.Position);
         FSample::Vector(D,TEXT("velocity"),A->GetVelocity());
-        R.Add(MoveTemp(E));
+        EmitRow(R,MoveTemp(E));
     }
 }
 }

@@ -192,8 +192,7 @@ def call(*argv, make=Offline):
 
 
 @unittest.skipUnless(WINDOWS, "needs Windows")
-class StepsTest(unittest.TestCase):
-    """One whole rehearsal, then what it wrote and refused."""
+class RehearsalFixture(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
@@ -210,6 +209,14 @@ class StepsTest(unittest.TestCase):
         cls.destination = cls.root / "run"
         Offline.examples = cls.root / "adapters"
         cls.addClassCleanup(delattr, Offline, "examples")
+
+
+class StepsTest(RehearsalFixture):
+    """Share one complete run across the checks that inspect its outputs."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
         cls.code, cls.output = call("run", "--destination", cls.destination, "--wheel", cls.wheel, "--earlier", cls.earlier,
                                     "--engine", cls.engine)
 
@@ -249,6 +256,28 @@ class StepsTest(unittest.TestCase):
         self.assertIn("checkout: changed: cli/clips.py", said)
         self.assertIn("checkout: new: cli/new.py", said)
 
+    def test_the_powershell_scripts_pass_their_arguments_and_exit_codes(self):
+        folder = self.root / "by powershell"
+        code, said = script("Test-Distribution.ps1", "-Destination", folder, "-Wheel", self.wheel, "-EngineRoot", self.engine,
+                            "-Step", "cpp-install,cpp-update")
+        self.assertEqual(code, 3, said)
+        self.assertEqual({n: s["status"] for n, s in rehearsal.load(folder / "state.json")["steps"].items()},
+                         {"cpp-install": "open", "cpp-update": "open"}, said)
+        code, said = script("Test-RehearsalInputs.ps1", "-Rehearsal", self.destination, "-EngineRoot", self.engine,
+                            "-Wheel", self.wheel, "-Source", self.source)
+        self.assertEqual(code, 0, said)
+        self.assertIn("PASS Both: the wheel", said)
+        code, said = script("Test-RehearsalInputs.ps1", "-Rehearsal", self.destination, "-EngineRoot", self.engine,
+                            "-Wheel", self.earlier, "-Source", self.source)
+        self.assertEqual(code, 1, said)
+
+    def test_the_wheel_must_stay_the_same_file(self):
+        code, said = call("run", "--destination", self.destination, "--wheel", self.earlier, "bp-install")
+        self.assertEqual(code, 2, said)
+        self.assertIn("another --wheel", said)
+
+
+class ResumeTest(RehearsalFixture):
     def test_frozen_resume(self):
         engine = self.root / "frozen-engine"
         shutil.copytree(self.engine, engine)
@@ -327,41 +356,8 @@ class StepsTest(unittest.TestCase):
             next((run / "Prebuilt").rglob("*.dll")).unlink()
             self.assertIn("evidence changed", call("run", *args)[1])
 
-    def test_a_missing_step_and_a_missing_earlier_wheel_are_open(self):
-        folder = self.root / "open"
-        code, said = call("run", "--destination", folder, "--wheel", self.wheel, "--engine", self.engine, "cpp-install")
-        self.assertEqual(code, 3, said)
-        self.assertIn("there is no earlier wheel", said)
-        code, said = call("run", "--destination", folder, "cpp-update")
-        self.assertEqual(code, 3, said)
-        self.assertIn("it needs cpp-install, which is open", said)
-        self.assertEqual(call("list", "--destination", folder)[0], 3)
 
-    def test_an_open_editor_and_little_space_stop_a_step(self):
-        for name, value, words in (("open_editors", ["77"], "process 77"), ("free", 14, "14.0 GB free")):
-            stopped = type("Stopped", (Offline,), {name: value})
-            folder = self.root / f"stopped-{name}"
-            code, said = call("run", "--destination", folder, "--wheel", self.wheel, "--engine", self.engine,
-                              "bp-install", make=stopped)
-            self.assertEqual(code, 3, said)
-            self.assertIn(words, said)
-            self.assertFalse((folder / "BP game").exists())
-
-    def test_the_powershell_scripts_pass_their_arguments_and_exit_codes(self):
-        folder = self.root / "by powershell"
-        code, said = script("Test-Distribution.ps1", "-Destination", folder, "-Wheel", self.wheel, "-EngineRoot", self.engine,
-                            "-Step", "cpp-install,cpp-update")
-        self.assertEqual(code, 3, said)
-        self.assertEqual({n: s["status"] for n, s in rehearsal.load(folder / "state.json")["steps"].items()},
-                         {"cpp-install": "open", "cpp-update": "open"}, said)
-        code, said = script("Test-RehearsalInputs.ps1", "-Rehearsal", self.destination, "-EngineRoot", self.engine,
-                            "-Wheel", self.wheel, "-Source", self.source)
-        self.assertEqual(code, 0, said)
-        self.assertIn("PASS Both: the wheel", said)
-        code, said = script("Test-RehearsalInputs.ps1", "-Rehearsal", self.destination, "-EngineRoot", self.engine,
-                            "-Wheel", self.earlier, "-Source", self.source)
-        self.assertEqual(code, 1, said)
-
+class CookTest(RehearsalFixture):
     def test_the_cook_script(self):
         write(self.engine / "Engine/uat.py", COOK)
         write(self.engine / "Engine/Build/BatchFiles/RunUAT.bat",
@@ -446,10 +442,27 @@ class StepsTest(unittest.TestCase):
         self.assertIn("not as the installer left it", said)
         self.assertFalse((self.root / "cook-changed").exists())
 
-    def test_the_wheel_must_stay_the_same_file(self):
-        code, said = call("run", "--destination", self.destination, "--wheel", self.earlier, "bp-install")
-        self.assertEqual(code, 2, said)
-        self.assertIn("another --wheel", said)
+
+class PartialRunTest(RehearsalFixture):
+    def test_a_missing_step_and_a_missing_earlier_wheel_are_open(self):
+        folder = self.root / "open"
+        code, said = call("run", "--destination", folder, "--wheel", self.wheel, "--engine", self.engine, "cpp-install")
+        self.assertEqual(code, 3, said)
+        self.assertIn("there is no earlier wheel", said)
+        code, said = call("run", "--destination", folder, "cpp-update")
+        self.assertEqual(code, 3, said)
+        self.assertIn("it needs cpp-install, which is open", said)
+        self.assertEqual(call("list", "--destination", folder)[0], 3)
+
+    def test_an_open_editor_and_little_space_stop_a_step(self):
+        for name, value, words in (("open_editors", ["77"], "process 77"), ("free", 14, "14.0 GB free")):
+            stopped = type("Stopped", (Offline,), {name: value})
+            folder = self.root / f"stopped-{name}"
+            code, said = call("run", "--destination", folder, "--wheel", self.wheel, "--engine", self.engine,
+                              "bp-install", make=stopped)
+            self.assertEqual(code, 3, said)
+            self.assertIn(words, said)
+            self.assertFalse((folder / "BP game").exists())
 
     def test_an_adapter_without_the_limit_fails_the_shipping_build(self):
         for limited, expected in ((True, 0), (False, 1)):

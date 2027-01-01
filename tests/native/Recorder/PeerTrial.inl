@@ -255,3 +255,158 @@ static void TickTrial(FRecorder& Recorder)
         else Running=false;
     }
 }
+
+// A long recording for tests/long_run.py: two players, and on every tick for each of them one row per load report
+// and one from a mapped button which flips. It saves after the asked seconds of history and again five seconds later,
+// with known marks between. The load is fixed: more reports than these four can pass the block's detail limit.
+static int32 LongSeconds=0;
+static void TickLong(FRecorder& Recorder)
+{
+    constexpr int32 Hz=30, WarmFrames=10*Hz;
+    struct FSeat { APlayerController* PC; ACameraActor* Camera; ACharacter* Pawn; double Time=-1; };
+    static TArray<FSeat> Seats;
+    static TArray<ACharacter*> Pawns;
+    static FRegistrations Reports;
+    static int32 Frame=0, Marks=0, Saves=0, Saved=0;
+    static double Start=0, Asked[2]={};
+    static FString Ids[2];
+    static int64 Peak=0;
+    static bool Down=false;
+
+    if(!Stage)
+    {
+        TArray<APlayerController*> Controllers;
+        Pawns.Reset();
+        for(const auto& C:GEngine->GetWorldContexts())
+        {
+            UWorld* W=C.World();
+            if(!W || C.WorldType!=EWorldType::PIE || W->bIsTearingDown) continue;
+            if(W->GetNetMode()==NM_Client)
+            {
+                auto* PC=W->GetFirstPlayerController();
+                if(!PC || !PC->GetCharacter() || !PC->GetCharacter()->GetPlayerState() || !PC->PlayerCameraManager) return;
+                Controllers.Add(PC);
+            }
+            for(TActorIterator<ACharacter> It(W); It; ++It) if(It->GetPlayerState()) Pawns.Add(*It);
+        }
+        if(Controllers.Num()!=2 || Pawns.Num()!=6) return;
+        Controllers.Sort([](const APlayerController& A,const APlayerController& B){
+            return A.GetCharacter()->GetPlayerState()->GetPlayerId()<B.GetCharacter()->GetPlayerState()->GetPlayerId();
+        });
+        for(auto* PC:Controllers)
+        {
+            auto* Camera=PC->GetWorld()->SpawnActor<ACameraActor>();
+            PC->bAutoManageActiveCameraTarget=false;
+            PC->SetViewTarget(Camera);
+            Seats.Add({PC,Camera,PC->GetCharacter()});
+        }
+        for(auto* P:Pawns)
+        {
+            if(P->HasAuthority()) P->SetReplicateMovement(false);
+            P->GetCharacterMovement()->DisableMovement();
+            P->GetCharacterMovement()->SetComponentTickEnabled(false);
+        }
+        // The button of each player: its action changes, and with it one row, on every tick.
+        for(const auto& S:Seats)
+        {
+            auto* Subsystem=ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(S.PC->GetLocalPlayer());
+            if(!Subsystem) { UE_LOG(LogTemp,Error,TEXT("PW_LONG no input subsystem")); Running=false; return; }
+            auto* Context=NewObject<UInputMappingContext>();
+            Context->MapKey(NewObject<UInputAction>(Context,TEXT("IA_LongTap")),EKeys::U);
+            Subsystem->AddMappingContext(Context,101);
+        }
+        int32 Loads=4;
+        FParse::Value(FCommandLine::Get(),TEXT("PawnWireLongReports="),Loads);
+        Loads=FMath::Clamp(Loads,1,16);
+        Recorder.SetSeconds(600);
+        Recorder.EveryTick(true);
+        for(int32 I=0;I<Loads;++I)
+            Reports.AddCaptureReport(FString::Printf(TEXT("test.load%d"),I),[](const AActor& Actor){
+                auto D=MakeShared<FJsonObject>();
+                D->SetNumberField(TEXT("frame"),GFrameCounter);
+                D->SetNumberField(TEXT("seconds"),Actor.GetWorld()->GetTimeSeconds());
+                D->SetStringField(TEXT("label"),TEXT("long"));
+                return D;
+            },TEXT("PlayerController"),[](const UWorld& W,bool&)->const AActor* { return W.GetFirstPlayerController(); });
+        UE_LOG(LogTemp,Display,TEXT("PW_LONG start seconds=%d reports=%d"),LongSeconds,Loads);
+        Stage=1;
+    }
+    // A stale clock means that PIE did not advance. The script waits with it.
+    for(const auto& S:Seats) if(S.PC->GetWorld()->GetTimeSeconds()==S.Time) return;
+    for(auto& S:Seats) S.Time=S.PC->GetWorld()->GetTimeSeconds();
+#if ENABLE_LOW_LEVEL_MEM_TRACKER
+    if(FLowLevelMemTracker::IsEnabled())
+    {
+        static const FName Tag(TEXT("PawnWireCapture"));
+        auto& Tracker=FLowLevelMemTracker::Get();
+        Peak=FMath::Max3(Peak,Tracker.GetTagAmountForTracker(ELLMTracker::Default,Tag,ELLMTagSet::None),
+            Tracker.GetTagAmountForTracker(ELLMTracker::Default,Tag,ELLMTagSet::None,UE::LLM::ESizeParams::ReportPeak));
+    }
+#endif
+    const double Now=FPlatformTime::Seconds();
+    const double Angle=2*PI*(Frame%(10*Hz))/(10.*Hz);
+    const int32 FirstId=Seats[0].Pawn->GetPlayerState()->GetPlayerId();
+    for(auto* P:Pawns)
+    {
+        const double Sign=P->GetPlayerState()->GetPlayerId()==FirstId ? 1. : -1.;
+        P->SetActorLocationAndRotation(FVector(300*FMath::Sin(Angle),Sign*170,310+90*FMath::Max(0.,FMath::Sin(Angle*3))),
+            FRotator(0,90*FMath::Sin(Angle),0),false,nullptr,ETeleportType::TeleportPhysics);
+    }
+    for(auto& S:Seats)
+    {
+        const FRotator Rotation(-12+6*FMath::Sin(Angle*2),45*FMath::Cos(Angle),0);
+        S.Camera->SetActorLocationAndRotation(S.Pawn->GetActorLocation()+FVector(0,0,60)-Rotation.Vector()*350,Rotation);
+        S.PC->SetControlRotation(Rotation);
+    }
+    Down=!Down;
+    for(auto& S:Seats)
+        if(S.PC->PlayerInput) S.PC->PlayerInput->InputKey(FInputKeyEventArgs::CreateSimulated(EKeys::U,
+            Down ? IE_Pressed : IE_Released,Down ? 1.f : 0.f,1));
+    if(++Frame<WarmFrames) return;
+    if(!Start) Start=Now;
+    const double Kept=Recorder.Kept();
+
+    // Known events: near the start, in the middle, just before the first save and between the two saves.
+    const double At[]={FMath::Min(10.,LongSeconds*.4),LongSeconds*.5,LongSeconds-3.};
+    const bool MarkDue=Saves==0 ? Marks<3 && Kept>=At[Marks] : Saves==1 && Marks==3 && Now-Asked[0]>=3;
+    if(MarkDue && Recorder.Bookmark())
+    {
+        ++Marks;
+        UE_LOG(LogTemp,Display,TEXT("PW_LONG mark n=%d kept=%.3f at=%.3f"),Marks,Kept,Now-Start);
+    }
+    // The first save waits for the history. A history which never gets that long is saved late, and the judge sees it.
+    const bool SaveDue=Saves==0 ? Kept>=LongSeconds-.01 || Now-Start>LongSeconds+180 : Saves==1 && Now-Asked[0]>=5;
+    if(SaveDue && Recorder.CanSave())
+    {
+        Recorder.Save();
+        if(!Recorder.LastId.IsEmpty() && Recorder.LastId!=Ids[0])
+        {
+            Ids[Saves]=Recorder.LastId;
+            Asked[Saves]=Now;
+            ++Saves;
+            UE_LOG(LogTemp,Display,TEXT("PW_LONG save n=%d id=%s kept=%.3f at=%.3f"),Saves,*Recorder.LastId,Kept,Now-Start);
+        }
+    }
+    while(Saved<Saves-Recorder.Pending)
+    {
+        UE_LOG(LogTemp,Display,TEXT("PW_LONG saved n=%d ms=%.1f"),Saved+1,1000*(Now-Asked[Saved]));
+        ++Saved;
+    }
+    const bool Finished=Saves==2 && !Recorder.Pending;
+    // A save which never goes through must not leave the editor waiting for the test's own limit.
+    if(!Finished && Now-Start<=LongSeconds+600) return;
+    if(Finished)
+    {
+        Recorder.LoadLibrary();
+        for(const auto& Id:Ids)
+        {
+            const bool Shared=Recorder.Share(Id,true,TEXT("long run"),FString());
+            UE_LOG(LogTemp,Display,TEXT("PW_LONG shared id=%s ok=%d"),*Id,int32(Shared));
+        }
+        UE_LOG(LogTemp,Display,TEXT("PW_LONG done saves=%d peak=%lld budget=%lld"),Saves,Peak,Recorder.TrialPeak());
+    }
+    else UE_LOG(LogTemp,Display,TEXT("PW_LONG gave up saves=%d pending=%d"),Saves,Recorder.Pending);
+    Reports.Reset();
+    Recorder.EveryTick(false);
+    Running=false;
+}

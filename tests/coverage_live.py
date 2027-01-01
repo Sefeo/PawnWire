@@ -55,6 +55,10 @@ def plans():
         "sample": [dict(cmd="sample", paths=["pc#exists"], sample=True), dict(cmd="finish_series")],
         "state": [dict(cmd="state", query="state", paths=["pc#exists"])],
         "setup": [dict(cmd="setup", operation="inspect", args={})],
+        # Exercise the pawn requirement without driving a real guarded scenario.
+        "guard": [dict(cmd="guard", args=dict(project="Other", package="/Game/Other")),
+                  dict(cmd="key", test="key", key="P", ticks=1),
+                  dict(cmd="adapter", mode="read", name="none.here", args={}, bind="result")],
         "finish_series": [dict(cmd="finish_series")],
         "motion": [dict(cmd="motion", op="scan")],
         "observe": [mark], "if": changed, "else": changed, "end": changed,
@@ -530,7 +534,7 @@ def possession_clip(call, key):
     rec(call, "share")
     try:
         clip = clips.Clip(root, key)
-        assert clip.info["schema"] == 2 and not clip.info["drops"], clip.info
+        assert clip.info["schema"] == 4 and clip.pawns and not clip.info["drops"], clip.info
         bodies = {}
         for _, row in clip.rows(pw.parse(["clip", "read", key, "--tracks", "motion"])):
             if row["event"] not in ("sample", "unpossessed"):

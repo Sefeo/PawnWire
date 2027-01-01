@@ -3,6 +3,7 @@
 import os
 import json
 import tempfile
+import time
 from pathlib import Path
 
 from cli import clips, pw
@@ -18,6 +19,7 @@ def read(call, name):
 
 def verify(pid, only=()):
     healthy = only == ["healthy"]
+    delayed = only == ["delayed"]
     with live.session(pid) as call:
         live.command(call, "until", "grounded=true")
         s = state(call)
@@ -39,6 +41,10 @@ def verify(pid, only=()):
                 print("dispatch", spans)
                 assert result["cleanup"] and all(b-a == 3 for _, a, b in spans)
                 assert read(call, "selection")["kind"] == "crate"
+                if delayed:
+                    deadline = time.monotonic() + 10
+                    while read(call, "player")["uses"] == 0 and time.monotonic() < deadline:
+                        time.sleep(.1)
                 assert read(call, "player")["uses"] == (1 if healthy else 2)
             finally:
                 assert rec(call, "record")["id"] == ident
@@ -78,6 +84,17 @@ def verify(pid, only=()):
                         assert not info["issues"] and [p["key"] for p in draft["presses"]] == list("TEF")
                         assert any(c["field"] == "uses" and c["observed"] == 2 and c["expected"] is None
                                    for c in draft["check_candidates"])
+                        press = draft["presses"][-1]
+                        observed = next(c for c in draft["check_candidates"] if c["field"]=="uses")
+                        times = {"e"+str(r["seq"]):r["t"] for r in facts}
+                        delay = max(times[c["event"]] for c in draft["check_candidates"]) - press["up"]["seconds"]
+                        assert press["wait_after"] == max(.25, round(delay * 1.5, 6)), press
+                        if delayed:
+                            ticks = observed["tick"] - spans[-1][1]
+                            print("use delay ticks",ticks,"suggested wait",press["wait_after"])
+                            assert ticks >= 119 and press["wait_after"] > .25
+                        else:
+                            assert press["wait_after"] == .25
                         draft.update(review=[], package="/Game/ThirdPerson/Lvl_ThirdPerson")
                         expected = {"uses": 1, "kind": "crate"}
                         draft["check_candidates"] = [dict(c, op="==", expected=expected[c["field"]])

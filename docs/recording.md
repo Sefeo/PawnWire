@@ -11,7 +11,7 @@ For offline analysis on another Windows PC, install [Reader](install.md#choices)
 You need PawnWire [installed](install.md) with the recorder, in a [matching Unreal Editor](install.md#choosing-an-engine) on Windows.
 
 1. In the editor toolbar next to Play, open **PawnWire** and choose **Full**. History is **Off** until you choose, and the editor remembers your choice.
-2. Start Play and reproduce the bug. Click in the game view, then press **F9**. This saves the last 30 seconds.
+2. Start Play and reproduce the bug. Click in the game view, then press **F9**. This saves up to the last 30 seconds by default.
 3. Open **PawnWire → Saved clips**, select the clip and press **Copy command**. This gives your agent access to that one clip.
 4. Paste the command to your agent and say what you saw.
 
@@ -28,19 +28,24 @@ The agent follows the [clip guide](../skills/pawnwire/references/clips.md), whic
 | Setting | What it keeps | Use it when |
 |---|---|---|
 | **Off** | Nothing | You do not want any history |
-| **Lite** | The last 30 seconds: gameplay, input actions and diagnostics. Movement is sampled on changes and at intervals | You want history always on |
+| **Lite** | Gameplay, input actions and diagnostics. Movement is sampled on changes and at intervals | You want history always on |
 | **Full** | Lite, plus movement every tick, more state and actor samples, overlaps, later aim samples and, in single-player, material and light changes | You are hunting a bug. In multiplayer, players are sampled as in Lite |
+| **Custom** | Your selection of player, world, state and output tracks, plus markers | You want to narrow down the evidence or change detail for one track |
 
-Changing the setting clears history that is not saved yet. Under memory pressure the history can be shorter than 30 seconds. The toolbar shows the seconds kept, the memory used and how many rows were dropped.
+A blue outline marks the applied mode. Open **Custom**, start from Lite or Full, edit the groups and choose **Apply Custom**. Closing without applying discards the draft. Switching mode or applying a changed profile clears unsaved history. Saved clips stay on disk. Physical keys have their own switch. Input protection stays active in every mode.
 
-**Record** and **Stop** make a longer clip. A recording always uses Full detail, even with history Off, and writes to disk as it goes. Stopping Play ends it. A crash or forced exit can leave it incomplete, and PawnWire cannot recover it.
+In **Keep last**, choose a preset or enter 1 to 600 whole seconds and press Enter. Shortening the window discards older history. Increasing it lets new history build up. **Filling** is normal after starting Play. **68 / 300 s kept** with **Memory cap** means only the most recent 68 seconds remain. The 64 MiB capture budget takes priority over the requested time. History older than two seconds is compressed in memory, so it takes a very busy game to fill the budget. In one test, [ten minutes of a busy two-player match](../Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep) fit with room to spare. Saves which are still being written use the same budget, so they can shorten the window too.
+
+Turn on **Show stats** to see kept seconds, memory budget usage and average sampling time under PawnWire on the editor toolbar, even with the menu closed. Hover over the status line for the 95th percentile, storage limit and last successful save. Sampling time covers recorder work only. Amber warns of memory pressure or shortened history. Red flags gaps. **At most** before a drop count means that the losses of a very busy moment were added up in tenths of a second, and the window starts inside one of them. A complete time window can still contain dropped rows.
+
+**Record** and **Stop** make a longer clip. Record uses the applied Custom profile when selected. Otherwise it uses Full detail, even with history Off. It writes to disk as it goes. During a Full manual recording, Lite history keeps its own sampling schedule. Review each clip before sharing. Stopping Play ends it. A crash or forced exit can leave it incomplete, and PawnWire cannot recover it.
 
 Other controls in the same menu:
 
 - **Bookmark** marks a moment inside the history or the recording.
 - **Tail +3s** keeps recording for up to three seconds after you save. It is off by default.
 - **Keys on** also records physical keys, mouse and gamepad, including keys your game does not map. It is off by default. Custom text fields can escape filtering. Turn **Keys** off before typing secrets. Read [Privacy](#privacy-and-storage) first. A key that your game reads directly, without an input action, shows in a clip only with it on.
-- **PIE viewport shortcuts** sets the keys. Save is F9. Start, Stop and Bookmark have no key until you set one. Start and Stop may share a key, which then toggles. A key your game or the editor already uses can block a shortcut, and the menu says which.
+- Expand **PIE viewport shortcuts** to set the keys. Save is F9. Start, Stop and Bookmark have no key until you set one. Start and Stop may share a key, which then toggles. A key your game or the editor already uses can block a shortcut, and the menu says which.
 
 ## What a clip can answer
 
@@ -54,6 +59,10 @@ Other controls in the same menu:
 | What was the player looking at? | `aim` |
 | What did the game's own systems report? | `adapters`, if the project has [adapters](adapters.md) |
 | What did each player see? | `peers`, `peer_input`, see [two or more players](multiplayer.md) |
+
+Repeated hits against the same surface can share a row even when **Objects** is off. Check the count and the time of the last hit.
+
+When two Enhanced Input actions share a name, PawnWire skips their values and keeps recording other actions. The panel shows an example name. Check `action_name_conflicts` in `clip coverage ID` for up to eight skipped names per track, each limited to 64 characters. The `more` flag means the list is incomplete. Shorter lists can appear in `show`, `read` and `summarize`. This does not increase the drop count.
 
 **A missing row proves nothing.** Sampling can miss brief changes, callbacks can be missed and rows can be dropped under load. `clip coverage ID` shows what was excluded, lost or never watched.
 
@@ -71,7 +80,9 @@ The draft is private working material. It can contain physical key names and pro
 
 Review `issues`, the press and release ticks, and the age of each observation. A field sampled before the last press may already have changed again. Decide what the correct outcome should be. For example, if one press spent two charges, the observed value describes the bug. The expected value is left blank.
 
-The draft cannot run or pass. In the full CLI, follow the [case guide](cases.md) to review it. For overlapping presses, compare both keys' down and up seconds and ticks. Remove an accidental press or record the sequence again. Clearing an issue alone cannot turn a chord into separate presses. Floating-point samples cannot guard input. Pick a stable boolean, exact string or integer with magnitude below 2^53.
+The draft cannot run or pass. In the full CLI, follow the [case guide](cases.md) to review it. Overlapping presses, such as jumping while running, are drafted as one `inputs` step. Compare its offsets with what you pressed, and remove an accidental press or record the sequence again. Floating-point samples cannot guard input. Pick a stable boolean, exact string or integer with magnitude below 2^53.
+
+A case replays each press for the same number of ticks, so at another frame rate the player moves a different distance. Record at the rate at which the test will run, or cap both with `t.MaxFPS`. The [case guide](cases.md#from-a-recorded-bug-to-a-test) says how a result reports the difference.
 
 ## Catch a value that changes for one tick
 
@@ -89,12 +100,12 @@ The menu entry then shows `[Tick: armed]` while it waits and `[Tick: active]` on
 | A value changes and changes back within one tick | No. Record an event from the system that changes it |
 | Only the picture is wrong | No. State and rendered frames can differ |
 
-It costs CPU time, can shorten the history and can cause drops. It stays on across Play runs until you restart the editor. In a clip, `tick` with `through_tick` shows an unbroken run of checks. Without that range, do not assume the value stayed the same in between.
+It costs CPU time, can shorten the history and can cause drops. History holds about 250 changed rows a second of a small report, for all reports and players together. Above that, rows are dropped and the clip gives the number ([limits](limits.md#recording)). It stays on across Play runs until you restart the editor. In a clip, `tick` with `through_tick` shows an unbroken run of checks. Without that range, do not assume the value stayed the same in between.
 
 ## Privacy and storage
 
 - **Where:** `%LOCALAPPDATA%\PawnWire\Clips`, outside your project. Removing the plugin does not delete clips.
-- **Plain text.** Any program running as your Windows user can read the files. Keep the folder private.
+- **Not encrypted.** Any program running as your Windows user can read the files. The blocks of a clip are compressed, which protects nothing. Keep the folder private.
 - **Sharing:** PawnWire's `clip` commands open only clips you have shared. **Withdraw** ends access, but cannot take back what was already read. **Remove** deletes a clip for good.
 - **Removing is not taking back.** It does not erase what is already in your clipboard history, a terminal or an agent's conversation.
 - **Nothing is uploaded** by PawnWire. A cloud agent that reads a clip does send what it reads to its service.
@@ -113,8 +124,9 @@ If a save fails, the toolbar says why. In a checkout of this repository, [Inspec
 
 - Record during Play in the Windows editor. Packaged games are excluded.
 - In single player, movement and Enhanced Input action values follow the possessed pawn. When comparing samples, stay within one possession. Getting out of a car can change the recorded position instantly. Ground state and specialist Character probes have [limits](limits.md#recording). For vehicle-specific values, use [adapter reports](adapters.md#record-state-in-clips).
-- A save with pawn-specific data, multiple possessions or a held analog baseline can require clip schema 2. Use the matching reader. Older readers reject those clips. The current reader also accepts schema 1.
+- A clip is saved in format 4. Use the matching Reader: PawnWire 1.4 and older refuse it. The current Reader also reads formats 1 to 3.
+- A manual recording which reaches the clip's 12,000-block limit, the 2 GiB store or the memory limit, or hits a write error, stops there. The clip keeps what fit and says why. A rolling save which does not fit is refused.
 - Multiplayer is recorded only in the editor's own multiplayer Play. See [multiplayer](multiplayer.md).
 - A picture of the bug is not kept, and there are no rolling thumbnails. Send a screenshot yourself if the look matters.
 
-**Cost.** In one run with two clients on a dedicated server at a 30 fps cap, Lite history added 0.079 ms to the average game-thread frame, with a 95% range of 0.014 to 0.143. That is one test game and an average only. The cost of Full history over a whole frame was not measured. See the [test record](validation.md#recording-privacy-and-cost).
+**Cost.** Lite history added about 0.1 ms to the average game-thread frame in two quiet runs with two players. A third run, while the PC was in use, added 0.236 ms. Full history in single player took about 0.16 ms of the recorder's own work a frame. A frame at 60 fps lasts 16.7 ms. These are averages from two test scenes at a 30 fps cap. See the [benchmark](../Benchmarks.md#what-does-recording-cost) for the ranges and conditions.

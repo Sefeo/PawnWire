@@ -5,6 +5,35 @@
 
 namespace PawnWire
 {
+// The keyboard and mouse buttons which `key` presses. Escape, the console key, function keys,
+// modifiers and anything analog or on a gamepad are refused.
+inline bool PlainButton(const FKey& Key)
+{
+    if (!Key.IsValid() || Key.IsAnalog() || Key.IsGamepadKey() || Key.IsModifierKey() ||
+        Key==EKeys::Escape || Key==EKeys::Tilde || Key==EKeys::AnyKey) return false;
+    const FString Name=Key.ToString();
+    return !(Name.StartsWith(TEXT("F")) && Name.Mid(1).IsNumeric());
+}
+
+// The buttons which `inputs` holds. cli/input_rules.py lists the same names.
+inline bool HeldButton(const FKey& Key)
+{
+    static const TSet<FKey> Pad={
+        EKeys::Gamepad_LeftShoulder,EKeys::Gamepad_RightShoulder,EKeys::Gamepad_LeftThumbstick,
+        EKeys::Gamepad_RightThumbstick,EKeys::Gamepad_FaceButton_Bottom,EKeys::Gamepad_FaceButton_Top,
+        EKeys::Gamepad_FaceButton_Left,EKeys::Gamepad_FaceButton_Right,EKeys::Gamepad_DPad_Left,
+        EKeys::Gamepad_DPad_Right,EKeys::Gamepad_DPad_Up,EKeys::Gamepad_DPad_Down};
+    if (Pad.Contains(Key)) return true;
+    if (Key.IsModifierKey()) return Key!=EKeys::LeftCommand && Key!=EKeys::RightCommand;
+    // With another keyboard layout the engine names some punctuation keys by their one character, such as a
+    // Cyrillic letter. Only the standard names are held, so the CLI can list them on every machine.
+    const FString Name=Key.ToString();
+    if (Name.Len()==1 && (Name[0]<TEXT('A') || Name[0]>TEXT('Z'))) return false;
+    // Not bindable: deprecated keys and Enhanced Input's virtual ComboKey, which nobody can press.
+    return PlainButton(Key) && Key!=EKeys::MouseScrollUp && Key!=EKeys::MouseScrollDown &&
+        !Key.IsTouch() && !Key.IsGesture() && Key.IsBindableToActions();
+}
+
 // A bounded list in request order. The last tick is exclusive.
 struct FInputSchedule
 {
@@ -15,6 +44,8 @@ struct FInputSchedule
         bool Axis;
         float Value;
     };
+    // input_rules.py applies the same limit. `key` and strokes stop at 300.
+    static constexpr int32 MaxTicks=1200;
     int32 Length=0;
     TArray<FInterval> Intervals;
 
@@ -22,7 +53,7 @@ struct FInputSchedule
     {
         double N;
         if (!Q->HasTypedField<EJson::Number>(Name) || !Q->TryGetNumberField(Name,N) ||
-            !(N>=0 && N<=300) || int32(N)!=N) return false;
+            !(N>=0 && N<=MaxTicks) || int32(N)!=N) return false;
         Out=int32(N);
         return true;
     }
@@ -54,12 +85,6 @@ struct FInputSchedule
         static const TSet<FString> Fields={
             TEXT("test"),TEXT("target"),TEXT("controls"),TEXT("ticks"),TEXT("timeout"),TEXT("watch"),
             TEXT("cmd"),TEXT("ticket"),TEXT("protocol"),TEXT("op"),TEXT("id"),TEXT("expected_world")};
-        static const TSet<FString> Buttons={
-            TEXT("W"),TEXT("A"),TEXT("S"),TEXT("D"),TEXT("Q"),TEXT("E"),TEXT("R"),TEXT("F"),
-            TEXT("SpaceBar"),TEXT("LeftShift"),TEXT("Gamepad_LeftShoulder"),TEXT("Gamepad_RightShoulder"),
-            TEXT("Gamepad_LeftThumbstick"),TEXT("Gamepad_RightThumbstick"),TEXT("Gamepad_FaceButton_Bottom"),
-            TEXT("Gamepad_FaceButton_Top"),TEXT("Gamepad_FaceButton_Left"),TEXT("Gamepad_FaceButton_Right"),
-            TEXT("Gamepad_DPad_Left"),TEXT("Gamepad_DPad_Right"),TEXT("Gamepad_DPad_Up"),TEXT("Gamepad_DPad_Down")};
         static const TSet<FString> Axes={TEXT("Gamepad_LeftX"),TEXT("Gamepad_LeftY"),TEXT("Gamepad_RightX"),
             TEXT("Gamepad_RightY"),TEXT("Gamepad_LeftTriggerAxis"),TEXT("Gamepad_RightTriggerAxis")};
         for (const auto& P:Q->Values) if (!Fields.Contains(FString(P.Key))) return TEXT("invalid_inputs");
@@ -72,17 +97,21 @@ struct FInputSchedule
             const auto C=Item->AsObject();
             const FString Name=Field(C,TEXT("key"));
             const bool Axis=Axes.Contains(Name);
-            if (!Axis && !Buttons.Contains(Name)) return TEXT("unsupported_control");
+            const FKey Key=Name.Len()<=64 ? FKey(FName(*Name,FNAME_Find)) : FKey();
+            if (!Key.IsValid() || (!Axis && !HeldButton(Key))) return TEXT("unsupported_control");
             int32 Start,Count;
             double Value=1;
             if (C->Values.Num()!=(Axis?4:3) || !Integer(C,TEXT("start"),Start) ||
                 !Integer(C,TEXT("ticks"),Count) || !Count || Start+Count>Length) return TEXT("invalid_interval");
             if (Axis && (!C->HasTypedField<EJson::Number>(TEXT("value")) || !C->TryGetNumberField(TEXT("value"),Value) ||
                 !(Value>=(Name.EndsWith(TEXT("TriggerAxis"))?0.:-1.) && Value<=1))) return TEXT("invalid_axis");
-            const FKey Key{FName(*Name)};
-            if (!Key.IsValid()) return TEXT("unsupported_control");
             for (const auto& Other:Intervals)
-                if (Other.Key==Key && Start<Other.End && Other.First<Start+Count) return TEXT("overlapping_inputs");
+            {
+                if (Other.Key!=Key) continue;
+                if (Start<Other.End && Other.First<Start+Count) return TEXT("overlapping_inputs");
+                // One axis may change its value at a touching point. A button cannot be pressed again there.
+                if (!Axis && (Start==Other.End || Other.First==Start+Count)) return TEXT("touching_inputs");
+            }
             Intervals.Add(FInterval{Key,Start,Start+Count,Axis,float(Value)});
         }
         return {};

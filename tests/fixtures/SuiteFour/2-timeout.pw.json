@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "project": "WireTest",
+  "map": "Lvl_ThirdPerson",
+  "requires": [
+    "start_guard"
+  ],
+  "steps": [
+    "guard start",
+    "key T --ticks 3",
+    "wait 4",
+    "wait 4",
+    "bind result1 workshop.selection",
+    "bind result2 workshop.player"
+  ],
+  "checks": [
+    [
+      "result2.uses",
+      "==",
+      0
+    ]
+  ],
+  "start": {
+    "package": "/Game/ThirdPerson/Lvl_ThirdPerson",
+    "facts": [
+      [
+        "workshop.player",
+        "tool",
+        "press"
+      ],
+      [
+        "workshop.player",
+        "uses",
+        0
+      ],
+      [
+        "workshop.selection",
+        "selected",
+        ""
+      ],
+      [
+        "workshop.selection",
+        "hovered",
+        ""
+      ]
+    ],
+    "contracts": {
+      "workshop.player": {
+        "fields": "tool:string,phase:string,uses:number",
+        "version": 1
+      },
+      "workshop.selection": {
+        "fields": "selected:string,kind:string,hovered:string,hovered_kind:string",
+        "version": 1
+      }
+    }
+  },
+  "timeout": 5
+}

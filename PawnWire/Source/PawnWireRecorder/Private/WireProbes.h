@@ -11,7 +11,14 @@ namespace PawnWire
 class FRecorder;
 struct FProbes
 {
-    // One game-thread observer per possessed character. No strong world references.
+    // During manual Full over Lite each observer owns its cadence and caches.
+    bool Manual=false;
+    ECaptureView View(const FRecorder& R) const;
+    bool Detailed(const FRecorder& R,FName Track) const;
+    int32 EmitRow(FRecorder& R,FObservation E) const;
+    void Lost(FRecorder& R,FName Track) const;
+    FActorHooks::FConsumer& Consumer(FRecorder& R) const;
+    TSet<TWeakObjectPtr<UActorComponent>> Effects;
     struct FTracked
     {
         TWeakObjectPtr<AActor> Actor;
@@ -56,7 +63,12 @@ struct FProbes
     TArray<TWeakObjectPtr<UActorComponent>> Abilities;
     TMap<FName,float> Axes, Previous;
     TSet<FName> Held;
-    TMap<FString,FString> States;
+    struct FStateValue
+    {
+        FString Value;
+        TWeakPtr<FJsonObject> Baseline;
+    };
+    TMap<FString,FStateValue> States;
     bool bPrivate = false, bEdge = false;
     bool bDiscover = true;
     double NextAxis = 0, NextTrace = 0, Follow = 0, NextSample = 0, Baseline = 0;

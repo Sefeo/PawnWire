@@ -49,8 +49,8 @@ class Numbers(unittest.TestCase):
 
     def test_both_sides_agree(self):
         self.assertIn(f"constexpr int32 Protocol = {pw.PROTOCOL};", text("PawnWire/Public/WireVersions.h"))
-        self.assertIn(f'SetNumberField(TEXT("schema"), C->NeedsPawnSchema ? {clips.SCHEMA} : 1);', text("PawnWireRecorder/Private/WireClip.cpp"))
-        self.assertIn(f'GetNumberField(TEXT("schema"))=={clips.SCHEMA}', text("PawnWireRecorder/Private/WireRecorder.cpp"))
+        self.assertIn(f'SetNumberField(TEXT("schema"), {clips.SCHEMA});', text("PawnWireRecorder/Private/WireClip.cpp"))
+        self.assertIn(f'GetNumberField(TEXT("schema"))<={clips.SCHEMA}', text("PawnWireRecorder/Private/WireRecorder.cpp"))
 
     def test_a_changed_adapter_header_needs_a_new_version(self):
         version = int(re.search(r"#define PAWNWIRE_ADAPTER_VERSION (\d+)", text("PawnWire/Public/PawnWireAdapter.h"))[1])
@@ -406,9 +406,9 @@ class Messages(unittest.TestCase):
         return pw.parse(["clip", "show", key])
 
     def test_clip_format(self):
-        good = self.clip("a" * 16, schema=clips.SCHEMA)
+        good = self.clip("a" * 16, schema=2)
         self.assertEqual(clips.execute(good, self.root)["map"], "M")
-        for key, fields, said in (("b" * 16, dict(schema=3), "has format 3, but this CLI reads formats 1 and 2"),
+        for key, fields, said in (("b" * 16, dict(schema=5), "has format 5, but this CLI reads formats 1 to 4"),
                                   ("c" * 16, {}, "has format null"), ("d" * 16, dict(schema=True), "has format true")):
             with self.assertRaisesRegex(ValueError, "clip_format: this clip " + said):
                 clips.execute(self.clip(key, **fields), self.root)

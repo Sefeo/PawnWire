@@ -324,6 +324,10 @@ class EngineTest(unittest.TestCase):
         self.assertIn("PawnWire", self.reason("no_compiler", installer.check_compiler, found))
         versions.return_value.append((14, 50, 35732))
         self.assertEqual(installer.find_compiler(engine)["msvc"], ["14.50.35732"])
+        with patch.dict(os.environ, UE_SDKS_ROOT=""):
+            self.assertEqual(installer.compiler_pin(installer.find_compiler(engine)), "14.50.35732")
+            versions.return_value.extend([(14, 44, 35217), (14, 44, 35214)])
+            self.assertEqual(installer.compiler_pin(installer.find_compiler(engine)), "14.44.35217")
 
     def test_the_compiler_is_judged_by_the_engines_own_limits(self):
         engine = make_engine(temporary(self) / "engine")

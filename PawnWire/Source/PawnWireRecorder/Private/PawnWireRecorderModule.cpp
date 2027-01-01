@@ -32,6 +32,7 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
             FWorldDelegates::OnWorldBeginTearDown.AddRaw(this,&FPawnWireRecorderModule::TearDown);
         }
         Ticker=FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this,&FPawnWireRecorderModule::Poll));
+        if (GIsEditor && !FParse::Param(FCommandLine::Get(),TEXT("PawnWireTestHost"))) Recorder.LoadPreferences();
         FString Mode;
         if (FParse::Value(FCommandLine::Get(),TEXT("PawnWireHistory="),Mode))
             Recorder.SetMode(Mode == TEXT("Full") ? EHistory::Full : Mode == TEXT("Lite") ? EHistory::Lite : EHistory::Off);

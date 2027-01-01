@@ -52,16 +52,19 @@ void FActorHooks::Start(UWorld* W)
     Listener.Reset(NewObject<UPawnWireListener>());
     Listener->Forward=[this](AActor* A,AActor* B,const FHitResult& H)
     {
-        for (auto* C:{&History,&Motion})
+        for (auto* C:{&History,&Motion,&Manual})
             if (C->Hit && C->Interests.Contains(A)) C->Hit(A,B,H);
     };
     Added=W->AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateLambda([this](AActor* A){
         if (Motion.Spawn) Motion.Spawn(A);
         if (History.Spawn) History.Spawn(A);
+        if (Manual.Spawn) Manual.Spawn(A);
     }));
     Removed=W->AddOnActorDestroyedHandler(FOnActorDestroyed::FDelegate::CreateLambda([this](AActor* A){
         if (Motion.Destroy) Motion.Destroy(A);
         if (History.Destroy) History.Destroy(A);
+        if (Manual.Destroy) Manual.Destroy(A);
+        Watch(Manual,A,false);
         Watch(Motion,A,false);
         Watch(History,A,false);
     }));
@@ -74,7 +77,7 @@ void FActorHooks::Watch(FConsumer& C,AActor* A,bool Enable)
         C.Interests.Add(A);
         A->OnActorHit.AddUniqueDynamic(Listener.Get(), &UPawnWireListener::Hit);
     }
-    else if (C.Interests.Remove(A) && !History.Interests.Contains(A) && !Motion.Interests.Contains(A))
+    else if (C.Interests.Remove(A) && !History.Interests.Contains(A) && !Motion.Interests.Contains(A) && !Manual.Interests.Contains(A))
         A->OnActorHit.RemoveAll(Listener.Get());
 }
 
@@ -82,7 +85,7 @@ void FActorHooks::Stop(FConsumer& C)
 {
     for (auto A:C.Interests.Array()) if (A.IsValid()) Watch(C,A.Get(),false);
     C={};
-    if (History.Spawn || Motion.Spawn) return;
+    if (History.Spawn || Motion.Spawn || Manual.Spawn) return;
     if (World.IsValid())
     {
         World->RemoveOnActorSpawnedHandler(Added);

@@ -6,7 +6,13 @@ There are two kinds. **Version 1** is for one player. **Version 2** is for [two 
 
 ## From a recorded bug to a test
 
-Start with a [private draft](recording.md). Confirm the project, short map name and full `package` such as `/Game/ThirdPerson/Lvl_ThirdPerson`. Keep only the starting fields that matter in `start_samples`. Preserve each fact's full schema and version. Review each press and its duration in ticks. Add `wait_before` in seconds for an intentional gap. Resolve overlapping inputs or record again.
+Start with a [private draft](recording.md). Confirm the project, short map name and full `package` such as `/Game/ThirdPerson/Lvl_ThirdPerson`. Keep only the starting fields that matter in `start_samples`. Preserve each fact's full schema and version. Review each press and its duration in ticks. Presses which overlap or touch are drafted as one [`inputs` step](#simultaneous-controls), so check each start and length there. Add `wait_before` in seconds for an intentional gap. After a pause in the recording, the next press has `gap_before` in seconds. Copy it into `wait_before` where the game needs the time. Review splits a wait longer than four seconds.
+
+A case replays ticks, not seconds, so a hold lasts longer at a lower frame rate. Record at the rate at which the case will run, or cap both with the console command `t.MaxFPS`. Review writes a single press longer than 60 ticks as an `inputs` step, like overlapping presses. A case with such a step keeps the rate of the recording as `recorded_fps`, in frames for each second of game time. When a replay differs from it by more than a quarter, the result adds a `notice` and keeps its verdict. In one test, W held for the same 35 ticks moved the player 409 cm at 47 fps and 814 cm at 25 fps. The time limit of a drafted case allows for 30 fps, up to 60 seconds. Past that, review names the frame rate which the case needs. One step runs at most 30 s, so review also names it when one press is over 870 ticks.
+
+Check `wait_after` on the last press. The draft suggests 1.5 times the recorded delay from release to the last observed change, with a minimum of 0.25 seconds. Edit the delay in seconds or remove it for an immediate check. Review splits waits longer than four seconds and counts each part toward the 48-step limit. Older drafts without this field still work.
+
+Mouse motion, stick motion and the wheel are not replayed, and the draft says so. It keeps the keys held meanwhile. Check whether the result depends on aiming. An input reset discards only presses still held at the reset. Check focus and recording gaps for missing actions.
 
 Keep the desired `check_candidates` and supply an `op` of `==` or `!=` and a typed `expected` value for each. If a single press used two charges, leave `observed` at 2 and set `expected` to 1. Resolve every issue, then set `issues` and `review` to empty arrays. Use new output paths.
 
@@ -27,7 +33,11 @@ Initialize a fresh project before taking a comparison baseline. Unreal plugins c
 ./pw.cmd suite Cases --project WireTest.uproject --map /Game/ThirdPerson/Lvl_ThirdPerson --output Run01
 ```
 
-Use reviewed guarded cases or simple checked v1 controls with digital `key T --ticks 3` steps, optional waits and final zero-argument fact bindings. Controls have no start guarantee. Put drafts elsewhere. The runner checks the folder recursively, including variants, before launching one unattended editor with offscreen rendering, sound and the embedded browser disabled. Each case gets its own standalone Play. Browser-dependent games, Lab, screenshots and multiplayer are outside this workflow.
+Use reviewed guarded cases or simple checked v1 controls with `key T --ticks 3` or [`inputs`](#simultaneous-controls) steps, optional waits and final zero-argument fact bindings. Controls have no start guarantee. Put drafts elsewhere. The runner checks the folder recursively, including variants, before launching one unattended editor with offscreen rendering, sound and the embedded browser disabled. Each case gets its own standalone Play. Browser-dependent games, Lab, screenshots and multiplayer are outside this workflow.
+
+Use `--startup-timeout` for editor readiness (180 seconds by default) and `--total-timeout` for the run including startup (1,800 seconds by default). After the total expires, the runner allows up to 60 more seconds to release input, stop Play and close the editor. An unresponsive editor may still require forced shutdown.
+
+An inconclusive receipt keeps the run at exit 2. Later cases can run after a confirmed stop, an idle editor and a fresh clean Play. A lost editor or unconfirmed stop blocks the remaining cases. Guarded cases and ordinary suite cases accept the same `allow_errors` entries described below. In a suite, a failed check beside an error which no entry names ends as `error` (`diagnostics_uncertain`, exit 2), not as a gameplay failure.
 
 Keep receipts and the journal private. Import `junit.xml` for CI. Exit 0 requires clean passes and confirmed shutdown, 1 means a verified gameplay failure, and 2 means a blocked or unreliable run. A handled keyboard interruption returns 130. A missing `complete` file means the run did not finish normally. Use a fresh report folder outside the case directory on every invocation.
 
@@ -59,13 +69,19 @@ A case can also run named variants, such as one that casts a spell and one that 
 
 ## Simultaneous controls
 
-In 1.2 RC1 with the `inputs` capability, use the same command alone, in a plan or as one version 1 case step. Check the game's bindings with `describe` first.
+With the `inputs` capability, use the same command alone, in a plan or as a version 1 case step, including in guarded, Lab and suite cases. Check the game's bindings with `describe` first.
 
 ```powershell
 ./pw.cmd inputs --ticks 36 --button Gamepad_LeftShoulder --axis Gamepad_LeftY=0.8 --axis 'Gamepad_RightX=-0.6@6+20'
 ```
 
-The shoulder and left stick are active for 36 simulation ticks. The right stick starts at tick 6 and lasts 20 ticks, through tick 25. It returns to zero at 26. The clock starts at 0. Use 1–300 ticks and up to 16 intervals. A control can have several intervals if they do not overlap. Use `inputs --help` for supported buttons and axes. Sticks take values from −1 to 1. Triggers take 0 to 1 on the analog axes only. A digital-only trigger binding needs a different mapping.
+The shoulder and left stick are active for 36 simulation ticks. The right stick starts at tick 6 and lasts 20 ticks, through tick 25. It returns to zero at 26. The clock starts at 0. Use 1 to 1,200 ticks and up to 16 intervals. `key` stops at 300. Over 300 ticks the default time limit grows to at most 30 seconds, so 1,200 ticks need at least 40 fps. A control can have several intervals if they do not overlap.
+
+Buttons are the keys that `key` accepts, the left, right, middle and thumb mouse buttons, Shift, Control and Alt, and the gamepad buttons. Escape, the console key, function keys, the command keys and the mouse wheel are refused. Leave at least one tick between two presses of one button, because touching presses would reach the game as one long press. An axis may change its value where two intervals touch. In a case, write the step without quotes, such as `inputs --ticks 6 --button W@0+6 --button SpaceBar@2+3`.
+
+With Unreal's default settings, Semicolon opens the debug camera and Apostrophe the gameplay debugger, where Tab removes the pawn.
+
+Sticks take values from −1 to 1. Triggers take 0 to 1 on the analog axes only. A digital-only trigger binding needs a different mapping.
 
 A delivered schedule confirms raw input processing. Check movement or game state separately. If cleanup is false, check that the controls have returned to neutral before any further run.
 
@@ -96,6 +112,8 @@ The receipt names the reason in `verdict_reason` and the failing check in `first
 **Use `clean_pass` to gate automation.** It is true only for a PASS in a world that PawnWire did not modify with setup, fixtures or a network profile. It cannot tell that the game started from a fresh save, or that an adapter told the truth. Check your starting conditions in the case.
 
 The command exits with 0 for PASS or OBSERVED, 1 for FAIL or INCONCLUSIVE and 2 when the command itself fails.
+
+**A pawn change ends a single-player case.** When the player takes another pawn, for example by entering a vehicle or respawning, the case stops with `target_changed`. See [the limits](limits.md#cases).
 
 ## Expected errors
 

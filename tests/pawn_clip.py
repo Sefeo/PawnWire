@@ -21,7 +21,7 @@ def recorded_drive(call, action, minimum_cm, *, stalled=False):
     rec(call, "share")
     try:
         clip = clips.Clip(root, key)
-        assert clip.info["schema"] == 2 and not clip.info["drops"], clip.info
+        assert clip.info["schema"] == 4 and clip.pawns and not clip.info["drops"], clip.info
         args = pw.parse(["clip", "read", key, "--tracks", "motion,actions"])
         rows = [row for _, row in clip.rows(args)]
         motion = [row for row in rows if row["event"] == "sample" and row["track"] == "motion"]

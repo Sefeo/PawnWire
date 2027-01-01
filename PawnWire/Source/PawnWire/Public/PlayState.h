@@ -100,7 +100,7 @@ inline TConstArrayView<const FEnhancedActionKeyMapping> ResolvedMappings(const U
 }
 
 // The ordered mapping list is cheap to compare. Allocate fresh handles only
-// on possession or mapping changes, never as part of an ordinary read.
+// for a new target or a new action, never as part of an ordinary read.
 struct FCatalog
 {
     struct FEntry
@@ -113,13 +113,22 @@ struct FCatalog
     TArray<FBinding> Actions;
     TSet<FName> AmbiguousNames;
     TWeakObjectPtr<UEnhancedPlayerInput> Owner;
-    // A multiplayer seat keeps an action's handle through a respawn or a new mapping.
+    // A multiplayer seat keeps an action's handle through a respawn too.
     bool Stable = false;
+    // Handles whose action a later mapping removed, so that a step can name it, or get it back.
+    struct FRemoved
+    {
+        TWeakObjectPtr<const UInputAction> Asset;
+        FName Name;
+    };
+    TMap<FString, FRemoved> Gone;
 
     bool Sync(UEnhancedPlayerInput* Input, bool Force)
     {
         const auto View = ResolvedMappings(Input);
-        bool Changed = Force || Owner.Get() != Input || Entries.Num() != View.Num();
+        // New mappings on the same input object leave the surviving actions as they were.
+        const bool Retarget = Force || Owner.Get() != Input;
+        bool Changed = Retarget || Entries.Num() != View.Num();
         for (int32 I = 0; !Changed && I < View.Num(); ++I)
         {
             Changed = Entries[I].Asset.Get() != View[I].Action.Get() || Entries[I].Asset.IsStale() ||
@@ -127,6 +136,7 @@ struct FCatalog
         }
         if (!Changed) return false;
         Owner = Input;
+        if (Retarget || Gone.Num() > 64) Gone.Reset();
         Entries.Reset();
         const TArray<FBinding> Before = MoveTemp(Actions);
         Actions.Reset();
@@ -142,11 +152,23 @@ struct FCatalog
             {
                 if (Names.Contains(Asset->GetFName())) AmbiguousNames.Add(Asset->GetFName());
                 Names.Add(Asset->GetFName());
-                const auto* Kept = Stable ? Before.FindByPredicate([Asset](const FBinding& Row) { return Row.Asset.Get() == Asset; }) : nullptr;
-                B = &Actions.Add_GetRef(FBinding{Asset, Kept ? Kept->Handle : LiveId(TEXT("a")), {}, Asset->ValueType});
+                const auto* Kept = Stable || !Retarget ? Before.FindByPredicate([Asset](const FBinding& Row) { return Row.Asset.Get() == Asset; }) : nullptr;
+                FString Handle = Kept ? Kept->Handle : FString();
+                // The same asset which comes back on the same input object, as after a menu, keeps its handle.
+                for (auto It = Gone.CreateIterator(); Handle.IsEmpty() && It; ++It)
+                {
+                    if (It->Value.Asset.Get() != Asset) continue;
+                    Handle = It->Key;
+                    It.RemoveCurrent();
+                }
+                B = &Actions.Add_GetRef(FBinding{Asset, Handle.IsEmpty() ? LiveId(TEXT("a")) : Handle, {}, Asset->ValueType});
             }
             B->Keys.AddUnique(M.Key);
         }
+        if (!Retarget)
+            for (const auto& Old : Before)
+                if (Old.Asset.IsValid() && !Actions.ContainsByPredicate([&](const FBinding& Row) { return Row.Handle == Old.Handle; }))
+                    Gone.Add(Old.Handle, FRemoved{Old.Asset, Old.Asset->GetFName()});
         return true;
     }
 };

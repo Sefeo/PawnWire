@@ -33,13 +33,17 @@ struct FGameplayInputs
     FViewport* Port=nullptr;
     FInputDeviceId Device=INPUTDEVICEID_NONE;
     int32 Controller=INDEX_NONE, Offset=0;
-    int64 LastTick=-1;
+    int64 LastTick=-1, PressTick=-1, ReleaseTick=-1;
+    // Game time of both ends, so that a client can tell the rate at which the ticks ran.
+    double PressSim=0, ReleaseSim=0;
     FDelegateHandle PawnChange;
     FKey Expected;
     bool Received=false, Down=false;
     float Amount=0;
     FString Failure, StopReason;
     bool Dispatching=false, Closing=false, Evaluated=false, Draining=false;
+
+    double SimSeconds() const { return World.IsValid() ? World->GetTimeSeconds() : 0; }
 
     bool AwaitingEvaluation() const
     {
@@ -80,6 +84,12 @@ struct FGameplayInputs
     bool Valid() const
     {
         return ReleaseRoute() && Body.IsValid() && Player->GetPawn()==Body.Get();
+    }
+
+    // The next step holds a control. A case checks its start before the first one.
+    bool WillPress() const
+    {
+        return Schedule.Intervals.ContainsByPredicate([this](const auto& I){ return I.First<=Offset && Offset<I.End; });
     }
 
     bool Busy(FKey Key) const
@@ -138,8 +148,17 @@ struct FGameplayInputs
         Down=Active;
         Amount=Value;
         Received=false;
-        if (Active) ++C.Sent;
-        else ++C.Releases;
+        if (Active)
+        {
+            ++C.Sent;
+            if (PressTick<0) { PressTick=LastTick; PressSim=SimSeconds(); }
+        }
+        else
+        {
+            ++C.Releases;
+            ReleaseTick=LastTick;
+            ReleaseSim=SimSeconds();
+        }
         if (C.Axis)
         {
             View->InputAxis(FInputKeyEventArgs(Port,Device,C.Key,Value,Delta,1,FPlatformTime::Cycles64()));
@@ -248,6 +267,16 @@ struct FGameplayInputs
         }
         Receipt->SetArrayField(TEXT("controls"),Rows);
         Receipt->SetNumberField(TEXT("last_input_tick"),LastTick);
+        if (PressTick>=0)
+        {
+            Receipt->SetNumberField(TEXT("press_tick"),PressTick);
+            Receipt->SetNumberField(TEXT("press_sim_s"),PressSim);
+        }
+        if (ReleaseTick>=0)
+        {
+            Receipt->SetNumberField(TEXT("release_tick"),ReleaseTick);
+            Receipt->SetNumberField(TEXT("release_sim_s"),ReleaseSim);
+        }
         Receipt->SetBoolField(TEXT("cleanup"),Confirmed && Failure.IsEmpty());
         Closing=false;
     }

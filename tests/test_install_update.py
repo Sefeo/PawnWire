@@ -216,7 +216,7 @@ class UpdateTest(Case):
         self.assertEqual(uproject(folder).read_bytes(), original)
         for name in (PLUGIN + "/Source", PLUGIN + "/Binaries", "Binaries", "Intermediate", ".claude"):
             self.assertFalse((folder / name).exists(), name)
-        self.assertEqual(sorted(self.manifest(folder)["files"]), sorted(PLUGIN + n for n in ("/CLI/cli/drafts.py", "/CLI/cli/pw.py", "/CLI/pw", "/CLI/pw.cmd", "/.gitignore", "/LICENSE")))
+        self.assertEqual(sorted(self.manifest(folder)["files"]), sorted(PLUGIN + n for n in ("/CLI/cli/drafts.py", "/CLI/cli/input_rules.py", "/CLI/cli/pw.py", "/CLI/pw", "/CLI/pw.cmd", "/.gitignore", "/LICENSE")))
         self.assertIn("from the wheel or checkout too", installer.text(reader))
 
         back = self.done("update", folder, "updated", modules="both")
@@ -753,7 +753,7 @@ class UninstallTest(Case):
         self.assertEqual(snapshot(folder), now)
         self.assertEqual(plan["kept"]["files"], [GUIDE, PLUGIN + "/notes.txt"])
         self.assertIn(CLI + "/pw.cmd", plan["remove"])
-        for words in ("Files to remove", "Clips are plain text", "(2.0 MB)", "Nothing there was deleted", "Dry run"):
+        for words in ("Files to remove", "Clips are not encrypted", "(2.0 MB)", "Nothing there was deleted", "Dry run"):
             self.assertIn(words, installer.text(plan))
         self.assertEqual(plan["recordings"]["bytes"], 2_000_000)
 

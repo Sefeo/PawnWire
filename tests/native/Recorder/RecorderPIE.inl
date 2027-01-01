@@ -1,6 +1,9 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 // Linked only into disposable builds. Exercise the real shortcut handler in a
-// focused client viewport. No pipe, game fixture, or synthetic gameplay input.
+// focused client viewport, then drive keys on the first local client.
+#include "InputKeyEventArgs.h"
+#include "EnhancedInputSubsystems.h"
+#include "InputMappingContext.h"
 #include "Editor.h"
 #include "Engine/Console.h"
 #include "RenderTimer.h"
@@ -9,8 +12,13 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerState.h"
 #include "EngineUtils.h"
+#include "Engine/PointLight.h"
+#include "Engine/StaticMesh.h"
+#include "Components/PointLightComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Misc/FileHelper.h"
 #include "Widgets/Input/SEditableTextBox.h"
+#include "Widgets/Layout/SBox.h"
 #include "PawnWireAdapter.h"
 #include "LevelEditor.h"
 #include "Settings/LevelEditorPlaySettings.h"
@@ -21,7 +29,9 @@
 
 namespace RecorderPIE
 {
-static bool Running=false;
+// A hands-on session has no automation test to start the observer, so its flag does.
+static const bool Attended=FParse::Param(FCommandLine::Get(),TEXT("PawnWireAttended"));
+static bool Running=Attended;
 static int32 Stage=0;
 static double Since=0;
 static bool Paused=false;    // Read by the module: history is kept while nothing is sampled.
@@ -33,8 +43,12 @@ static bool Blocks=false;
 
 #include "BlockTrial.inl"
 
+#include "Attended.inl"
+
 static void Observe(FRoster& Peers,FRecorder& Recorder,ITestRecorder& Module)
 {
+    if(Attended) { TickAttended(Recorder); return; }
+    if(LongSeconds) { TickLong(Recorder); return; }
     if(Blocks) { TickBlocks(Recorder); return; }
     if(StressCycles) { StressTick(Peers,Recorder); return; }
     if(Trial) { TickTrial(Recorder); return; }
@@ -42,10 +56,15 @@ static void Observe(FRoster& Peers,FRecorder& Recorder,ITestRecorder& Module)
     static TSharedPtr<SEditableTextBox> PrivateBox;
     static int32 Reads=0;
     static bool Protected=false;
+    static int64 KeyTick=0;
+    static FString ManualKeys;
+    static TWeakObjectPtr<UInputMappingContext> Mapping;
     const double Now=FPlatformTime::Seconds();
     auto* Seat=Peers.Find(TEXT("@c1"));
     auto* View=Seat && Seat->World.IsValid() ? Seat->World->GetGameViewport() : nullptr;
     if(!View || !View->GetGameViewportWidget() || !Recorder.CanSave() || Peers.Nodes.Num()!=3) return;
+    auto* Local=Seat->Controller.IsValid() ? Seat->Controller->GetLocalPlayer() : nullptr;
+    auto* Subsystem=ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(Local);
     if(Stage==0)
     {
         Reads=0;
@@ -55,6 +74,18 @@ static void Observe(FRoster& Peers,FRecorder& Recorder,ITestRecorder& Module)
             D->SetStringField(TEXT("map"),Actor.GetWorld()->GetMapName());
             return D;
         },TEXT("PlayerController"),[](const UWorld& W,bool&)->const AActor* { return W.GetFirstPlayerController(); });
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWirePackTrial")))
+        {
+            // Keep the grouped seat report, plus a report that changes on every observed frame.
+            Fixtures.AddCaptureReport(TEXT("test.stress"),[](const AActor& Actor){
+                ++Reads;
+                auto D=MakeShared<FJsonObject>();
+                D->SetNumberField(TEXT("frame"),GFrameCounter);
+                D->SetNumberField(TEXT("seconds"),Actor.GetWorld()->GetTimeSeconds());
+                D->SetStringField(TEXT("label"),TEXT("測定"));
+                return D;
+            },TEXT("PlayerController"),[](const UWorld& W,bool&)->const AActor* { return W.GetFirstPlayerController(); });
+        }
         Since=Now;
         Stage=1;
     }
@@ -71,6 +102,7 @@ static void Observe(FRoster& Peers,FRecorder& Recorder,ITestRecorder& Module)
         PrivateBox=SNew(SEditableTextBox).IsPassword(true);
         View->AddViewportWidgetContent(PrivateBox.ToSharedRef());
         FSlateApplication::Get().SetKeyboardFocus(PrivateBox,EFocusCause::SetDirectly);
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWirePackTrial"))) Recorder.SetMode(EHistory::Full);
         Recorder.EveryTick(true);
         Recorder.Toggle();
         Since=Now;
@@ -109,7 +141,7 @@ static void Observe(FRoster& Peers,FRecorder& Recorder,ITestRecorder& Module)
         Since=Now;
         Stage=4;
     }
-    else if(Stage==4 && Now-Since>2 && Recorder.Recording())
+    else if(Stage==4 && Now-Since>(FParse::Param(FCommandLine::Get(),TEXT("PawnWirePackTrial")) ? 4.2 : 2.) && Recorder.Recording())
     {
         Recorder.Toggle();
         Stage=5;
@@ -118,6 +150,68 @@ static void Observe(FRoster& Peers,FRecorder& Recorder,ITestRecorder& Module)
     {
         UE_LOG(LogTemp,Display,TEXT("PW_PEER_MANUAL %s"),*Recorder.LastId);
         Fixtures.Reset();
+        Recorder.EveryTick(false);
+        if (!Subsystem) return;
+        auto* Context=NewObject<UInputMappingContext>();
+        Mapping=Context;
+        auto* Shared=NewObject<UInputAction>(Context,TEXT("IA_Shared"));
+        Context->MapKey(Shared,EKeys::K);
+        Context->MapKey(NewObject<UInputAction>(Shared,TEXT("IA_Shared")),EKeys::L);
+        Context->MapKey(NewObject<UInputAction>(Context,TEXT("IA_Unique")),EKeys::U);
+        Subsystem->AddMappingContext(Context,101);
+        Stage=40;
+    }
+    else if(Stage>=40 && Stage<=44 && Subsystem && Seat->Raw.IsValid() &&
+        Seat->Inputs.AmbiguousNames.Contains(TEXT("IA_Shared")) && (Stage==40 || Seat->Tick>KeyTick))
+    {
+        KeyTick=Seat->Tick;
+        if (Stage==44)
+        {
+            Subsystem->RemoveMappingContext(Mapping.Get());
+            Mapping.Reset();
+            Recorder.SetKeys(true);
+            Stage=6;
+        }
+        else
+        {
+            const bool Press=Stage%2==0;
+            Seat->Raw->InputKey(FInputKeyEventArgs::CreateSimulated(Stage<42 ? EKeys::K : EKeys::U,
+                Press ? IE_Pressed : IE_Released,Press ? 1.f : 0.f,1));
+            ++Stage;
+        }
+    }
+    else if(Stage>=6 && Stage<=10 && Seat->Raw.IsValid() && (Stage==6 || Seat->Tick>KeyTick))
+    {
+        // Allow an observation tick between each edge and the Record boundary.
+        KeyTick=Seat->Tick;
+        if (Stage==7) Recorder.Toggle();
+        else
+        {
+            const bool Press=Stage==6 || Stage==9;
+            Seat->Raw->InputKey(FInputKeyEventArgs::CreateSimulated(Stage<9 ? EKeys::Z : EKeys::Q,
+                Press ? IE_Pressed : IE_Released,Press ? 1.f : 0.f,1));
+        }
+        ++Stage;
+    }
+    else if(Stage==11 && Seat->Tick>KeyTick && Recorder.Recording())
+    {
+        Recorder.Toggle();
+        Stage=12;
+    }
+    else if(Stage==12 && !Recorder.Pending)
+    {
+        ManualKeys=Recorder.LastId;
+        Recorder.Save();
+        Stage=13;
+    }
+    else if(Stage==13 && !Recorder.Pending)
+    {
+        UE_LOG(LogTemp,Display,TEXT("PW_PEER_KEYS %s %s"),*ManualKeys,*Recorder.LastId);
+        auto* Pawn=Cast<ACharacter>(Seat->Pawn.Get());
+        const bool Disabled=FRecorder::FirstInputFX(Pawn,false);
+        const bool Enabled=FRecorder::FirstInputFX(Pawn,true);
+        if (!Disabled || !Enabled) { UE_LOG(LogTemp,Error,TEXT("PW_FIRST_FX failed")); }
+        else { UE_LOG(LogTemp,Display,TEXT("PW_FIRST_FX PASS")); }
         Running=false;
     }
 }
@@ -129,8 +223,8 @@ static void StartSession()
     auto* Settings=DuplicateObject<ULevelEditorPlaySettings>(GetDefault<ULevelEditorPlaySettings>(),GetTransientPackage());
     Settings->SetRunUnderOneProcess(true);
     Settings->SetClientWindowSize(FIntPoint(480,270));
-    Settings->SetPlayNumberOfClients(2);
-    Settings->SetPlayNetMode(Trial && ReplicatedTrial() ? PIE_ListenServer : PIE_Client);
+    Settings->SetPlayNumberOfClients(Single ? 1 : 2);
+    Settings->SetPlayNetMode(Single ? PIE_Standalone : Trial && ReplicatedTrial() ? PIE_ListenServer : PIE_Client);
     FRequestPlaySessionParams Play;
     Play.EditorPlaySettings=Settings;
     Play.DestinationSlateViewport=FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor")).GetFirstActiveViewport();
@@ -143,7 +237,7 @@ DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FWaitRecorder, FAutomationTestBas
 bool FWaitRecorder::Update()
 {
     if(Running && GetCurrentRunTime()<(Trial?5400:45+StressSeconds*3)) return false;
-    Test->TestFalse(TEXT("Both peer saves completed"),Running);
+    Test->TestFalse(TEXT("Peer recording checks completed"),Running);
     Running=false;
     return true;
 }
@@ -155,7 +249,10 @@ bool FRecorderPeers::RunTest(const FString&)
     if(!FApp::IsUnattended() || GEditor->PlayWorld ||
        !FParse::Param(FCommandLine::Get(),TEXT("PawnWireTestHost"))) return false;
     Blocks=FParse::Param(FCommandLine::Get(),TEXT("PawnWireBlocks"));
-    Trial=Blocks || FParse::Param(FCommandLine::Get(),TEXT("PawnWirePeerTrial"));
+    Single=Blocks && FParse::Param(FCommandLine::Get(),TEXT("PawnWireSingle"));
+    LongSeconds=0;
+    FParse::Value(FCommandLine::Get(),TEXT("PawnWireLongRun="),LongSeconds);
+    Trial=Blocks || LongSeconds || FParse::Param(FCommandLine::Get(),TEXT("PawnWirePeerTrial"));
     StressCycles=StressSeconds=Cycle=0;
     FParse::Value(FCommandLine::Get(),TEXT("PawnWireCycles="),StressCycles);
     FParse::Value(FCommandLine::Get(),TEXT("PawnWireChurn="),StressSeconds);

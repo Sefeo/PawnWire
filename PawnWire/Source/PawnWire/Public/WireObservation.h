@@ -8,6 +8,8 @@ namespace PawnWire
 {
 using FData = TSharedPtr<FJsonObject>;
 
+enum class ECaptureView : uint8 { Both, Rolling, Manual };
+
 struct FObservation
 {
     double Time = 0, Sim = 0, Last = 0;
@@ -19,6 +21,7 @@ struct FObservation
     FVector Eye = FVector::ZeroVector, Look = FVector::ZeroVector;
     float Fov = 0;
     bool Grounded = false, HasGround = true, HasVelocity = true, PadAxis = false;
+    ECaptureView View=ECaptureView::Both;
     FData Detail;
 };
 
@@ -30,7 +33,7 @@ struct PAWNWIRE_API FActorHooks
         TFunction<void(AActor*)> Spawn, Destroy;
         TFunction<void(AActor*,AActor*,const FHitResult&)> Hit;
         TSet<TWeakObjectPtr<AActor>> Interests;
-    } History, Motion;
+    } History, Motion, Manual;
     TWeakObjectPtr<UWorld> World;
     TStrongObjectPtr<UPawnWireListener> Listener;
     FDelegateHandle Added, Removed;
@@ -60,9 +63,10 @@ struct FObservationSink
     bool bKeys=false;
     int64 Sequence=0;
     int64 NextSeq() { return ++Sequence; }
-    uint64 CaptureEpoch=0;
+    uint64 CaptureEpoch=0, InputEpoch=0;
 
     virtual bool Enabled() const { return false; }
+    virtual bool Retains(FName) const { return Enabled(); }
     virtual void ObserveReports(APawn&,const FString&,const FString&,int64,bool) {}
     virtual void SampleLocalFacts(APawn&,const FString&,const FString&,int64) {}
     virtual void Enter(UWorld*,const FString&,ACharacter*,int64) {}
@@ -80,6 +84,9 @@ struct FObservationSink
         if (Walker && Walker->GetCharacterMovement()) Frame(Walker,PC,Catalog,Tick);
         else OtherPawn(Body,Tick);
     }
+    virtual void PrepareEvidence() {}
+    // The same target got new input mappings. Keys and surviving actions carry on.
+    virtual void Remapped() {}
     virtual void PeerCost(double) {}
     virtual void InputFocus(bool) {}
     virtual void Button(FKey,bool,FName) {}
@@ -120,7 +127,7 @@ struct FObservationSink
     void RecordFixture(const TSharedPtr<FJsonObject>& Row)
     {
         auto E=Make(TEXT("markers"),TEXT("fixture"),TEXT("setup"));
-        E.Detail=Row;
+        if (Retains(TEXT("peers"))) E.Detail=Row;
         Add(MoveTemp(E));
     }
 

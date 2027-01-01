@@ -101,7 +101,7 @@ Use `pawnwire-maintain` for bridge repairs, `pawnwire-adapter` once the user wan
 
 ## Single-player PIE
 
-Run `./pw.cmd describe --include hud` once. With several matching editors, select the intended `--pid PID` and keep it on later calls. Verify project, map, pawn, target, drive permission, actions and capabilities. Then add the returned `world` as `--world WORLD`. Rebind after world, possession, setup or mapping changes.
+Run `./pw.cmd describe --include hud` once. With several matching editors, select the intended `--pid PID` and keep it on later calls. Verify project, map, pawn, target, drive permission, actions and capabilities. Then add the returned `world` as `--world WORLD`. Rebind after world, possession or setup changes. New input mappings keep the target. A receipt then has `mapping_changed`; read `describe` again to see the new actions.
 
 **Authorized captures**
 

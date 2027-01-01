@@ -143,6 +143,7 @@ class Adapters(unittest.TestCase):
 
     def test_coverage(self):
         clip = object.__new__(clips.Clip)
+        clip.policy = {}
         clip.info = dict(schema=1, mode="Full", id="a", counts={"adapters": 2}, drops=1, gaps={"adapters": 1})
         for excluded, expected in ((set(), "loss"), ({"adapters"}, "excluded")):
             clip.excluded = excluded

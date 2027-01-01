@@ -47,7 +47,7 @@ Several steps can run inside Unreal as one **plan**, so that timing does not dep
 
 `--validate` checks the syntax without a running editor. A plan stops at the first step that fails. Closing the connection, pausing the game or losing the pawn releases any held input. It cannot undo what already happened.
 
-The references that name actors, meshes and widgets are short-lived. They expire when the level, the pawn or the input mapping changes.
+The references that name actors, meshes and widgets are short-lived. They expire when the level or the pawn changes. New input mappings, such as those which come with a picked-up item, keep them and keep a run going. Only a step which uses a removed action ends, naming it.
 
 ### Hold a moment in Play
 

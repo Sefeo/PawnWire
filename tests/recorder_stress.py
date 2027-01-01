@@ -5,7 +5,13 @@ from pathlib import Path
 import re
 import sys
 
-from cli.clips import load
+from cli.clips import load, read_block
+
+MIB = 1 << 20
+# Tagged memory: how much more the last restart session may leave behind than the first, and how much the long
+# session may leave after it has drained. Both were set before the first run which measured them.
+GROWTH, LEFT = MIB, 2 * MIB
+LONG = 615    # The last save before the first change of mode, so the longest window which the schedule keeps.
 
 
 def expected(cycles, seconds):
@@ -24,13 +30,23 @@ def check_transition(rows, duration):
         raise ValueError('expected sparse history followed by 15 seconds of every-tick reports')
 
 
+def check_memory(seconds, drains, samples):
+    """Tagged memory of each drain and sample. A number below 0 means that the tracking did not run."""
+    if min(drains + samples) < 0 or (seconds and not max(samples)):
+        raise ValueError('tagged memory was not measured')
+    if seconds and max(drains) > LEFT:
+        raise ValueError(f'{max(drains) / MIB:.2f} MiB of tagged memory stayed after the long session drained')
+    if not seconds and drains[-1] - drains[0] > GROWTH:
+        raise ValueError(f'tagged memory grew by {(drains[-1] - drains[0]) / MIB:.2f} MiB over {len(drains)} sessions')
+
+
 def validate(root, cycles, seconds):
     log = (root / 'run.log').read_text(encoding='utf8', errors='replace')
     drains = [tuple(map(int, row)) for row in re.findall(
-        r'PW_DRAIN cycle=(\d+) used=(\d+) peak=(\d+) reads=(\d+)', log)]
+        r'PW_DRAIN cycle=(\d+) used=(\d+) peak=(\d+) reads=(\d+) tagged=(-?\d+)', log)]
     if ('Result={Success} Name={RecorderPeers}' not in log or
             [d[0] for d in drains] != list(range(1, cycles + 1)) or
-            any(u != 20 << 20 or not u <= p <= 64 << 20 or not n for _, u, p, n in drains)):
+            any(u != 20 << 20 or not u <= p <= 64 << 20 or not n for _, u, p, n, _ in drains)):
         raise ValueError('incomplete run or admission did not drain')
     requests = re.findall(r'PW_REQUEST cycle=(\d+) id=([a-f0-9]{16}) manual=(\d) second=(\d+)', log)
     store = root / 'PawnWire/Clips'
@@ -44,6 +60,10 @@ def validate(root, cycles, seconds):
     if seconds and ([int(s.split()[0].split('=')[1]) for s in samples] != list(range(0, seconds+1, 15))
                     or any(' | 0 drops' not in s for s in samples)):
         raise ValueError('missing churn samples or reported loss')
+    # A sample without the field reads -1, which check_memory refuses.
+    tagged = [int((re.search(r' tagged=(-?\d+) ', s) or (0, -1))[1]) for s in samples]
+    check_memory(seconds, [d[4] for d in drains], tagged)
+    long_window = None
     for cycle, key, manual, second in requests:
         folder = store / key
         meta = load(folder / 'manifest.json')
@@ -54,6 +74,11 @@ def validate(root, cycles, seconds):
                 or meta['mode'] != mode
                 or set(meta['network']) != {'@s', '@c1', '@c2'}):
             raise ValueError(f'invalid clip {key}: {meta["gaps"]}')
+        # A run too short to reach the long save, or one whose mode changes start before it, has none to judge.
+        if manual == '0' and int(second) == LONG and min(660, seconds // 2) > LONG:
+            long_window = meta['duration']
+            if long_window < 599 or meta.get('history_reason') == 'Memory cap':
+                raise ValueError(f'the long save kept {long_window} s of 600, {meta.get("history_reason", "")!r}')
         tail = not seconds and int(cycle) % 3 == 1 and int(cycle) < cycles
         if meta['tail_requested'] != (3 if tail else 0) or (tail and meta['tail_actual'] >= 3):
             raise ValueError('expected interrupted tail')
@@ -63,7 +88,7 @@ def validate(root, cycles, seconds):
         dense = not seconds or offset < 0
         sources = set()
         for block in meta['blocks']:
-            for row in load(folder / block['file'], block['crc'])['rows']:
+            for row in read_block(folder, block)['rows']:
                 if block['track'] == 'peers':
                     sources.add(row['source'])
                 if block['track'] == 'adapters' and row['event'] == 'snapshot':
@@ -90,7 +115,8 @@ def validate(root, cycles, seconds):
     if seconds and durations[0] < min(660, seconds // 2) - 3:
         raise ValueError('short manual clip')
     return dict(cycles=cycles, churn_seconds=seconds, clips=len(ids), drops=0,
-                longest_s=max(durations), peak_bytes=max(d[2] for d in drains),
+                longest_s=max(durations), long_window_s=long_window, peak_bytes=max(d[2] for d in drains),
+                tagged_drain_bytes=[d[4] for d in drains], tagged_peak_sampled_bytes=max(tagged, default=None),
                 manual_ticks=manual_ticks, samples=samples)
 
 

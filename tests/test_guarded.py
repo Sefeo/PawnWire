@@ -1,8 +1,14 @@
 # Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 from copy import deepcopy
+import json
+from pathlib import Path
+import re
+import tempfile
 import unittest
 
 from cli import guarded, lab_setup, pw, scenarios
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def case():
@@ -32,6 +38,25 @@ class Guard(unittest.TestCase):
     def gap(self, receipt):
         return lab_setup.evidence_gap(receipt, {"world":"w"}, self.commands, "id")
 
+    def test_schedule_evidence(self):
+        step = pw.parse("inputs --ticks 6 --button F@1+1 --button F@4+1 --axis Gamepad_LeftX=.5@1+2 "
+                        "--axis Gamepad_LeftX=-.5@3+2".split())
+        self.commands[2] = step
+        self.receipt["first_input"]["cmd"] = "inputs"
+        row = self.receipt["rows"][2]
+        row.update(cmd="inputs", tick=10, release_tick=10, cleanup=True)
+        button = dict(key="F", sent=2, observed=2, release_attempts=2, releases_observed=2)
+        axis = dict(key="Gamepad_LeftX", sent=4, observed=4, release_attempts=1, releases_observed=1)
+        row["controls"] = [axis, button]
+        self.assertIsNone(self.gap(self.receipt))
+        for evidence in ([axis,dict(button, sent=1, observed=1, release_attempts=1, releases_observed=1)],
+                         [axis,dict(key="F",sent=2,observed=2)], [axis,button,button],
+                         [dict(axis,release_attempts=0,releases_observed=0),button],
+                         [dict(axis,release_attempts=True,releases_observed=True),button],
+                         [dict(axis,sent=3,observed=3),button], [axis]):
+            row["controls"] = evidence
+            self.assertEqual(self.gap(self.receipt),"missing_guard_evidence",evidence)
+
     def test_inline_and_paged(self):
         for paged in (False, True):
             def call(op, **kwargs):
@@ -59,6 +84,35 @@ class Guard(unittest.TestCase):
             for changes in [dict(guard_input_tick=5), dict(after_input=0), dict(modified=True),
                             dict(history_unknown=True), dict(cleanup=False), dict(start_guard=1)]:
                 self.assertTrue(self.gap(dict(receipt, **changes)))
+
+    def test_the_plugin_accepts_every_key_of_a_guarded_request(self):
+        doc = case()
+        doc.update(timeout=20, recorded_fps=30,
+                   allow_errors=[dict(category="LogGame", contains="missing optional table")])
+        doc["steps"][2:2] = ["inputs --ticks 6 --button W"]
+        state = dict(status="ok", project="WireTest", map="UEDPIE_0_Level", target="p", world="w", drive=True,
+                     capabilities=dict(batch=True, scenario=True, experiments=True, start_guard=True, inputs=True),
+                     fixtures=dict(revision=2), adapter_revision=1)
+        sent = {}
+
+        def call(op, **kwargs):
+            if op == "describe":
+                return state
+            if op == "adapters":
+                return dict(status="ok", adapter_revision=1, adapters=[dict(name="shop.use", version=1, kind="fact",
+                            status="ok", args="", query=True, fields="uses:number")])
+            self.assertEqual(op, "submit")
+            sent.update(kwargs)
+            return dict(status="denied")
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"use.pw.json"
+            path.write_text(json.dumps(doc))
+            pw.execute(call, pw.parse(["case", str(path), "--output", str(path.with_name("run.json")), "--profile"]))
+        self.assertLessEqual({"allow_errors", "sent_s", "expected_world"}, set(sent))
+        source = (ROOT/"PawnWire/Source/PawnWireBridge/Private/WireLab.cpp").read_text(encoding="utf-8")
+        block = re.search(r"bool FLabRun::Program\(.*?Keys\(Q,\{(.*?)\}\)", source, re.S)[1]
+        self.assertLessEqual(set(sent), set(re.findall(r'TEXT\("(\w+)"\)', block)))
 
     def test_bad_identity_no_repeat(self):
         for status in ("denied", "running"):

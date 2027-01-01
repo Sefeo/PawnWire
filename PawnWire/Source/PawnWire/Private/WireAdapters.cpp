@@ -288,7 +288,7 @@ void FAdapters::Load()
 
 void FAdapters::Reset()
 {
-    ++Epoch;
+    Subscriptions.Reset();
     for (auto& P:Cleanup) if (P.Value) P.Value();
     Cleanup.Reset();
     State.Reset();
@@ -309,7 +309,7 @@ void FAdapters::Stop()
 void FAdapters::Sync(UWorld* W,const FString& Id,const FString& Binding,FObservationSink& Rec,bool Run)
 {
     if (Registry.IsEmpty() && !Armed && !Recording) { Revision=RevisionCounter; return; }
-    const bool Capture=Rec.Enabled() && W;
+    const bool Capture=Rec.Retains(TEXT("adapters")) && W;
     if (W!=World.Get() || World.IsStale() || Binding!=Target || Revision!=RevisionCounter ||
         (!Run && !Capture && (Recording || Armed))) Reset();
     Revision=RevisionCounter;
@@ -322,6 +322,20 @@ void FAdapters::Sync(UWorld* W,const FString& Id,const FString& Binding,FObserva
     const bool NewClip=CaptureEpoch!=Rec.CaptureEpoch;
     CaptureEpoch=Rec.CaptureEpoch;
     if (Capture==Recording && !Changed && !NewClip) return;
+    if (!Capture)
+    {
+        // Preserve the active live batch. Invalidate detached callbacks before cleanup.
+        for (auto It=Cleanup.CreateIterator(); It; ++It)
+        {
+            if (Run && Requested.Contains(It.Key())) continue;
+            Subscriptions.Remove(It.Key());
+            Last.Remove(It.Key());
+            State.Remove(It.Key());
+            auto Detach=MoveTemp(It.Value());
+            It.RemoveCurrent();
+            if (Detach) Detach();
+        }
+    }
     if (Capture && (!Recording || NewClip))
     {
         for (const auto& P:State)
@@ -337,8 +351,11 @@ void FAdapters::Sync(UWorld* W,const FString& Id,const FString& Binding,FObserva
     {
         auto& C=Pair.Value;
         if ((!Capture && !Requested.Contains(C.Name)) || !C.Subscribe || !ResolveCapability(C.Name) || Cleanup.Contains(C.Name)) continue;
+        Subscriptions.Add(C.Name,++Epoch);
         auto Off=C.Subscribe(*W,[this,IdName=C.Name,Stamp=Epoch](FObject Data){
-            if (IsInGameThread() && ActiveAdapters==this && Epoch==Stamp && World.IsValid()) Publish(IdName,Data);
+            if (IsInGameThread() && ActiveAdapters==this && Subscriptions.FindRef(IdName)==Stamp && World.IsValid() &&
+                ((Recording && Recorder->Retains(TEXT("adapters"))) || (Armed && Requested.Contains(IdName))))
+                Publish(IdName,Data);
         });
         Cleanup.Add(C.Name,MoveTemp(Off));
         if (C.Query && !State.Contains(C.Name) && Cleanup[C.Name])

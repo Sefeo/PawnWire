@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.5.0-rc.1
+
+- Save much smaller clips, faster. The same ten minutes of test rows took 5.6 MB in 2 files instead of 44.8 MB in 4,575. Every clip is now format 4: one compressed `blocks.bin` beside `manifest.json`. **PawnWire 1.4 and older cannot read clips saved by this version.** Update the plugin, CLI and standalone Reader together. Clips of formats 1 to 3 stay readable.
+- Existing cases need no conversion. The live protocol and adapter interfaces are unchanged.
+- Keep much more of a busy game within the same 64 MiB. In one test [ten minutes at about 325 rows a second](Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep) fit with no row lost. History older than two seconds is compressed in memory, and a detailed row counts its real size instead of at least 6 KiB.
+- Save after a storm of lost rows instead of refusing the clip. A loss count can then read as **at most**, and the Reader adds `drops_at_most`, `lost_at_most` or `adapter_drops_at_most`.
+- A manual recording which reaches the block limit, the 2 GiB store or the memory limit, or hits a write error, stops there and keeps what fit, instead of losing the whole recording. The panel says so, and the Reader adds `ended_early`. A rolling save which does not fit is still refused.
+- A recorded number which is not finite is left out of its row, which lists it under `invalid`.
+- The average and 95th percentile sampling time now include sealing history, so they can read higher than before.
+- `inputs` now holds every key that `key` accepts, the left, right, middle and thumb mouse buttons, and Shift, Control and Alt, and works in guarded, Lab and suite cases. Overlapping presses in a recording draft as one `inputs` step, so a run-and-jump can become a test.
+- Two presses of one button in an `inputs` schedule now need at least one tick between them. Touching presses would reach the game as one long press.
+- `inputs` holds up to 1,200 ticks, up from 300, and a draft turns a press longer than 60 ticks into an `inputs` step.
+- A drafted case allows for a replay at 30 fps, and review says which frame rate it needs when 60 seconds are not enough. A `wait_before` over four seconds is split.
+- A case drafted with an `inputs` step keeps the frame rate of the recording. A replay more than a quarter faster or slower adds a notice to the case and suite result and keeps the verdict.
+- A draft keeps held keys across the wheel, mouse and stick motion, and keys which `inputs` cannot press. Its `fix` text says what to change.
+- New input mappings, such as those which come with a picked-up item, no longer end a running action, goal, key, `inputs` or Lab step. The receipt adds `mapping_changed`, and only a step which uses a removed action fails, naming it. An action which is removed and added back keeps its handle. A recording notes `mapping_changed` and writes a `reset` naming each held action which was removed, so it no longer reads as stuck movement.
+- Guarded cases and suites accept `allow_errors`, so a game which logs a harmless error can still pass them.
+- The combat example adapter no longer reads a destroyed object when Unreal exits, which could crash the editor on the way out. `pw update` replaces an example which the installer copied. In a copy made by hand, add `UObjectInitialized() &&` to the condition in `ShutdownModule`.
+- At the recorder's memory limit, a save no longer throws away the unsaved history. The seconds which pass while it is written can be missing, later clips report them, and a tail ends early.
+- Repeated contacts now share a row even with object snapshots off. Duplicate Enhanced Input names produce a notice naming skipped actions and no longer inflate the drop count.
+- Movement hints can resume between separate gaps in a long recording.
+
 ## 1.4.0-rc.1
 
 - Draft a standalone regression test from a shared recording. Review timing and expected values with the full CLI before promoting the draft to a version 1 case.

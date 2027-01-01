@@ -75,6 +75,6 @@ class FWireCombatModule final : public IModuleInterface
 {
     TStrongObjectPtr<UWireCombat> Listener;
     void StartupModule() override { Listener.Reset(NewObject<UWireCombat>()); Listener->Start(); }
-    void ShutdownModule() override { if (Listener) Listener->Registered.Reset(); Listener.Reset(); }
+    void ShutdownModule() override { if (UObjectInitialized() && Listener) Listener->Registered.Reset(); Listener.Reset(); }  // Engine exit destroys the listener first.
 };
 IMPLEMENT_MODULE(FWireCombatModule,WireCombat)

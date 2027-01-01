@@ -175,8 +175,9 @@ def verify(pid):
         privacy(call)
         old = check(call("describe"), "ok")["target"]
         fixture(call, "remap")
-        stopped(call, start(call, "Q"), "target_changed")
-        assert check(call("describe"), "ok")["target"] != old
+        # New mappings keep the target and the run, and Q stays one press.
+        assert stopped(call, start(call, "Q"), "delivered")["mapping_changed"]
+        assert check(call("describe"), "ok")["target"] == old
         recover(call)
         probe = call("adapter", name="test.hold", mode="read", args={})["fields"]
         assert probe["changed"] and probe["presses"] == probe["releases"] == 1 and not probe["down"], probe

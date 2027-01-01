@@ -1,9 +1,20 @@
 # Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
-"""Offline suggestions only. Keep the standalone Reader independent of the live CLI."""
+"""Offline suggestions only. Keep the standalone Reader independent of the live CLI.
+
+The Reader is staged with input_rules.py, which holds the names a case can press and nothing that needs a host.
+"""
 from argparse import Namespace
 import json
 import math
 import re
+
+if __package__:
+    from . import input_rules
+else:
+    import input_rules
+
+MOUSE_AXES = ("mousex", "mousey", "mousewheelaxis")
+WHEEL = ("mousewheelaxis", "mousescrollup", "mousescrolldown")
 
 
 def window(clip, start, end, issues):
@@ -17,7 +28,7 @@ def window(clip, start, end, issues):
         if any(type(block[k]) not in (int, float) for k in ("from", "to")):
             raise ValueError("invalid block range")
         if block["track"].lower() in tracks and block["from"] <= end and block["to"] >= start:
-            size += (clip.base / block["file"]).stat().st_size
+            size += clip.block_size(block)
             if type(block["n"]) is not int or block["n"] < 0:
                 raise ValueError("invalid row count")
             count += block["n"]
@@ -41,8 +52,8 @@ def window(clip, start, end, issues):
                     held.add(event["key"])
                 elif edge == "up":
                     held.discard(event["key"])
-                elif edge == "axis" and event["key"].lower() not in ("mousex", "mousey", "mousewheelaxis"):
-                    value = event["value"]
+                elif edge == "axis" and event["key"].lower() not in MOUSE_AXES:
+                    value = event.get("value")    # Left out when it was not a finite number.
                     if type(value) not in (int, float) or not math.isfinite(value):
                         raise ValueError("invalid axis sample")
                     if value:
@@ -76,9 +87,16 @@ def source(row):
                 source=row.get("source"), possession=row.get("possession"))
 
 
-def presses(rows, issues):
-    held = {}
-    previous = last_time = None
+def edge(row):
+    """A press keeps its game time too, which a replay at another frame rate is compared by."""
+    return dict(source(row), sim=row["sim"]) if "sim" in row else source(row)
+
+
+def presses(rows, issues, refused=None, too_long=None):
+    """Pair the down and up rows. A row which a case cannot replay adds an issue and leaves the held keys alone."""
+    held, gaps = {}, {}
+    interrupted = set()
+    previous = released = last_time = None
     result = []
     for row in rows:
         if row["track"] != "keys":
@@ -88,30 +106,57 @@ def presses(rows, issues):
             if not held or row.get("held") != dict.fromkeys(held, True) or row.get("axes"):
                 issues.add("held_at_boundary")
             continue
+        if isinstance(key, str) and key.lower() in WHEEL:
+            issues.add("wheel_not_replayed")
+            continue
+        if event == "axis" and isinstance(key, str):
+            issues.add("mouse_motion_not_replayed" if key.lower() in MOUSE_AXES else "stick_motion_not_replayed")
+            continue
+        if event in ("reset", "resume"):
+            if row.get("source") in ("focus", "settings"):
+                issues.add("input_capture_gap")
+            if held:
+                issues.add("interrupted_input")
+                interrupted.update(held)
+                held.clear()
+            continue
         if last_time == row["t"] or row.get("count", 1) != 1:
             issues.add("ambiguous_edge")
         last_time = row["t"]
         if (event not in ("up", "down") or row.get("source") != "viewport"
                 or not isinstance(key, str) or not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,63}", key)
-                or key.lower() in ("escape", "none", "mousescrollup", "mousescrolldown")):
+                or key.lower() in ("escape", "none")):
             issues.add("unsupported_input_or_reset")
-            held.clear()
+        elif key.lower() not in input_rules.BUTTON_NAMES:
+            issues.add("unsupported_key")
+            if refused is not None:
+                refused.add(key)
         elif event == "down":
-            if held:
-                issues.add("overlapping_keys")
-            elif previous is not None and row["tick"] != previous + 1:
+            interrupted.discard(key)
+            if key in held:
+                issues.add("unpaired_key")
+            elif not held and previous is not None and row["tick"] > previous + 1:
                 issues.add("review_input_gap")
+                gaps[row["seq"]] = round(row["t"] - released, 3)
             held.setdefault(key, row)
+        elif key in interrupted:
+            # A release from before the reset cannot complete a new press.
+            interrupted.remove(key)
         elif key not in held:
             issues.add("unpaired_key")
         else:
             down = held.pop(key)
             ticks = row["tick"] - down["tick"]
-            if not 1 <= ticks <= 300:
+            if not 1 <= ticks <= input_rules.MAX_TICKS:
                 issues.add("unsupported_hold")
+                if too_long is not None and ticks > 0:
+                    too_long.append((key, ticks))
             else:
-                result.append(dict(key=key, ticks=ticks, down=source(down), up=source(row)))
-            previous = row["tick"]
+                result.append(dict(key=key, ticks=ticks, down=edge(down), up=edge(row)))
+                if down["seq"] in gaps:
+                    result[-1]["gap_before"] = gaps[down["seq"]]
+            previous = row["tick"] if previous is None else max(previous, row["tick"])
+            released = row["t"] if released is None else max(released, row["t"])
     result.sort(key=lambda press: press["down"]["seconds"])
     if held:
         issues.add("unpaired_key")
@@ -145,6 +190,7 @@ def valid_fields(data):
 
 def facts(rows, first, last, world, issues):
     subjects, before, after = set(), {}, {}
+    origins = {}
     for row in rows:
         if row["track"] != "adapters" or row["event"] != "fact":
             continue
@@ -162,14 +208,20 @@ def facts(rows, first, last, world, issues):
             continue
         subjects.add((data["world"], data["pawn"]))
         eligible = {k:v for k,v in data["fields"].items() if type(v) is not float}
-        if not eligible:
-            continue
         sample = dict(source(row), fields=eligible, schema=data["schema"], version=data["version"])
         if name in before and any(sample[k] != before[name][k] for k in ("schema", "version")):
             issues.add("changed_fact_contract")
         if first and row["tick"] < first["tick"] and row["t"] < first["seconds"]:
-            before[name] = sample
+            if eligible:
+                before[name] = sample
+            else:
+                before.pop(name, None)
         elif first and row["seq"] > int(first["event"][1:]) and row["tick"] >= first["tick"]:
+            # A periodic refresh is not a new change. Remember when the final value first appeared.
+            previous = after.get(name, {}).get("fields", {})
+            for field, value in eligible.items():
+                if type(previous.get(field)) is not type(value) or previous[field] != value:
+                    origins[name, field] = sample
             after[name] = sample
     if len(subjects) > 1:
         issues.add("different_subjects")
@@ -182,12 +234,25 @@ def facts(rows, first, last, world, issues):
         for field, value in sample["fields"].items():
             initial = before[name]["fields"]
             if field in initial and (type(initial[field]) != type(value) or initial[field] != value):
+                changed = origins[name, field]
                 candidates.append(dict(fact=name, field=field, observed=value, expected=None, op=None,
-                                       event=sample["event"], tick=sample["tick"],
-                                       before_last_press=sample["tick"] < last["tick"]))
+                                       event=changed["event"], tick=changed["tick"], seconds=changed["seconds"],
+                                       before_last_press=changed["tick"] < last["tick"]))
     if not candidates:
         issues.add("missing_observed_change")
     return before, candidates
+
+
+def suggest_wait(keys, checks, issues):
+    if not keys or not checks:
+        return
+    release = max(key["up"]["seconds"] for key in keys)
+    delay = max(check["seconds"] for check in checks) - release
+    wait = max(.25, round(1.5 * delay, 6))
+    keys[-1]["wait_after"] = wait
+    bindings = len({check["fact"] for check in checks})
+    if 1 + len(keys) + math.ceil(wait / 4) + bindings > 48:
+        issues.add("step_limit")
 
 
 def write(clip, args):
@@ -211,18 +276,24 @@ def write(clip, args):
         issues.add("keys_unavailable")
     if "adapters" in clip.excluded:
         issues.add("facts_excluded")
-    if meta["schema"] == 2:
+    for track, why in clip.omissions({"keys", "input", "actions", "adapters"}).items():
+        issues.add(track + ("_disabled_custom" if why.startswith("disabled") else "_unavailable"))
+    if clip.pawns:
         owners = {(r.get("possession"), r.get("body_kind")) for r in rows if r["track"] != "adapters"}
         if len(owners) != 1 or next(iter(owners))[1] not in ("character", "pawn"):
             issues.add("uncertain_possession")
     if any(r.get("partial_group") for r in rows):
         issues.add("partial_window")
-    keys = presses(rows, issues)
+    refused, too_long = set(), []
+    keys = presses(rows, issues, refused, too_long)
     mapped = [dict(source(r), action=r["action"]) for r in rows if r["track"] == "input"
               and r["event"].lower() == "down" and isinstance(r.get("action"), str)]
     first = keys[0]["down"] if keys else mapped[0] if mapped else None
     last = keys[-1]["down"] if keys else mapped[-1] if mapped else None
     before, checks = facts(rows, first, last, meta.get("world"), issues)
+    suggest_wait(keys, checks, issues)
+    for check in checks:
+        del check["seconds"]
     level = re.sub(r"^UEDPIE_[0-9]+_", "", meta.get("map", ""))
     if not level or not meta.get("project"):
         issues.add("missing_host")
@@ -240,8 +311,16 @@ def write(clip, args):
     with path.open("xb") as out:
         out.write(raw)
     result = dict(status="draft", output=str(path), presses=len(keys), candidates=len(checks), issues=sorted(issues))
+    fixes = [f"{key} is held for {ticks} ticks, and one press holds at most {input_rules.MAX_TICKS}. "
+             "Draft a shorter window, or record at a lower frame rate." for key, ticks in too_long[:4]]
+    if refused:
+        fixes.append(f"Neither `key` nor `inputs` can press {', '.join(sorted(refused))}. "
+                     "Draft a window without it, or replace it with a key the game also accepts.")
+    if "review_input_gap" in issues:
+        fixes.append("A case does not wait in a pause unless you add it. Each press after one has `gap_before` in "
+                     "seconds: copy it into `wait_before` where the game needs the time.")
     if "float_fact_requires_review" in issues:
-        result["fix"] = "Use an exact string, boolean or safe integer for starting facts. Floats cannot guard input."
-    if "overlapping_keys" in issues:
-        result["timing"] = "Compare presses[].down and up ticks and seconds. Resolve overlaps explicitly before review."
+        fixes.append("Use an exact string, boolean or safe integer for starting facts. Floats cannot guard input.")
+    if fixes:
+        result["fix"] = " ".join(fixes)
     return result

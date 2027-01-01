@@ -6,7 +6,7 @@ import shutil
 import sys
 from tempfile import TemporaryDirectory
 
-from cli.clips import Clip, execute, load
+from cli.clips import Clip, execute, load, read_block
 from cli.pw import parse
 
 
@@ -22,13 +22,24 @@ def verify(root, phase):
             continue
         info = load(folder / "manifest.json")
         assert info["plugin"] == version and info["id"] == folder.name
-        assert {p.name for p in folder.iterdir()} == {"manifest.json", *(b["file"] for b in info["blocks"])}
-        rows = [row for b in info["blocks"] for row in load(folder / b["file"], b["crc"])["rows"]]
+        assert {p.name for p in folder.iterdir()} == {"manifest.json", "blocks.bin"}
+        rows = [row for b in info["blocks"] for row in read_block(folder, b)["rows"]]
         if phase == "pressure":
-            assert info["mode"] == "Lite" and not info["drops"]
+            if info["mode"] == "Manual":    # Stopped by the full capture budget, with what it had.
+                assert info["ended_early"] == "memory" and any(r["event"] == "pressure" for r in rows)
+                assert info["loss_windows"]["markers"]["reason"] == "recording_limit"
+                assert info["marker_seq"] == 0    # Stop was pressed, but its marker never reached the clip.
+                modes.append("cut")
+                continue
+            assert info["mode"] == "Lite"
+            filled = sum(r["event"] == "fill_snapshot" for r in rows)
+            if filled:
+                assert filled == 300 and info["gaps"] == {"objects": 1} and info["drops"] == 1
+            else:
+                assert not info["drops"]
             assert any(r["seq"] == info["marker_seq"] and r["event"] == "save" for r in rows)
-            assert not any(r.get("action") in ("Z", "V") for r in rows)
-            modes.append("Lite")
+            assert not any(r.get("key") in ("Z", "V") for r in rows)
+            modes.append("snapshot_gap" if filled else "Lite")
             continue
         pressure = [row["data"]["ordinal"] for row in rows if row["event"] == "pressure"]
         if pressure:
@@ -40,6 +51,12 @@ def verify(root, phase):
             modes.append("pressure")
             continue
         assert not info["drops"]
+        if info["tail_actual"] == 3 or any(row["event"] == "view_test" for row in rows):
+            view = "manual_view" if info["mode"] == "Manual" else "rolling_view"
+            assert [row["action"] for row in rows if row["event"] == "view_test"] == [view]
+            if view == "rolling_view":
+                assert not any(row["source"] == "follow" or row.get("data", {}).get("field") == "overlaps"
+                               or (row["event"] == "snapshot" and row["source"] == "adapter") for row in rows)
         modes.append(info["mode"])
         if info["tail_requested"] and info["tail_actual"] < 3:
             assert 0 < info["tail_actual"] < 2
@@ -53,6 +70,7 @@ def verify(root, phase):
             # One for the secret word and one for the drive path.
             assert sum(row.get("data", {}).get("message") == "[redacted]" for row in rows) == 2
             assert info["tail_actual"] == info["tail_requested"] == 3
+            assert info["capture_detail"] == "Lite" and "visuals" not in info["counts"]
             assert [row["key"] for row in rows if row.get("event") == "down" and "key" in row] == ["Q", "X"]
             assert any(row["seq"] == info["marker_seq"] and row["event"] == "save" for row in rows)
             # Exercise the production reader on a copy with a synthetic grant.
@@ -81,7 +99,7 @@ def verify(root, phase):
         else:
             assert any(row["event"] == "bookmark" for row in rows)
     if phase == "pressure":
-        assert len(modes) == 8, modes
+        assert sorted(modes) == ["Lite"] * 8 + ["cut", "snapshot_gap"], modes
         print("pressure and recovery PASS", root)
         return
     expected = ["Lite","Manual","pressure"] * (1 if phase=="block" else 2)

@@ -5,7 +5,7 @@ import os
 import time
 from pathlib import Path
 
-from cli import clips, pw
+from cli import clips, input_rules, pw
 from tests.live import check, command, session, token
 from tests.record import rec, wait
 from tests.recorder_pawns import rows
@@ -45,12 +45,81 @@ def pad_pair(call):
         print(mode, key, "movement and jump passed, yaw", yaw)
 
 
-def verify(pid):
+def every_name(call):
+    """The plugin and the CLI accept the same names, and each button reaches the game and is released,
+    after a full schedule and after a stop."""
+    names = check(call("fixture", command="access_input_names"), "ok")
+    for found, listed in ((names["buttons"], input_rules.INPUT_BUTTONS), (names["axes"], input_rules.PAD_AXES)):
+        assert {n.lower() for n in found} == {n.lower() for n in listed}, (
+            sorted({n.lower() for n in found} ^ {n.lower() for n in listed}))
+    # Semicolon toggles the stock debug camera. Mute just that binding on the test player.
+    check(call("fixture", command="access_semicolon"), "ok")
+    try:
+        sweep(call)
+    finally:
+        check(call("fixture", command="access_restore_semicolon"), "ok")
+
+
+def sweep(call):
+    # Apostrophe opens the gameplay debugger. Press it twice alone to close it before Tab.
+    buttons = sorted(input_rules.INPUT_BUTTONS - {"Apostrophe"})
+    groups = [buttons[i:i+16] for i in range(0, len(buttons), 16)] + [["Apostrophe"]] * 2
+    for stop in (False, True):
+        for group in groups:
+            state = check(call("describe"), "ok")
+            ident = token()
+            ticks = 300 if stop else 4
+            check(call("submit", id=ident, target=state["target"], test="inputs", ticks=ticks, timeout=10,
+                       controls=[dict(key=name, start=0, ticks=ticks) for name in group]), "running")
+            if stop:
+                time.sleep(.1)
+                check(call("control", id=ident, command="cancel"), "cancelled")
+            deadline = time.monotonic() + 8
+            while (receipt := call("collect", id=ident))["status"] == "running":
+                assert time.monotonic() < deadline, group
+                time.sleep(.03)
+            check(receipt, "cancelled" if stop else "delivered")
+            assert sorted(c["key"] for c in receipt["controls"]) == sorted(group), receipt
+            assert all(c["sent"] and c["observed"] == c["sent"] and c["release_attempts"] == 1
+                       and c["releases_observed"] == 1 for c in receipt["controls"]), receipt
+            time.sleep(.08)
+            assert not check(call("fixture", command="access_down_keys"), "ok")["down"], group
+    print("every button reached the game and was released", len(buttons) + 1, "names")
+
+
+def long_holds(call):
+    """Over 300 ticks only `inputs` holds. The CLI and the plugin both stop at 1,200."""
+    check(call("fixture", command="maxfps_60"), "ok")    # 30 s has to cover the longer schedule.
+    try:
+        for ticks in (301, input_rules.MAX_TICKS):
+            result = command(call, "inputs", "--ticks", str(ticks), "--button", "X", expected="delivered")
+            assert result["cleanup"] and result["release_tick"] - result["press_tick"] == ticks, result
+            assert [(c["sent"], c["releases_observed"]) for c in result["controls"]] == [(1, 1)], result
+            assert not check(call("fixture", command="access_down_keys"), "ok")["down"]
+            print(ticks, "ticks held and released in",
+                  round(result["release_sim_s"] - result["press_sim_s"], 2), "game seconds")
+        over = input_rules.MAX_TICKS + 1
+        state = check(call("describe"), "ok")
+        check(call("submit", id=token(), target=state["target"], test="inputs", ticks=over, timeout=30,
+                   controls=[dict(key="X", start=0, ticks=over)]), "invalid_inputs")
+    finally:
+        check(call("fixture", command="maxfps_off"), "ok")
+
+
+def verify(pid, only=()):
     with session(pid) as call:
         state = check(call("describe"), "ok")
         try:
             assert state["capabilities"].get("inputs")
             command(call, "until", "grounded=true", "--timeout", "5s")
+            if only == ["long"]:
+                long_holds(call)
+                return
+            every_name(call)
+            if only == ["buttons"]:
+                return
+            command(call, "until", "grounded=true", "--timeout", "5s")
+            command(call, "until", "speed<1", "--timeout", "5s")
             bad = dict(test="inputs", cmd="inputs", ticks=5, controls=[dict(key="W", start=3, ticks=3)])
             for step in (dict(bad, cmd="read"), dict(bad, test="key"), dict(bad, cmd="until")):
                 check(call("submit", test="batch", timeout=10, target=state["target"], id=token(),
@@ -91,6 +160,7 @@ def verify(pid):
             motion = [r for r in track["motion"] if r["event"] == "sample"]
             assert math.dist(motion[0]["pos"], motion[-1]["pos"]) > 10
             assert any(not r["grounded"] for r in motion)
+            long_holds(call)
             assert max(r["pos"][2] for r in motion) > motion[0]["pos"][2] + 10
             initial, final = (math.degrees(math.atan2(r["look"][1], r["look"][0]))
                               for r in (motion[0], motion[-1]))

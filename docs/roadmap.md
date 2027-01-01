@@ -10,7 +10,7 @@ This page shows where PawnWire is going. The most useful work comes first. Nothi
 
 Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 
-**Your reports change the order.** We updated the order on 28 December 2026. We will revisit it after the first month of public use and before each version starts. Priorities after v1.3 are especially open to change. One real project with a problem counts more than an idea on this page.
+**Your reports change the order.** We updated the order on 28 December 2026. On 1 January 2027 longer recordings became v1.5 and the later versions moved up by one. We will revisit it after the first month of public use and before each version starts. Priorities after v1.3 are especially open to change. One real project with a problem counts more than an idea on this page.
 
 | Version | What you will be able to do |
 |---|---|
@@ -18,9 +18,10 @@ Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 | [**v1.2**](#v12--works-in-your-project) | Use gamepads and simultaneous inputs, record vehicles and custom pawns, and check Mover compatibility (RC1) |
 | [**v1.3**](#v13--extended-lab-mode) | Reuse Lab setups and create and remove test objects with project approval (RC1) |
 | [**v1.4**](#v14--turn-a-bug-into-a-test) | Turn a recorded bug into a test that runs without you (RC1) |
-| [**v1.5**](#v15--recordings-that-survive-a-crash) | See what led up to a crash |
-| [**v1.6**](#v16--every-menu) | Let the agent use inventories, lists and menus inside the world |
-| [**v1.7**](#v17--larger-multiplayer) | Test four players and newer networking with confidence |
+| [**v1.5**](#v15--longer-recordings) | Keep much more of a busy game in a recording (RC1) |
+| [**v1.6**](#v16--recordings-that-survive-a-crash) | See what led up to a crash |
+| [**v1.7**](#v17--every-menu) | Let the agent use inventories, lists and menus inside the world |
+| [**v1.8**](#v18--larger-multiplayer) | Test four players and newer networking with confidence |
 | [**v2.0**](#v20--outside-the-editor) | Test a packaged development build and separate servers |
 
 ## v1.1 · Engine compatibility
@@ -62,7 +63,17 @@ In **1.4.0-rc.1**, turn a shared clip into a reviewed single-player case and run
 
 **Done when** a recorded bug becomes a test that fails before the fix, passes after it, and runs overnight with nobody at the computer.
 
-## v1.5 · Recordings that survive a crash
+## v1.5 · Longer recordings
+
+**1.5.0-rc.1** keeps more of what happened before you save.
+
+- **History is compressed,** so a busy game keeps far more of it within the same memory. In our test, [ten busy minutes fit with no row lost](../Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep).
+- **A clip is one small file.** Update the plugin, CLI and Reader together to read it.
+- **A long recording which hits a limit keeps what fit,** instead of losing everything.
+- **Tests press several inputs and mouse buttons at once,** so more recorded bugs can become tests. One such test [told the broken game from the fixed one in 60 of 60 runs](../Benchmarks.md#does-a-recorded-bug-become-a-reliable-test).
+- **A new input mapping,** such as one which comes with a picked-up item, no longer ends a test.
+
+## v1.6 · Recordings that survive a crash
 
 The last 30 seconds matter most when the game crashes, and today they are lost with it.
 
@@ -71,7 +82,7 @@ The last 30 seconds matter most when the game crashes, and today they are lost w
 
 **Done when** Unreal is killed in the middle of a recording and the clip opens up to the last good part, with the missing end clearly marked. It never claims to show the exact moment of the crash.
 
-## v1.6 · Every menu
+## v1.7 · Every menu
 
 Buttons, text fields, sliders and scrolling work in v1.0.0. These are missing, or were never tested in a real game:
 
@@ -82,7 +93,7 @@ Buttons, text fields, sliders and scrolling work in v1.0.0. These are missing, o
 
 **Done when** an agent moves an item in an inventory at three window sizes, the game confirms that the right item moved, and a cancelled drag leaves nothing held.
 
-## v1.7 · Larger multiplayer
+## v1.8 · Larger multiplayer
 
 v1.0.0 supports up to three players in one editor. A fourth player and Unreal's newer networking system, Iris, are previews.
 

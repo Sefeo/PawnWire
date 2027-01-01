@@ -42,6 +42,7 @@
 #include "EnhancedPlayerInput.h"
 #include "InputMappingContext.h"
 #include "GameFramework/WorldSettings.h"
+#include "MappingTrial.inl"
 #include "MatchFixture.inl"
 #include "Engine/PackageMapClient.h"
 #include "EngineUtils.h"
@@ -294,6 +295,53 @@ namespace
             if (Faulty && C.Name==TEXT("test.refused")) C.Meaning=FString::ChrN(257,TEXT('x'));
             FlagProbe.Add(MoveTemp(C));
         }
+    }
+    // A fact which counts the first player's jumps, and a switch which breaks jumping, for tests.inputs_draft_live.
+    PawnWire::FRegistrations JumpProbe;
+    int32 Jumps=0, JumpCount=0, JumpMax=-1;
+    FDelegateHandle JumpTick;
+    void RemoveJumpProbe()
+    {
+        FWorldDelegates::OnWorldPostActorTick.Remove(JumpTick);
+        JumpTick.Reset();
+        JumpProbe.Reset();
+    }
+    bool JumpFixture(APlayerController* PC,const FString& Change)
+    {
+        if (Change==TEXT("off")) { RemoveJumpProbe(); return true; }
+        auto* Pawn=PC ? Cast<ACharacter>(PC->GetPawn()) : nullptr;
+        if (!Pawn) return false;
+        if (Change==TEXT("break")) { JumpMax=Pawn->JumpMaxCount; Pawn->JumpMaxCount=0; return true; }
+        if (Change==TEXT("mend"))
+        {
+            if (JumpMax<0) return false;
+            Pawn->JumpMaxCount=JumpMax;
+            JumpMax=-1;
+            return true;
+        }
+        if (Change!=TEXT("count")) return false;
+        RemoveJumpProbe();
+        Jumps=JumpCount=0;
+        JumpTick=FWorldDelegates::OnWorldPostActorTick.AddLambda(
+            [Body=TWeakObjectPtr<ACharacter>(Pawn)](UWorld*,ELevelTick,float)
+        {
+            if (!Body.IsValid()) return;
+            if (Body->JumpCurrentCount>JumpCount) ++Jumps;
+            JumpCount=Body->JumpCurrentCount;
+        });
+        PawnWire::FCapability C;
+        C.Name=TEXT("test.jumps");
+        C.Kind=TEXT("fact");
+        C.Meaning=TEXT("How often the first player's character has jumped");
+        C.Fields=TEXT("jumps:number");
+        C.bRecordLocal=true;
+        C.Query=[](UWorld&,const PawnWire::FFields&){
+            auto Row=MakeShared<FJsonObject>();
+            Row->SetNumberField(TEXT("jumps"),Jumps);
+            return Row;
+        };
+        JumpProbe.Add(MoveTemp(C));
+        return true;
     }
     void RemoveHoldListener()
     {
@@ -802,8 +850,27 @@ FString PawnWireFixture(UWorld* World, const FString& Command)
         !FParse::Param(FCommandLine::Get(), TEXT("PawnWireTestHost"))) return TEXT("denied");
     auto* PC = World->GetFirstPlayerController();
     auto* View = World->GetGameViewport();
-    if (Command == TEXT("done")) {bDone = true; Round=0; PeerErrors=0; RemoveErrorKey(); ClearBenchTimers(World); ClearBenchPrivate(World); RemoveBenchKey();}
+    if (Command == TEXT("done")) {bDone = true; Round=0; PeerErrors=0; RemoveErrorKey(); ClearBenchTimers(World); ClearBenchPrivate(World); RemoveBenchKey(); RemoveJumpProbe();}
     else if (Command==TEXT("compare_mappings")) return CheckResolvedMappings(PC) ? TEXT("ok") : TEXT("failed");
+    else if (Command.StartsWith(TEXT("mapping_"))) return MappingTrial(PC,Command.Mid(8)) ? TEXT("ok") : TEXT("failed");
+    else if (Command.StartsWith(TEXT("jumps_"))) return JumpFixture(PC,Command.Mid(6)) ? TEXT("ok") : TEXT("failed");
+    else if (Command.StartsWith(TEXT("maxfps_")))
+    {
+        // Frame rate checks hold the editor to a rate, and then give back what it had.
+        static TOptional<float> Before;
+        auto* Variable=IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS"));
+        if (!Variable) return TEXT("failed");
+        if (Command!=TEXT("maxfps_off"))
+        {
+            if (!Before) Before=Variable->GetFloat();
+            Variable->Set(FCString::Atof(*Command.Mid(7)),ECVF_SetByConsole);
+        }
+        else if (Before)
+        {
+            Variable->Set(*Before,ECVF_SetByConsole);
+            Before.Reset();
+        }
+    }
     else if (Command.StartsWith(TEXT("pawn_trial_")) && !Attended && PC && PC->GetPawn() && View && View->Viewport &&
         FParse::Param(FCommandLine::Get(),TEXT("PawnWireFaultTests")) &&
         FParse::Param(FCommandLine::Get(),TEXT("PawnWireDrive")) &&
@@ -1082,6 +1149,26 @@ FString PawnWireFixture(UWorld* World, const FString& Command)
                 W->GetTimerManager().SetTimer(Timer,FTimerDelegate::CreateWeakLambda(MID,[MID,Mesh]()
                     { if (IsValid(Mesh)) Mesh->SetMaterial(0,MID); }),.12f,false);
             }
+        });
+    }
+    else if (Command==TEXT("goal_fx") && PC && PC->GetCharacter() && View && !Attended &&
+             FParse::Param(FCommandLine::Get(),TEXT("PawnWireBenchmark")) &&
+             FParse::Param(FCommandLine::Get(),TEXT("PawnWireFaultTests")) &&
+             FParse::Param(FCommandLine::Get(),TEXT("PawnWireDrive")))
+    {
+        auto* Pawn=PC->GetCharacter();
+        auto* Class=FindObject<UClass>(nullptr,TEXT("/Script/Niagara.NiagaraComponent"));
+        auto* System=LoadObject<UObject>(nullptr,TEXT("/Game/LevelPrototyping/Interactable/JumpPad/Assets/NS_JumpPad.NS_JumpPad"));
+        if (!Class || !System || !FApp::CanEverRender()) return TEXT("no_rendered_effect");
+        if (FindObject<UFXSystemComponent>(Pawn,TEXT("FirstGoalFX"))) return TEXT("already_bound");
+        auto* FX=NewObject<UFXSystemComponent>(Pawn,Class,TEXT("FirstGoalFX"),RF_Transient);
+        FX->SetAutoActivate(false);
+        FX->SetupAttachment(Pawn->GetMesh());
+        struct { UObject* Asset; bool Reset; } Params{System,true};
+        FX->ProcessEvent(FX->FindFunctionChecked(TEXT("SetAsset")),&Params);
+        FX->RegisterComponent();
+        View->OnInputKey().AddWeakLambda(FX,[FX](const FInputKeyEventArgs& Args){
+            if (Args.Event==IE_Pressed && Args.Key==EKeys::J) FX->Activate(true);
         });
     }
     else if (Command==TEXT("art_cast") && PC && PC->GetCharacter() && View &&

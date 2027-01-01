@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import sys
 
-from cli.clips import load
+from cli.clips import load, read_block
 from tests.rendered_cost import distribution
 
 
@@ -50,7 +50,7 @@ def evidence(folder, mode, minutes):
         views = defaultdict(list)
         ticks = defaultdict(list)
         for block in meta["blocks"]:
-            for row in load(directory / block["file"], block["crc"])["rows"]:
+            for row in read_block(directory, block)["rows"]:
                 if block["track"] == "peers":
                     views[row["source"], row["action"]].append(row["t"])
                 if block["track"] == "adapters" and row["event"] == "snapshot":

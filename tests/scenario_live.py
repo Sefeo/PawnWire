@@ -11,11 +11,11 @@ from tests.live import session, begin, held, released, check
 from tests.pie import fixture, wait_for_world
 
 
-def error_case(call, folder, label, steps, allow=None):
-    """A correct action with a check that passes, beside whatever the steps log."""
+def error_case(call, folder, label, steps, allow=None, off=0):
+    """A correct action with one check, beside whatever the steps log. off makes the check expect a wrong value."""
     before = call("adapter", name="test.hold", mode="read", args={})["fields"]
     doc = dict(version=1, steps=[*steps, "bind probe test.hold"],
-               checks=[["probe.generation", "==", before["generation"]]])
+               checks=[["probe.generation", "==", before["generation"] + off]])
     if allow is not None:
         doc["allow_errors"] = allow
     path = folder/(label+".pw.json")
@@ -25,7 +25,7 @@ def error_case(call, folder, label, steps, allow=None):
     found = result.get("diagnostics", {})
     print(label, result["verdict"], result.get("verdict_reason"),
           [(e["category"], e["message"][:48], e["count"]) for e in found.get("errors", [])][:3])
-    assert result["checks"][0]["verdict"] == "PASS" and result["cleanup"], result
+    assert result["checks"][0]["verdict"] == ("FAIL" if off else "PASS") and result["cleanup"], result
     return result, found
 
 
@@ -49,6 +49,12 @@ def error_rows(call, folder, warm):
                                [logs("error_table"), logs("error_other")], table)
     assert result["verdict_reason"] == "unscoped_error", result
     assert sorted(e.get("allowed", False) for e in found["errors"]) == [False, True], found
+
+    # An unlisted error must not turn a gameplay failure into an inconclusive run.
+    result, found = error_case(call, folder, "failed_beside_error",
+                               [logs("error_table"), logs("error_other")], table, off=1)
+    assert (result["verdict"], result["verdict_reason"]) == ("FAIL", "assertion_failed"), result
+    assert found["unscoped_error"] and [e["matches"] for e in found["allowed"]] == [1], found
 
     # An entry that matches nothing is reported with zero and excuses nothing.
     result, found = error_case(call, folder, "other_category", [logs("error_table")],
@@ -145,7 +151,7 @@ def live_faults(call, folder):
         return call("adapter",name="test.hold",mode="read",args={})["fields"]
 
     for fault,expected in (("script_trace","PASS"),("script_error","FAIL"),("ensure_fault","INCONCLUSIVE"),
-                           ("replace","INCONCLUSIVE"),("remap","INCONCLUSIVE")):
+                           ("replace","INCONCLUSIVE"),("remap","PASS")):
         before=evidence()
         steps=["setup call test."+fault,"bind probe test.hold"]
         if fault in ("replace","remap"):
@@ -166,11 +172,12 @@ def live_faults(call, folder):
         elif fault=="ensure_fault":
             assert result["diagnostics"]["ensure"] and result["verdict_reason"]=="unscoped_error"
         else:
-            assert result["status"]==("adapter_changed" if fault=="replace" else "target_changed")
+            # A new adapter ends the run. New mappings do not, so both presses arrive.
+            assert result["status"]==("adapter_changed" if fault=="replace" else "completed"), result
             time.sleep(.15)
             after=evidence()
             assert not after["down"],after
-            assert after["changed"] and after["presses"]==after["releases"]==1,after
+            assert after["changed"] and after["presses"]==after["releases"]==(1 if fault=="replace" else 2),after
             assert after["generation"]==before["generation"]+int(fault=="replace")
 
     error_rows(call, folder, warm)

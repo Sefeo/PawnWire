@@ -4,9 +4,11 @@ param(
     [Parameter(Mandatory)][string]$HostRoot,
     [string]$ProjectName = "WireTest",
     [switch]$Multiplayer,
+    [ValidateRange(1,600)][int]$WindowSeconds,
     [switch]$Ticks      # instead of the usual run: only approved reports reach a recording of every tick
 )
 $ErrorActionPreference = 'Stop'
+if ($WindowSeconds -and ($Ticks -or $Multiplayer)) {throw "Run the Custom window trial separately."}
 if ($Ticks -and $Multiplayer) { throw 'Use -Ticks and -Multiplayer in separate runs.' }
 $project = (Resolve-Path -LiteralPath "$HostRoot/$ProjectName.uproject").Path
 $store=New-Item -ItemType Directory -Path "$HostRoot/RecorderStore-$([guid]::NewGuid())"
@@ -14,12 +16,21 @@ $log = Join-Path $HostRoot "RecorderSmoke-$([guid]::NewGuid().ToString('N')).log
 $arguments = @(
     ('"' + $project + '"')
     if (!$Multiplayer) { '-game' }
-    if ($ProjectName -eq 'WireTest') { '-DisablePlugins=AIAssistant,ModelContextProtocol,AllToolsets' }
+    if ($ProjectName -eq 'WireTest') {
+        '-DisablePlugins=AIAssistant,ModelContextProtocol,AllToolsets'
+        # Full hosts enable CommonUI on the stock ThirdPerson template.
+        if ((Get-Content -LiteralPath $project -Raw | ConvertFrom-Json).Plugins |
+            Where-Object { $_.Name -eq 'CommonUI' -and $_.Enabled }) {
+            '-ini:Engine:[/Script/Engine.Engine]:GameViewportClientClassName=/Script/CommonUI.CommonGameViewportClient'
+        }
+    }
     '-nullrhi -unattended -nosound -nosplash -NoLiveCoding -NoSourceControl -NoP4'
     '-PawnWireMode=Recorder -PawnWire -PawnWireDrive -PawnWireSetup -PawnWireScreenshots'
     if ($Ticks) { '-PawnWireHistory=Full -PawnWireTestHost -PawnWireSnapshotSmoke -PawnWireTickSmoke' }
     else { '-PawnWireHistory=Lite -PawnWireTestHost -PawnWireRecorderSmoke' }
+    if ($WindowSeconds) { "-PawnWireWindowTrial=$WindowSeconds" }
     if ($Multiplayer) {
+        '-PawnWirePackTrial'
         '-ExecCmds="t.MaxFPS 60,Automation RunTests PawnWire.TestHost.RecorderPeers"'
         '-TestExit="Automation Test Queue Empty"'
     } else { '-ExecCmds="t.MaxFPS 60"' }
@@ -48,7 +59,7 @@ $seen=$false
 try {
     while (!$editor.WaitForExit(300)) {
         $editor.Refresh()
-        if ((Get-Date)-$editor.StartTime -gt [timespan]::FromSeconds(200)) {throw "Test host timeout, inspect $log"}
+        if ((Get-Date)-$editor.StartTime -gt [timespan]::FromSeconds(200+$WindowSeconds)) {throw "Test host timeout, inspect $log"}
         if (Test-Path "$store/PawnWire/Sessions/$($editor.Id).json") {throw 'Unexpected ticket'}
         $modules=$editor.Modules.ModuleName
         if ($modules -contains 'UnrealEditor-PawnWireBridge.dll') {throw 'Unexpected Bridge DLL'}
@@ -64,8 +75,27 @@ try {
 if (!$seen) {throw 'Recorder did not load'}
 if ($editor.ExitCode) { throw "Editor exited with code $($editor.ExitCode)" }
 if (Select-String -LiteralPath $log -Pattern 'PawnWire: local session ready' -Quiet) { throw 'Unexpected live session' }
+if ($WindowSeconds) {
+    $saved=Select-String -LiteralPath $log -Pattern 'PW_WINDOW_SAVE ([0-9a-f]{16}) Saved .* peak=(\d+) queued=0'
+    if (!$saved -or [long]$saved.Matches[0].Groups[2].Value -gt 64MB) {throw "Window trial failed, inspect $log"}
+    Write-Output $saved.Line
+    Push-Location "$PSScriptRoot/.."
+    try {
+        py -3 -m tests.smoke --store $store.FullName --window $WindowSeconds $saved.Matches[0].Groups[1].Value
+        if ($LASTEXITCODE) {throw "Window verification failed"}
+    } finally { Pop-Location }
+    return
+}
 if ($Multiplayer) {
+    if (!(Select-String -LiteralPath $log -SimpleMatch 'Result={Success} Name={RecorderPeers}' -Quiet)) {
+        throw "RecorderPeers automation failed, inspect $log"
+    }
     if (!(Select-String -LiteralPath $log -SimpleMatch 'PW_PEER_PRIVATE PASS' -Quiet)) {throw "Private input checks failed, inspect $log"}
+    $pack=Select-String -LiteralPath $log -SimpleMatch 'PW_PACK_TRIAL PASS'
+    if (!$pack -or (Select-String -LiteralPath $log -SimpleMatch 'PW_PACK_TRIAL FAIL' -Quiet)) {
+        throw "Packed history trial failed, inspect $log"
+    }
+    Write-Output $pack.Line
     $match=Select-String -LiteralPath $log -Pattern 'PW_PEER_F9 ([0-9a-f]{16})'
     $manual=Select-String -LiteralPath $log -Pattern 'PW_PEER_MANUAL ([0-9a-f]{16})'
 } elseif ($Ticks) {
@@ -85,7 +115,14 @@ if (!$match) { throw "No receipt. Inspect $log" }
 Push-Location "$PSScriptRoot/.."
 try {
     $ids=@($match.Matches[0].Groups[1].Value,$manual.Matches[0].Groups[1].Value)
-    if ($Multiplayer) { $ids+='--multiplayer' }
+    if ($Multiplayer) {
+        $keys=Select-String -LiteralPath $log -Pattern 'PW_PEER_KEYS ([0-9a-f]{16}) ([0-9a-f]{16})'
+        if (!$keys) {throw "Missing peer key recordings, inspect $log"}
+        if (!(Select-String -LiteralPath $log -SimpleMatch 'PW_FIRST_FX PASS' -Quiet)) {
+            throw "First input effect failed, inspect $log"
+        }
+        $ids+=@('--multiplayer',$keys.Matches[0].Groups[1].Value,$keys.Matches[0].Groups[2].Value)
+    }
     if ($Ticks) { $ids=@('--ticks')+$ids }
     py -3 -m tests.smoke --store $store.FullName @ids
     if ($LASTEXITCODE) { throw "Recorder validation failed" }

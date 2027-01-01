@@ -36,7 +36,9 @@ def child(argv, env, cwd):
     process = None
     try:
         limits = Extended()
-        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # Keep ordinary descendants in the job. Shared helpers can explicitly
+        # request CREATE_BREAKAWAY_FROM_JOB so another editor can keep using them.
+        limits.basic.flags = 0x2000 | 0x800  # KILL_ON_JOB_CLOSE | BREAKAWAY_OK
         if not configure(job, 9, c.byref(limits), c.sizeof(limits)):
             raise c.WinError(c.get_last_error())
         start = subprocess.STARTUPINFO()
