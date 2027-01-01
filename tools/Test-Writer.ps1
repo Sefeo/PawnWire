@@ -1,6 +1,7 @@
 # Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 param([Parameter(Mandatory)][string]$EngineRoot,[Parameter(Mandatory)][string]$HostRoot,[switch]$PressureOnly)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 $project=(Resolve-Path "$HostRoot/WireTest.uproject").Path
 $profile=Get-Content -Raw "$HostRoot/Plugins/PawnWire/profile.json" | ConvertFrom-Json
 if(!$profile.testHost -or $profile.profile -notin 'Recorder','Both'){throw 'Requires a disposable Recorder or Both test build'}
@@ -21,11 +22,13 @@ try {
             if($phase -eq 'manifest'){'-PawnWireFailManifest'}
             '-ExecCmds="t.MaxFPS 60"'
             ('-abslog="'+$log+'"')
+            $ReportBlock
         )
         # The child inherits this. Start-Process -Environment would need PowerShell 7.
         $oldStore=$env:LOCALAPPDATA
         $env:LOCALAPPDATA=$store.FullName
         try { $process=Start-Process -WindowStyle Hidden -PassThru "$EngineRoot/Engine/Binaries/Win64/UnrealEditor.exe" -ArgumentList $argsList } finally { $env:LOCALAPPDATA=$oldStore }
+        Wait-ReportBlock $process
         if(!$process.WaitForExit(180000) -or $process.ExitCode){throw "Editor failed, inspect $log"}
         if($phase -eq 'pressure'){
             $hit=Select-String -LiteralPath $log -Pattern 'PW_PRESSURE PASS ticks=\d+ peak=\d+ queued=0'

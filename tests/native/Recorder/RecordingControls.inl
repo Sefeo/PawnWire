@@ -256,6 +256,11 @@ struct FRecorderTrial
         Clip->Network->SetObjectField(TEXT("@s"),Server);
         Clip->Network->SetObjectField(TEXT("@c1"),Client);
         int64 Seq=0;
+        // A save knows its press and marker before its first block is written.
+        Clip->Press=Clip->Mark=1000+Blocks*2;
+        for (int N=0; N<Blocks; ++N) FixedBlock(N,1000+N*2,Seq);
+        Clip->MarkerSeq=Seq+1;
+        Seq=0;
         const double Began=FPlatformTime::Seconds();
         double Built=0;
         int64 Rows=0;
@@ -268,8 +273,6 @@ struct FRecorderTrial
                 auto& E=B->Rows.AddDefaulted_GetRef();
                 E.Time=E.Last=B->End; E.Sim=12+N*2+2; E.Seq=++Seq;
                 E.Track=TEXT("markers"); E.Kind=TEXT("save"); E.Source=TEXT("recorder");
-                Clip->Press=Clip->Mark=B->End;
-                Clip->MarkerSeq=E.Seq;
             }
             Rows+=B->Rows.Num();
             B->Charge.Pool=W.Budget;
@@ -410,6 +413,75 @@ struct FRecorderTrial
         Remove(*R,Ids);
         R->Clear();
         Test.TestEqual(TEXT("credit returned after overlapping saves"),R->TrialUsed(),int64(FCaptureBudget::Headroom));
+    }
+
+    // How long the writer stays busy when saves of a full window are pressed together beside a recording. A
+    // recording counts among the four pending clips, so three saves are the most which can join it.
+    static double Backlog(FAutomationTestBase& Test,bool Protect)
+    {
+        auto R=Filled(600,FPlatformTime::Seconds());
+        R->bTail=false;
+        R->Manual=R->NewClip(R->Current->Start);
+        R->Manual->Mode=TEXT("Manual");
+        R->Manual->Detail=TEXT("Full");
+        const int32 Blocks=R->History.Num();
+        R->ProtectHistory=Protect;
+        R->Writer.TrialHold();
+        TArray<FString> Ids{R->Manual->Id};
+        for (int32 I=0; I<4; ++I)
+        {
+            const int32 Before=R->Pending;
+            R->Save();
+            if (R->Pending>Before) Ids.Add(R->LastId);
+        }
+        // The recording writes a block of its own while the saves wait.
+        Dense(*R,R->Current->Start+.001);
+        R->Seal(R->Current->Start+2);
+        const double From=FPlatformTime::Seconds();
+        R->Writer.TrialRelease();
+        R->Writer.Shutdown();
+        const double Busy=FPlatformTime::Seconds()-From;
+        Test.TestTrue(TEXT("backlog history admission"),Protect ? R->Ring && R->Ring->Table.Count>0 : !R->Ring && !R->Writer.HistoryJobs);
+        R->ProtectHistory=false;
+        R->ResetProtection();
+        R->Close(FPlatformTime::Seconds());
+        Receive(*R);
+        Test.TestEqual(TEXT("backlog receipts"),R->Library.Num(),Ids.Num());
+        Test.TestEqual(TEXT("backlog loses no row"),R->Drops,int64(0));
+        for (int32 I=1; I<Ids.Num(); ++I)
+        {
+            const FData M=Manifest(Ids[I]);
+            Test.TestTrue(TEXT("backlog save reports no loss"),M && M->GetIntegerField(TEXT("drops"))==0);
+        }
+        UE_LOG(LogTemp,Display,TEXT("PW_BACKLOG saves=%d blocks=%d seconds=%.3f history=%d jobs=%d"),Ids.Num()-1,Blocks,Busy,int32(Protect),R->Writer.HistoryJobs);
+        Remove(*R,Ids);
+        R->Clear();
+        return Busy;
+    }
+
+    // Does the copy on disk make a busy writer slower? The order alternates, so that it cannot pass for the copy.
+    static void BacklogPairs(FAutomationTestBase& Test)
+    {
+        constexpr int32 Pairs=6;
+        constexpr double Student=2.571;     // 95%, five degrees of freedom.
+        double Logs[Pairs]={}, Mean=0, Square=0;
+        for (int32 I=0; I<Pairs; ++I)
+        {
+            double Seconds[2]={};
+            for (int32 Side=0; Side<2; ++Side)
+            {
+                const bool Protect=(Side==0)==(I%2==1);
+                Seconds[int32(Protect)]=Backlog(Test,Protect);
+            }
+            Logs[I]=FMath::Loge(Seconds[1]/Seconds[0]);
+            Mean+=Logs[I]/Pairs;
+            UE_LOG(LogTemp,Display,TEXT("PW_BACKLOG pair=%d without=%.3f with=%.3f"),I,Seconds[0],Seconds[1]);
+        }
+        for (double Value:Logs) Square+=FMath::Square(Value-Mean);
+        const double Half=Student*FMath::Sqrt(Square/(Pairs-1)/Pairs);
+        UE_LOG(LogTemp,Display,TEXT("PW_BACKLOG pairs=%d ratio=%.4f low=%.4f high=%.4f"),Pairs,
+            FMath::Exp(Mean),FMath::Exp(Mean-Half),FMath::Exp(Mean+Half));
+        Test.TestTrue(TEXT("the copy adds less than a tenth to a backlog"),FMath::Exp(Mean+Half)<1.10);
     }
 
     // A writer which does not move: raw blocks pile up, history gives way and says why.
@@ -734,7 +806,7 @@ struct FRecorderTrial
         Check(TEXT("no capture budget"),TEXT("memory"),6,Nothing,[](FRecorder& R){ R.Writer.FailCapacity(R.Manual); });
         Check(TEXT("write fails inside a record"),TEXT("write_failed"),4,[](FRecorder& R){ R.Writer.TrialWriteFault(1,4); },Nothing);
 
-        // A failure before the first record, or in the rename, is a failed save which leaves nothing.
+        // Only a failed rename has committed work to keep privately.
         for (int Kind:{2,3})
         {
             const FString Case=Kind==2 ? TEXT("no first record") : TEXT("failed rename");
@@ -743,7 +815,13 @@ struct FRecorderTrial
             Test.TestEqual(Case+TEXT(": no clip"),R->Library.Num(),0);
             Test.TestTrue(Case+TEXT(": reason"),R->Alerts.ContainsByPredicate([&](const FString& Alert){
                 return Alert.Contains(Id) && Alert.Contains(TEXT("block_write_failed")); }));
-            Test.TestFalse(Case+TEXT(": no folder"),IFileManager::Get().DirectoryExists(*(FClipWriter::Directory()/Id)));
+            const FString Folder=FClipWriter::Directory()/Id;
+            if (Kind==2) Test.TestFalse(Case+TEXT(": no folder"),IFileManager::Get().DirectoryExists(*Folder));
+            else
+            {
+                Test.TestTrue(Case+TEXT(": private checkpoint"),IFileManager::Get().FileSize(*(Folder/TEXT("journal.bin")))>0 &&
+                    IFileManager::Get().FileSize(*(Folder/TEXT("blocks.bin.part")))>0 && !Manifest(Id));
+            }
             R->Clear();
             Test.TestEqual(Case+TEXT(": all credit returned"),R->TrialUsed(),int64(FCaptureBudget::Headroom));
         }
@@ -799,7 +877,8 @@ struct FRecorderTrial
             {
                 Test.TestFalse(Case+TEXT(" no folder"),IFileManager::Get().DirectoryExists(*(FClipWriter::Directory()/Rolling)));
                 Test.TestTrue(Case+TEXT(" refusal"),R->Alerts.ContainsByPredicate([&](const FString& Alert){
-                    return Alert.Contains(Rolling) && Alert.Contains(Free==1000 ? TEXT("block_write_failed") : TEXT("manifest_write_failed")); }));
+                    // Concurrent admission refuses growth before the manifest write.
+                    return Alert.Contains(Rolling) && Alert.Contains(TEXT("disk_full")); }));
             }
             Remove(*R,{Recording,Rolling});
             R->Clear();
@@ -1087,17 +1166,957 @@ struct FRecorderTrial
 #endif
     }
 
+    // A manual recording with two checkpoints, still open.
+    static TUniquePtr<FRecorder> Open()
+    {
+        auto R=MakeUnique<FRecorder>();
+        R->SetMode(EHistory::Full);
+        const double Start=FPlatformTime::Seconds()-10;
+        R->Seal(Start);
+        R->Manual=R->NewClip(Start);
+        R->Manual->Mode=TEXT("Manual");
+        R->Manual->Detail=TEXT("Full");
+        for (int32 N=0; N<2; ++N)
+        {
+            for (int32 I=0; I<10; ++I)
+            {
+                auto E=R->Make(TEXT("motion"),TEXT("sample"),TEXT("tick_end"));
+                E.Time=Start+N*2+.1+I*.05;
+                R->Add(MoveTemp(E));
+            }
+            R->Seal(Start+N*2+2);
+        }
+        R->Writer.Shutdown();
+        return R;
+    }
+
+    // What closing the editor does to saves which are still being written. tests/exit_trial.py does it for real.
+    static void ExitStops(FAutomationTestBase& Test)
+    {
+        auto Folder=[](const FString& Id){ return FClipWriter::Directory()/Id; };
+        auto Private=[&](const FString& Id){
+            return !Manifest(Id) && IFileManager::Get().FileSize(*(Folder(Id)/TEXT("journal.bin")))>0; };
+        // No stop grants anything.
+        auto Delete=[&](const TArray<FString>& Ids){
+            for (const auto& Id:Ids)
+            {
+                Test.TestFalse(TEXT("closing grants nothing"),FPaths::FileExists(Folder(Id)/TEXT("shared.json")));
+                IFileManager::Get().DeleteDirectory(*Folder(Id),false,true);
+            }
+        };
+        // The stop reads every receipt. One for each save leaves none pending, and a second one would go below that.
+        auto Saved=[&](FRecorder& R,const FString& Case,const TArray<FString>& Ids){
+            Test.TestEqual(Case+TEXT(": none pending"),R.Pending,0);
+            for (const auto& Id:Ids)
+                Test.TestTrue(Case+TEXT(": published"),Manifest(Id).IsValid() &&
+                    R.Library.ContainsByPredicate([&](const FReceipt& Item){return Item.Id==Id;}));
+        };
+        auto Reported=[](const FRecorder& R,const FString& Id,const TCHAR* Error){
+            int32 Count=0;
+            for (const auto& Alert:R.Alerts) Count+=Alert.Contains(Id) && Alert.Contains(Error);
+            return Count;
+        };
+        auto Save=[](FRecorder& R,bool Tail,int32 Fault){
+            R.Writer.TrialWriteFault(Fault);
+            R.bTail=Tail;
+            R.Save();
+            return R.LastId;
+        };
+        {
+            const FString Case=TEXT("clean close");
+            auto R=Open();
+            const FString Recording=R->Manual->Id, Rolling=Save(*R,false,0), Tail=Save(*R,true,0);
+            R->Shutdown();
+            R->Shutdown();    // A second stop adds nothing.
+            Saved(*R,Case,{Recording,Rolling,Tail});
+            Test.TestTrue(Case+TEXT(": no alert"),R->Alerts.IsEmpty());
+            Delete({Recording,Rolling,Tail});
+        }
+        {
+            const FString Case=TEXT("close during a retry");
+            auto R=Open();
+            const FString Recording=R->Manual->Id, Rolling=Save(*R,false,18);
+            R->Writer.TrialWriteFault(18);    // The recording's own publication, which first fails during the close.
+            const double Before=FPlatformTime::Seconds();
+            R->Shutdown();
+            const double Took=FPlatformTime::Seconds()-Before;
+            Test.TestTrue(Case+TEXT(": waited for the retries"),Took>1 && Took<4);
+            Saved(*R,Case,{Recording,Rolling});
+            UE_LOG(LogTemp,Display,TEXT("PW_CLOSE retry seconds=%.3f"),Took);
+            Delete({Recording,Rolling});
+        }
+        {
+            const FString Case=TEXT("close with a blocked save which is free again");
+            auto R=Open();
+            const FString Recording=R->Manual->Id, Rolling=Save(*R,false,9);
+            R->Writer.TrialTick(FPlatformTime::Seconds()+4);    // Past its deadline, so it is shown as blocked.
+            Test.TestTrue(Case+TEXT(": was offered a retry"),R->Writer.CanRetry());
+            R->Shutdown();
+            Saved(*R,Case,{Recording,Rolling});
+            Delete({Recording,Rolling});
+        }
+        {
+            const FString Case=TEXT("close while two saves stay blocked");
+            auto R=Open();
+            const FString Recording=R->Manual->Id, Rolling=Save(*R,false,20);
+            R->Writer.TrialWriteFault(20);
+            // One warning each, naming the clip, although the stop runs twice.
+            for (const auto& Warning:{
+                    FString::Printf(TEXT("clip %s was not published before the editor closed (publication_blocked). Its private checkpoints were kept."),*Recording),
+                    FString::Printf(TEXT("clip %s was not published before the editor closed (publication_blocked). Its private checkpoints were kept."),*Rolling)})
+                Test.AddExpectedMessagePlain(Warning,ELogVerbosity::Warning,EAutomationExpectedMessageFlags::Contains,1);
+            const double Before=FPlatformTime::Seconds();
+            R->Shutdown();
+            const double Took=FPlatformTime::Seconds()-Before;
+            R->Shutdown();
+            Test.TestTrue(Case+TEXT(": one budget for both"),Took>2 && Took<4);
+            Test.TestEqual(Case+TEXT(": none pending"),R->Pending,0);
+            Test.TestTrue(Case+TEXT(": no receipt for a success"),R->Library.IsEmpty());
+            Test.TestEqual(Case+TEXT(": recording reported"),Reported(*R,Recording,TEXT("publication_blocked")),1);
+            Test.TestTrue(Case+TEXT(": recording kept"),Private(Recording));
+            // Every block of the save was written and checkpointed, so it keeps its files.
+            Test.TestEqual(Case+TEXT(": rolling save reported"),Reported(*R,Rolling,TEXT("publication_blocked")),1);
+            Test.TestTrue(Case+TEXT(": rolling save kept"),Private(Rolling));
+            UE_LOG(LogTemp,Display,TEXT("PW_CLOSE blocked seconds=%.3f"),Took);
+            Delete({Recording,Rolling});
+        }
+        {
+            const FString Case=TEXT("late stop");
+            auto R=Open();
+            const FString Recording=R->Manual->Id, Rolling=Save(*R,false,9), Tail=Save(*R,true,0);
+            for (const auto& Id:{Recording,Tail})
+                Test.AddExpectedMessagePlain(FString::Printf(TEXT("clip %s was still recording when the editor closed"),*Id),
+                    ELogVerbosity::Warning,EAutomationExpectedMessageFlags::Contains,1);
+            R->StopCapture(false);
+            R->StopCapture(false);
+            Saved(*R,Case,{Rolling});
+            Test.TestEqual(Case+TEXT(": only the queued save completes"),R->Library.Num(),1);
+            Test.TestTrue(Case+TEXT(": recording kept"),!R->Manual && R->Saving.IsEmpty() && Private(Recording));
+            Test.TestTrue(Case+TEXT(": unfinished save kept"),Private(Tail));
+            Delete({Recording,Rolling,Tail});
+        }
+    }
+
+    static void HistoryDisk(FAutomationTestBase& Test)
+    {
+        using namespace Recovery;
+        using Storage::Result;
+        const auto Base=FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA"));
+        if (!Test.TestTrue(TEXT("isolated history store"),FPaths::GetCleanFilename(Base).StartsWith(TEXT("PWPanelCheck-")))) return;
+        auto Root=[&](const FString& Case){return Base/TEXT("Reopen")/Case/TEXT("PawnWire/Clips");};
+        auto R=MakeUnique<FRecorder>();
+        const auto Baseline=R->TrialUsed();
+        R->SetMode(EHistory::Lite);
+        R->SetSeconds(600);
+        R->bKeys=true;
+        R->Begin=1000;
+        R->Seal(1000);
+        int64 Seq=0;
+        auto Row=[&](const TCHAR* Track,const TCHAR* Kind,double At)->FObservation&{
+            auto& E=R->Current->Rows.AddDefaulted_GetRef();
+            E.Time=E.Last=At;
+            E.Track=Track;
+            E.Kind=Kind;
+            E.Source=TEXT("trial");
+            E.Tick=E.Seq=++Seq;
+            return E;
+        };
+        auto Start=[&](const FString& Case,double At){
+            R->ProtectHistory=true;
+            R->Ring=MakeShared<Recent::FRing>();
+            auto& C=R->Ring->Identity;
+            C=R->SnapshotClip(At);
+            C->Root=Root(Case)/C->Id;
+        };
+        auto Seal=[&](double At){ R->Seal(At); Drain(*R); };
+        // At rest the ring holds no room beyond its files, and any other scan counts exactly those.
+        auto Exact=[&](const TCHAR* When){
+            auto& Live=*R->Ring;
+            int64 Files=Storage::JournalSize(*Live.Owner);
+            const int64 Journal=Files;
+            for (int32 I=0; I<Live.Table.Count; ++I) Files+=Live.Table.Items[I].Length;
+            Storage::Guard Lock(Live.Owner->Root);
+            Storage::Totals Sum;
+            const bool Read=Lock.Locked && Storage::Scan(Live.Owner->Root,Live.Owner->Root+L"\\nobody",Sum)==Result::Ok;
+            UE_LOG(LogTemp,Display,TEXT("PW_CHARGE %s files=%lld counted=%lld held=%lld ceiling=%lld"),When,Files,
+                Sum.Safety,Sum.Held,Live.Owner->Header.Reservation.Ceiling);
+            Test.TestTrue(FString(When)+TEXT(": only its files are counted"),Read && Sum.Safety==Files && !Sum.Held &&
+                Live.Owner->Header.Reservation.Ceiling==Journal && Live.Owned.Num()==Live.Table.Count);
+        };
+        Row(TEXT("markers"),TEXT("bookmark"),1000);
+        Seal(1000);
+        Test.TestTrue(TEXT("off has no generation or job"),!R->Ring && R->Writer.HistoryJobs==0);
+        R->ProtectHistory=true;
+        for (int32 Short=1; Short<Recent::MinSeconds; ++Short)
+        {
+            R->SetSeconds(Short);
+            Row(TEXT("markers"),TEXT("bookmark"),1000);
+            Seal(1000);
+            Test.TestTrue(TEXT("windows below three seconds unsupported"),!R->Ring && R->Writer.HistoryJobs==0 &&
+                R->Summary().Contains(TEXT("at least 3 s")));
+        }
+        R->SetSeconds(600);
+        Start(TEXT("disk"),1000);
+        for (int32 I=0; I<18; ++I)
+        {
+            const double T=1000+2*I;
+            R->Current->Possession=I<10 ? 1 : 2;
+            R->Current->NoBody=false;
+            if (I==3)
+            {
+                R->Current->Keys.Add(TEXT("W"));
+                R->Current->Held.Add(TEXT("Move"),FVector::ForwardVector);
+                Row(TEXT("keys"),TEXT("reset"),T+.1).Source=TEXT("focus");
+                auto& W=Row(TEXT("diagnostics"),TEXT("warning"),T-.1);
+                W.Count=2;
+                W.Last=T+.1;
+                Row(TEXT("diagnostics"),TEXT("error"),T-.2);
+                R->Current->ActionsConflict.Observe(TEXT("Duplicate"),T+.2);
+            }
+            if (I==3 || I==4)
+            {
+                Row(TEXT("actors"),TEXT("travel"),T+.2).Last=1005;
+                Row(TEXT("actors"),TEXT("sample"),T+.3);
+            }
+            Row(TEXT("peers"),TEXT("sample"),T+.4).PeerWorld=TEXT("w1");
+            Row(TEXT("peers"),TEXT("sample"),T+.5).PeerWorld=TEXT("w2");
+            Row(TEXT("state"),TEXT("manual_only"),T+.6).View=ECaptureView::Manual;
+            for (int32 K=0; K<10; ++K) Row(TEXT("markers"),TEXT("bookmark"),T+.7+K*.1);
+            Seal(T+2);
+        }
+        auto Ring=R->Ring;
+        if (!Test.TestTrue(TEXT("15 verified whole seals after wrap"),!Ring->Failed && Ring->Table.Count==15 &&
+            Ring->Through==36000000 && Ring->Span==30000000 && Ring->Owned.Num()==15)) return;
+        Exact(TEXT("wrapped"));
+        Test.TestTrue(TEXT("safety leaves pending and id alone"),!R->Pending && R->LastId.IsEmpty());
+        auto Twin=R->SnapshotClip(1006);
+        Twin->Root=Root(TEXT("twin"))/Twin->Id;
+        Twin->Press=1036;
+        Twin->bAfterPlay=true;
+        Twin->RequestedSeconds=30;
+        if (!Test.TestTrue(TEXT("rolling twin queued"),R->Writer.WriteHistory(Twin,R->History,1036))) return;
+        R->Writer.Finish(Twin,1036,0,0,0);
+        Drain(*R);
+        FReceipt Receipt;
+        if (!Test.TestTrue(TEXT("rolling twin saved"),R->Writer.Receive(Receipt) && Receipt.Error.IsEmpty())) return;
+        const auto Id=Ring->Identity->Id;
+        const auto Generation=Ring->Generation;
+        TArray<uint8> Original;
+        {
+            const auto& Entry=Ring->Table.Items[14];
+            const auto Name=Recent::FDisk::Leaf(Generation,Entry.Slot);
+            FStage File;
+            Journal::FSegment Segment;
+            if (!Test.TestTrue(TEXT("read original last segment"),
+                File.Acquire(Ring->Identity->Root/Name,Ring->Owned.Find(Name))==Result::Ok &&
+                Ring->Read(File,Entry,Segment)==Result::Ok)) return;
+            Original=MoveTemp(Segment.Records);
+        }
+        Ring->Identity->JournalLease->Release();
+        R->Ring.Reset();
+        std::atomic<bool> Cancel{false};
+        auto Attempt=[&](FRequest& Q,EAction Action,const TCHAR* Stop,Result Expected){
+            Q.Action=Action;
+            Q.Stop=Stop;
+            FOutcome O;
+            O.Status=Snapshot(Q);
+            if (O.Status==Result::Ok) O=Recovery::Apply(Q,Cancel);
+            UE_LOG(LogTemp,Display,TEXT("PW_HISTORY %s action=%d stop=%s status=%d state=%d through=%lld"),
+                *Q.Root,int32(Action),Stop,int32(O.Status),int32(O.State),O.Through);
+            Test.TestTrue(TEXT("history operation status"),O.Status==Expected);
+            return O;
+        };
+        TArray<uint8> Whole;    // What an undamaged copy gives when nothing interrupts it.
+        for (const FString Case:{TEXT("quota"),TEXT("discard"),TEXT("newest"),TEXT("middle"),TEXT("torn"),TEXT("spare"),
+            TEXT("chosen"),TEXT("chosen_damaged"),TEXT("chosen_missing"),TEXT("chosen_version"),TEXT("staged_damaged"),TEXT("disk")})
+        {
+            FRequest Q;
+            Q.Id=Id;
+            Q.History=true;
+            Q.Generation=Generation;
+            Q.Project=Journal::ProjectIdentity();
+            Q.Root=Root(Case);
+            const auto Dir=Q.Root/Id;
+            if (Case!=TEXT("disk") && !Test.TestTrue(TEXT("copy interrupted history"),
+                FPlatformFileManager::Get().GetPlatformFile().CopyDirectoryTree(*Dir,*Ring->Identity->Root,true))) return;
+            const auto Slot=[&](int32 I){return Dir/Recent::FDisk::Leaf(Generation,Ring->Table.Items[I].Slot);};
+            if (Case==TEXT("torn") || Case==TEXT("newest") || Case==TEXT("middle"))
+            {
+                const auto Name=Case==TEXT("torn") ? Dir/TEXT("journal.bin") : Slot(Case==TEXT("middle") ? 7 : 14);
+                TArray<uint8> Bytes;
+                if (!Test.TestTrue(TEXT("read fault input"),FFileHelper::LoadFileToArray(Bytes,*Name) && Bytes.Num()>Ring->Opening.Num()/100)) return;
+                Bytes[Case==TEXT("torn") ? Ring->Opening.Num() : Bytes.Num()-1]^=1;
+                Test.TestTrue(TEXT("damage fixture"),FFileHelper::SaveArrayToFile(Bytes,*Name));
+            }
+            if (Case==TEXT("spare"))
+                Test.TestTrue(TEXT("extra uncommitted spare"),IFileManager::Get().Copy(*(Dir/Recent::FDisk::Leaf(Generation,32)),*Slot(0))==COPY_OK);
+            if (Case.StartsWith(TEXT("chosen")) || Case==TEXT("staged_damaged"))
+            {
+                // Recover has written its choice and stops: before it made anything from it, or with the data staged.
+                const bool Staged=Case==TEXT("staged_damaged");
+                const FString File=Dir/TEXT("journal.bin");
+                Attempt(Q,EAction::Recover,Staged ? TEXT("blocks.bin") : TEXT("freeze"),Result::Busy);
+                TArray<uint8> Before,After;
+                if (!Test.TestTrue(TEXT("read the choice"),FFileHelper::LoadFileToArray(Before,*File))) return;
+                if (Case==TEXT("chosen"))
+                {
+                    Attempt(Q,EAction::Recover,TEXT("freeze"),Result::Busy);
+                    Test.TestTrue(TEXT("an unchanged choice is not written again"),
+                        FFileHelper::LoadFileToArray(After,*File) && Before==After);
+                }
+                else if (Case==TEXT("chosen_missing"))
+                    Test.TestTrue(TEXT("remove a chosen slot"),IFileManager::Get().Delete(*Slot(14)));
+                else if (Case==TEXT("chosen_version"))
+                {
+                    // As if another version wrote the manifest. The control block itself is sound.
+                    const int32 At=Ring->Opening.Num();
+                    Recent::FControl C;
+                    if (!Test.TestTrue(TEXT("whole control block"),Before.Num()>=At+int32(sizeof(C)))) return;
+                    FMemory::Memcpy(&C,Before.GetData()+At,sizeof(C));
+                    C.ManifestCrc^=1;
+                    C.Crc=FCrc::MemCrc32(&C,STRUCT_OFFSET(Recent::FControl,Crc));
+                    FMemory::Memcpy(Before.GetData()+At,&C,sizeof(C));
+                    Test.TestTrue(TEXT("change the choice"),FFileHelper::SaveArrayToFile(Before,*File));
+                }
+                else
+                {
+                    Test.TestTrue(TEXT("read a chosen slot"),FFileHelper::LoadFileToArray(After,*Slot(14)) && After.Num());
+                    After.Last()^=1;
+                    Test.TestTrue(TEXT("damage a chosen slot"),FFileHelper::SaveArrayToFile(After,*Slot(14)));
+                }
+                if (Staged)
+                {
+                    for (const auto Action:{EAction::Inspect,EAction::Recover,EAction::Discard})
+                        Attempt(Q,Action,TEXT(""),Result::Conflict);
+                    Test.TestTrue(TEXT("everything staged is kept"),IFileManager::Get().FileExists(*Slot(0)) &&
+                        IFileManager::Get().FileExists(*File));
+                    continue;
+                }
+                const bool Shorter=Case==TEXT("chosen_damaged") || Case==TEXT("chosen_missing");
+                // The rule before 1.6.0's step 6 must fail on the same files.
+                Attempt(Q,EAction::Inspect,TEXT("old_rule"),Case==TEXT("chosen") ? Result::Ok : Result::Conflict);
+                const auto Again=Attempt(Q,EAction::Inspect,TEXT(""),Result::Ok);
+                Test.TestTrue(TEXT("nothing made, so it chooses again"),Again.State==EState::Recoverable &&
+                    Again.Through==(Shorter ? 28000000 : 30000000) && (Again.Replayed==Journal::EResult::Damaged)==Shorter);
+                Attempt(Q,EAction::Recover,TEXT(""),Result::Ok);
+                After.Reset();
+                Test.TestTrue(TEXT("recovered after choosing again"),!IFileManager::Get().FileExists(*File) &&
+                    FFileHelper::LoadFileToArray(After,*(Dir/TEXT("blocks.bin"))) && Whole.Num() && (After==Whole)==!Shorter);
+                continue;
+            }
+            if (Case==TEXT("quota"))
+            {
+                const FString Extra=Dir/Recent::FDisk::Leaf(Generation,32);
+                int64 Space=Storage::HistoryLimit-IFileManager::Get().FileSize(*(Dir/TEXT("journal.bin")));
+                for (const auto& Pair:Ring->Owned) Space-=IFileManager::Get().FileSize(*(Dir/Pair.Key));
+                FStage Spare;
+                if (!Test.TestTrue(TEXT("fill remaining allowance"),Space>0 && Space<Storage::HistoryLimit &&
+                    Spare.Acquire(Extra,nullptr)==Result::Ok && Storage::At(Spare.File,Space) && ::SetEndOfFile(Spare.File))) return;
+                Spare.Close();
+                const auto Refused=Attempt(Q,EAction::Recover,TEXT(""),Result::Quota);
+                Test.TestTrue(TEXT("outputs charged with originals"),Refused.Required>0 && Refused.HistoryFull &&
+                    IFileManager::Get().FileExists(*Slot(0)) && !IFileManager::Get().FileExists(*(Dir/TEXT("blocks.bin"))));
+                Attempt(Q,EAction::Discard,TEXT(""),Result::Ok);
+                continue;
+            }
+            if (Case==TEXT("discard"))
+            {
+                for (const auto* Fault:{TEXT("control_io"),TEXT("table_io")})
+                {
+                    const auto Blocked=Attempt(Q,EAction::Inspect,Fault,Result::IO);
+                    Test.TestTrue(TEXT("metadata IO cannot authorize discard"),Blocked.State==EState::Blocked);
+                    Attempt(Q,EAction::Discard,Fault,Result::IO);
+                }
+                Attempt(Q,EAction::Recover,TEXT("size_error"),Result::IO);
+                Attempt(Q,EAction::Recover,TEXT("read_error"),Result::IO);
+                Attempt(Q,EAction::Recover,TEXT("manifest.json"),Result::Busy);
+                Attempt(Q,EAction::Discard,TEXT("slot"),Result::Busy);
+                Test.TestTrue(TEXT("discard survives missing frozen slot"),
+                    Attempt(Q,EAction::Inspect,TEXT(""),Result::Ok).State==EState::Unproven);
+                Attempt(Q,EAction::Discard,TEXT(""),Result::Ok);
+                continue;
+            }
+            if (Case==TEXT("middle"))
+            {
+                const auto Blocked=Attempt(Q,EAction::Inspect,TEXT("assembly_error"),Result::Ok);
+                Test.TestTrue(TEXT("refused assembly offers no older run, only discard"),Blocked.State==EState::Unproven && !Blocked.Required);
+                Attempt(Q,EAction::Recover,TEXT("assembly_error"),Result::Conflict);
+                Test.TestTrue(TEXT("both runs preserved"),IFileManager::Get().FileExists(*Slot(0)) &&
+                    IFileManager::Get().FileExists(*Slot(14)) && !IFileManager::Get().FileExists(*(Dir/TEXT("blocks.bin"))));
+            }
+            const auto Seen=Attempt(Q,EAction::Inspect,TEXT(""),Result::Ok);
+            if (Case==TEXT("torn"))
+            {
+                Test.TestTrue(TEXT("no fallback after torn control"),Seen.State==EState::Unproven);
+                Attempt(Q,EAction::Discard,TEXT(""),Result::Ok);
+                continue;
+            }
+            if (!Test.TestTrue(TEXT("newest contiguous history"),Seen.State==EState::Recoverable &&
+                Seen.Through==(Case==TEXT("newest") ? 28000000 : Case==TEXT("middle") ? 14000000 : 30000000))) return;
+            if (Case==TEXT("disk"))
+            {
+                for (const auto* Stop:{TEXT("freeze"),TEXT("blocks.bin"),TEXT("manifest.json"),TEXT("published")})
+                    Attempt(Q,EAction::Recover,Stop,Result::Busy);
+                Attempt(Q,EAction::Finish,TEXT("slot"),Result::Busy);
+                Attempt(Q,EAction::Finish,TEXT(""),Result::Ok);
+                TArray<uint8> Output;
+                Test.TestTrue(TEXT("unchanged PWB1 bytes"),Original.Num()>0 &&
+                    FFileHelper::LoadFileToArray(Output,*(Dir/TEXT("blocks.bin"))) && Output.Num()>=Original.Num() &&
+                    !FMemory::Memcmp(Output.GetData()+Output.Num()-Original.Num(),Original.GetData(),Original.Num()));
+            }
+            else Attempt(Q,EAction::Recover,TEXT(""),Result::Ok);
+            if (Case==TEXT("spare"))
+                Test.TestTrue(TEXT("read an uninterrupted recovery"),FFileHelper::LoadFileToArray(Whole,*(Dir/TEXT("blocks.bin"))));
+        }
+        Twin.Reset();
+        Ring.Reset();
+        Start(TEXT("idle"),1036);
+        R->HistorySeconds=30;
+        for (int32 I=0; I<33; ++I)
+        {
+            Row(TEXT("markers"),TEXT("bookmark"),1036+I*.25);
+            Seal(1036+(I+1)*.25);
+        }
+        Test.TestTrue(TEXT("forced seals do not evict eligible slots"),R->Ring->Table.Count==32 && R->Ring->Control.Gap==33);
+        Exact(TEXT("full"));
+        const FString Busy=R->Ring->Identity->Root/Recent::FDisk::Leaf(R->Ring->Generation,R->Ring->Table.Items[0].Slot);
+        Storage::Handle HeldFile(::CreateFileW(*Busy,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+        R->Writer.TrialHold();
+        Row(TEXT("markers"),TEXT("bookmark"),1044.3);
+        R->Seal(1045);
+        R->Writer.Protect(R->Ring,nullptr,1045,3,false);
+        R->Writer.TrialFloor();
+        Test.TestTrue(TEXT("cutoff bypasses busy encoder"),R->Ring->Acknowledged==6000000 && R->Ring->Table.Count==8);
+        Test.TestTrue(TEXT("busy cleanup still advances floor"),R->Ring->CleanupPending && !R->Ring->Failed);
+        if (HeldFile.Value!=INVALID_HANDLE_VALUE) ::CloseHandle(HeldFile.Take());
+        R->Writer.TrialRelease();
+        Drain(*R);
+        Test.TestTrue(TEXT("retirement retries"),!R->Ring->CleanupPending && R->Ring->Owned.Num()==9);
+        Exact(TEXT("after a busy file"));
+        R->HistorySeconds=3;
+        Seal(1047);
+        Test.TestTrue(TEXT("idle expiry"),R->Ring->Table.Count==2 && R->Ring->Span==2750000);
+        Exact(TEXT("expired"));
+        const int64 RejectedBefore=R->Ring->Rejected;
+        R->Ring->RejectSpare=true;
+        Row(TEXT("markers"),TEXT("bookmark"),1047.5);
+        Seal(1048);
+        Test.TestTrue(TEXT("failed spare leaves good seal"),R->Ring->Table.Count==1 && R->Ring->Through==11000000);
+        Test.TestTrue(TEXT("failed spare counted once"),R->Ring->Rejected==RejectedBefore+1);
+        Exact(TEXT("failed spare"));
+        R->Writer.Protect(R->Ring,nullptr,1050,2,false);
+        R->Writer.TrialFloor();
+        Test.TestTrue(TEXT("empty idle ring"),!R->Ring->Table.Count && R->Ring->Owned.IsEmpty());
+        Exact(TEXT("empty"));
+        R->ResetProtection();
+        Drain(*R);
+        R->Clear();
+        R->Begin=1100;
+        R->HistorySeconds=Recent::MinSeconds;
+        R->Seal(1100);
+        Start(TEXT("overshoot"),1100);
+        Row(TEXT("markers"),TEXT("bookmark"),1101);
+        Seal(1102.01);
+        Test.TestTrue(TEXT("the shortest window holds an ordinary late block"),!R->Ring->Failed &&
+            R->Ring->Table.Count==1 && R->Ring->Through==2010000);
+        Row(TEXT("markers"),TEXT("bookmark"),1103);
+        Seal(1105.02);
+        Test.TestTrue(TEXT("a block longer than the window leaves a gap"),!R->Ring->Failed && !R->Ring->Table.Count &&
+            !R->Ring->Through && R->Ring->Control.Gap==2 && R->Summary().Contains(TEXT("behind or skipped")));
+        R->ResetProtection();
+        Drain(*R);
+        R->Clear();
+        for (int32 Revoke=0; Revoke<2; ++Revoke)
+        {
+            R->Begin=1200;
+            R->HistorySeconds=30;
+            R->Seal(1200);
+            const FString Case=Revoke ? TEXT("revoke") : TEXT("shorten");
+            Start(Case,1200);
+            Row(TEXT("markers"),TEXT("bookmark"),1201);
+            Seal(1202);
+            Row(TEXT("markers"),TEXT("bookmark"),1203);
+            Seal(1204);
+            auto Active=R->Ring;
+            if (!Test.TestTrue(TEXT("two whole seals before selector fault"),Active->Table.Count==2)) return;
+            const auto Revision=Active->Control.Revision;
+            Active->Fault=TEXT("before_selector");
+            R->Writer.Protect(Active,nullptr,1204,30,false);
+            R->Writer.TrialFloor();
+            Test.TestTrue(TEXT("uncertain rotation stops admission"),Active->Failed && Active->Reload);
+            Active->Fault.Reset();
+            if (Revoke)
+            {
+                R->ResetProtection();
+                Drain(*R);
+                Test.TestTrue(TEXT("revocation after failed rotation"),!Active->Reload && Active->Owned.IsEmpty() &&
+                    !IFileManager::Get().FileExists(*(Active->Identity->Root/TEXT("journal.bin"))));
+            }
+            else
+            {
+                R->Writer.Protect(Active,nullptr,1204,2,false);
+                R->Writer.TrialFloor();
+                Test.TestTrue(TEXT("reloads committed revision before shortening"),!Active->Reload &&
+                    Active->Control.Revision==Revision+1 && Active->Acknowledged==2000000 && Active->Owned.Num()==1);
+                FRequest Short;
+                Short.Id=Active->Identity->Id;
+                Short.Root=Root(Case);
+                Short.Project=Journal::ProjectIdentity();
+                Short.Generation=Active->Generation;
+                Short.History=true;
+                R->Clear();
+                Drain(*R);
+                Test.TestTrue(TEXT("reopened cutoff excludes expired slot"),
+                    Attempt(Short,EAction::Inspect,TEXT(""),Result::Ok).Through==2000000);
+                Attempt(Short,EAction::Discard,TEXT(""),Result::Ok);
+            }
+            R->Clear();
+        }
+        FHistoryProfile Profile;
+        Profile.Values.FindChecked(TEXT("contacts"))=TEXT("off");
+        R->ApplyProfile(Profile);
+        R->HistorySeconds=30;
+        const double Now=FPlatformTime::Seconds();
+        R->Begin=Now;
+        R->Seal(Now);
+        Start(TEXT("customdisk"),Now);
+        R->Current->Possession=1;
+        R->Current->Keys.Add(TEXT("Y"));
+        Test.TestTrue(TEXT("disabled contact never admitted"),R->Add(R->Make(TEXT("contacts"),TEXT("hit"),TEXT("trial")))==INDEX_NONE);
+        Row(TEXT("markers"),TEXT("bookmark"),Now);
+        Seal(Now);
+        auto Old=R->Ring;
+        Test.TestTrue(TEXT("custom generation stored"),Old->Table.Count==1 && !Old->Failed);
+        R->World=GEditor->GetEditorWorldContext().World();
+        R->Writer.TrialHold();
+        Row(TEXT("keys"),TEXT("down"),Now).Action=TEXT("X");
+        R->SetKeys(false);
+        R->World.Reset();
+        R->Writer.TrialRelease();
+        Drain(*R);
+        Test.TestTrue(TEXT("privacy change vetoes queued rows"),!R->Ring && Old->Revoked && !Old->Owned.Num() &&
+            !IFileManager::Get().FileExists(*(Old->Identity->Root/TEXT("journal.bin"))));
+        Old.Reset();
+        Start(TEXT("keysoff"),R->Current->Start);
+        Row(TEXT("markers"),TEXT("bookmark"),R->Current->Start+.1);
+        Seal(R->Current->Start+2);
+        FRequest Q;
+        Q.Id=R->Ring->Identity->Id;
+        Q.Generation=R->Ring->Generation;
+        Q.History=true;
+        Q.Root=Root(TEXT("keysoff"));
+        Q.Project=Journal::ProjectIdentity();
+        R->StopCapture(false);
+        Test.TestTrue(TEXT("late stop preserves private generation"),!R->Ring && Discover(Q.Root,Q.Project,Cancel).Num()==1);
+        Attempt(Q,EAction::Recover,TEXT(""),Result::Ok);
+        R->Clear();
+        R->TickClosing(FPlatformTime::Seconds());
+        Test.TestTrue(TEXT("revoked generations leave the closing list"),R->Retiring.IsEmpty());
+        Test.TestEqual(TEXT("history credits released"),R->TrialUsed(),Baseline);
+    }
+
+    // The user's choice, and what becomes of the copy. Each case has a recorder of its own and looks at the disk.
+    static void Consent(FAutomationTestBase& Test)
+    {
+        using namespace Recovery;
+        using Storage::Result;
+        if (!Test.TestTrue(TEXT("isolated consent store"),OwnClips())) return;
+        auto& Files=IFileManager::Get();
+        std::atomic<bool> Cancel{false};
+        auto World=GEditor->GetEditorWorldContext().World();
+        double T=0;
+        int64 Seq=0;
+        auto Row=[&](FRecorder& R,const TCHAR* Track,const TCHAR* Kind,double At)->FObservation&{
+            auto& E=R.Current->Rows.AddDefaulted_GetRef();
+            E.Time=E.Last=At;
+            E.Track=Track;
+            E.Kind=Kind;
+            E.Source=TEXT("trial");
+            E.Tick=E.Seq=++Seq;
+            return E;
+        };
+        auto Seal=[&](FRecorder& R){
+            Row(R,TEXT("markers"),TEXT("bookmark"),T+.5);
+            T+=2;
+            R.Seal(T);
+            Drain(R);
+        };
+        auto New=[&](bool Protect=true){
+            auto R=MakeUnique<FRecorder>();
+            R->SetMode(EHistory::Lite);
+            T=FPlatformTime::Seconds()-10;
+            R->Begin=T;
+            R->Seal(T);
+            R->Current->Possession=1;
+            R->ReportPlay(EPlayEvent::Starting);
+            if (Protect)
+            {
+                Test.TestTrue(TEXT("consent accepted"),R->SetProtection(true));
+                T=R->Current->Start;
+                Seal(*R);
+                Test.TestTrue(TEXT("copy on disk"),R->Ring && R->Ring->Table.Count==1 &&
+                    Files.FileExists(*(R->Ring->Identity->Root/TEXT("journal.bin"))));
+            }
+            return R;
+        };
+        // Ticks as Update does, with the writer's queue run between.
+        auto Tick=[&](FRecorder& R,int32 Count=4,double Step=0){
+            for (int32 I=0; I<Count; ++I) { R.TickClosing(FPlatformTime::Seconds()+I*Step); Drain(R); }
+        };
+        auto Deleted=[&](const FString& Folder){ return !Files.DirectoryExists(*Folder); };
+        auto Kept=[&](const TCHAR* What,const TSharedPtr<Recent::FRing>& Ring,bool Discard=true){
+            FRequest Q;
+            Q.Id=Ring->Identity->Id;
+            Q.Root=FClipWriter::Directory();
+            Q.Project=Journal::ProjectIdentity();
+            Q.Generation=Ring->Generation;
+            Q.History=true;
+            FOutcome O;
+            O.Status=Snapshot(Q);
+            if (O.Status==Result::Ok) O=Recovery::Apply(Q,Cancel);
+            Test.TestTrue(What,O.Status==Result::Ok && O.State==EState::Recoverable);
+            if (!Discard) return;
+            Q.Action=EAction::Discard;
+            O=FOutcome();
+            O.Status=Snapshot(Q);
+            if (O.Status==Result::Ok) O=Recovery::Apply(Q,Cancel);
+            Test.TestTrue(TEXT("kept copy discarded"),O.State==EState::Discarded);
+            Files.DeleteDirectory(*(Q.Root/Q.Id),false,false);
+        };
+        auto End=[&](FRecorder& R){ R.ReportPlay(EPlayEvent::Ending); R.ReportPlay(EPlayEvent::Ended); };
+
+        // An interrupted copy and a saved clip from before, which nothing below may touch.
+        auto First=New();
+        auto Old=First->Ring;
+        First->StopCapture(false);
+        First.Reset();
+        const FString OldRoot=Old->Identity->Root;
+        auto Hashes=[&]{
+            TArray<FString> Names;
+            Files.FindFiles(Names,*(OldRoot/TEXT("*")),true,false);
+            Names.Sort();
+            FString Sum;
+            for (const auto& Name:Names) Sum+=Name+LexToString(FMD5Hash::HashFile(*(OldRoot/Name)));
+            return Sum;
+        };
+        const FString Before=Hashes();
+
+        {
+            auto R=New(false);
+            Seal(*R);
+            Test.TestTrue(TEXT("off by default"),!R->Protecting() && !R->Ring && !R->Writer.HistoryJobs);
+            R->HistorySeconds=2;
+            Test.TestTrue(TEXT("two seconds refused"),!R->SetProtection(true) && !R->Protecting());
+            R->HistorySeconds=30;
+            // Turned on in the middle of Play. Nothing from before may be written, late rows included.
+            Row(*R,TEXT("markers"),TEXT("bookmark"),T+.1).Action=TEXT("EarlierMarker");
+            R->World=World;
+            Test.TestTrue(TEXT("turned on during Play"),R->SetProtection(true) && !R->Ring);
+            R->World.Reset();
+            T=R->Current->Start;
+            Row(*R,TEXT("diagnostics"),TEXT("warning"),T-.5).Action=TEXT("EarlierWarning");
+            auto& Travel=Row(*R,TEXT("actors"),TEXT("travel"),T-1);
+            Travel.Last=T+1;
+            Travel.Action=TEXT("EarlierTravel");
+            Row(*R,TEXT("markers"),TEXT("bookmark"),T+.2).Action=TEXT("LaterMarker");
+            Seal(*R);
+            FString Text;
+            for (int32 I=0; R->Ring && I<R->Ring->Table.Count; ++I)
+            {
+                const auto& Entry=R->Ring->Table.Items[I];
+                const FString Name=Recent::FDisk::Leaf(R->Ring->Generation,Entry.Slot);
+                FStage File;
+                Journal::FSegment Segment;
+                if (File.Acquire(R->Ring->Identity->Root/Name,R->Ring->Owned.Find(Name))!=Result::Ok ||
+                    R->Ring->Read(File,Entry,Segment)!=Result::Ok) break;
+                for (int32 At=0; At+52<=Segment.Records.Num();)
+                {
+                    uint32 Stored=0,Raw=0;
+                    FMemory::Memcpy(&Stored,Segment.Records.GetData()+At+4,4);
+                    FMemory::Memcpy(&Raw,Segment.Records.GetData()+At+8,4);
+                    TArray<uint8> Body;
+                    Body.SetNumZeroed(Raw+1);
+                    if (!FCompression::UncompressMemory(NAME_Zlib,Body.GetData(),Raw,Segment.Records.GetData()+At+52,Stored)) break;
+                    Text+=UTF8_TO_TCHAR(Body.GetData());
+                    At+=52+Stored;
+                }
+            }
+            Test.TestTrue(TEXT("only rows after the choice are on disk"),Text.Contains(TEXT("LaterMarker")) &&
+                !Text.Contains(TEXT("Earlier")));
+            // Full and Custom keep the choice with a new copy. Keys too, and the note says so beforehand.
+            Test.TestTrue(TEXT("keys note before the click"),R->ProtectionNote().Contains(TEXT("Turning Keys on adds physical keys")));
+            auto Lite=R->Ring;
+            R->SetKeys(true);
+            Test.TestTrue(TEXT("keys start a new copy"),R->Protecting() && !R->Ring && Lite->Revoked &&
+                R->ProtectionNote().Contains(TEXT("Includes physical keys")));
+            Drain(*R);
+            Test.TestTrue(TEXT("copy without keys deleted"),Deleted(Lite->Identity->Root));
+            R->SetMode(EHistory::Full);
+            Test.TestTrue(TEXT("Full keeps the choice"),R->Protecting());
+            FHistoryProfile Profile;
+            R->ApplyProfile(Profile);
+            Profile.Values.FindChecked(TEXT("contacts"))=TEXT("off");
+            R->ApplyProfile(Profile);
+            Test.TestTrue(TEXT("Custom keeps the choice"),R->Protecting() && R->HistoryMode()==EHistory::Custom);
+            R->SetMode(EHistory::Off);
+            Test.TestTrue(TEXT("Off keeps the choice and has no copy"),R->Protecting() && !R->Copies() && !R->CanProtect() &&
+                !R->Ring && R->ProtectionNote().StartsWith(TEXT("Needs Lite")));
+            const int32 Jobs=R->Writer.HistoryJobs;
+            R->Current=MakeShared<FChunk>();    // Off has none of its own. A manual recording does.
+            R->Current->Start=T;
+            Seal(*R);
+            Test.TestTrue(TEXT("nothing is written while Off"),!R->Ring && R->Writer.HistoryJobs==Jobs);
+            R->SetMode(EHistory::Lite);
+            Test.TestTrue(TEXT("the next mode has it again"),R->Copies() && !R->Ring);
+            R->SetProtection(false);
+            R->SetMode(EHistory::Off);
+            Test.TestTrue(TEXT("Off does not turn it on"),!R->SetProtection(true) && !R->Protecting());
+            R->SetMode(EHistory::Lite);
+            Test.TestTrue(TEXT("and it stays off"),!R->Protecting());
+            Test.TestTrue(TEXT("a new recorder starts without it"),!MakeUnique<FRecorder>()->Protecting());
+        }
+        {
+            // Turned off while a block waits behind a held writer and a recording is open.
+            auto R=New();
+            auto Ring=R->Ring;
+            R->Manual=R->NewClip(R->Current->Start);
+            R->Manual->Mode=TEXT("Manual");
+            R->Manual->Detail=TEXT("Full");
+            const FString Manual=R->Manual->Root;
+            R->Writer.TrialHold();
+            Row(*R,TEXT("markers"),TEXT("bookmark"),T+.5);
+            T+=2;
+            R->Seal(T);
+            Test.TestTrue(TEXT("turned off"),R->SetProtection(false) && !R->Ring && !R->Protecting());
+            R->Writer.TrialRelease();
+            Drain(*R);
+            Tick(*R);
+            Test.TestTrue(TEXT("queued block cannot bring it back"),Ring->Gone && Deleted(Ring->Identity->Root) && R->Retiring.IsEmpty());
+            R->Close(T);
+            Receive(*R);
+            Test.TestTrue(TEXT("the recording survives"),Files.FileExists(*(Manual/TEXT("manifest.json"))));
+            R->Writer.Remove({FPaths::GetCleanFilename(Manual)});
+            Drain(*R);
+        }
+        {
+            // A normal end. The saved history in RAM still works.
+            auto R=New();
+            auto Ring=R->Ring;
+            End(*R);
+            Test.TestTrue(TEXT("nothing is deleted by the event itself"),!R->Ring && !Ring->Revoked && R->Retiring.Num()==1);
+            Row(*R,TEXT("markers"),TEXT("bookmark"),T+.5);
+            T+=2;
+            R->Seal(T);
+            Test.TestTrue(TEXT("no copy after the end"),!R->Ring);
+            R->Ended=T;
+            R->Update();    // Runs although Play has ended.
+            Test.TestTrue(TEXT("first look only asks"),Ring->Asked && !Ring->Revoked);
+            Drain(*R);
+            R->Update();
+            Drain(*R);
+            R->Update();
+            Test.TestTrue(TEXT("normal end deletes the copy"),Ring->Gone && Deleted(Ring->Identity->Root) && R->Retiring.IsEmpty());
+            const int32 Saved=R->Pending;
+            R->Save();
+            Test.TestTrue(TEXT("F9 from RAM still works"),R->Pending>Saved);
+            const FString Id=R->LastId;
+            Drain(*R);
+            Receive(*R);
+            Test.TestTrue(TEXT("and is saved"),Files.FileExists(*(FClipWriter::Directory()/Id/TEXT("manifest.json"))));
+            R->Clear();
+            Test.TestTrue(TEXT("the choice lasts for the next Play"),R->Protecting());
+            R->ReportPlay(EPlayEvent::Starting);
+            T=FPlatformTime::Seconds();
+            R->Begin=T;
+            R->Seal(T);
+            R->Current->Possession=1;
+            Seal(*R);
+            Test.TestTrue(TEXT("the next Play has its own copy"),R->Ring && R->Ring!=Ring && R->Ring->Table.Count==1);
+            R->SetProtection(false);
+            Drain(*R);
+            R->Writer.Remove({Id});
+            Drain(*R);
+        }
+        // No proof of a normal end: the last event is missing, its pair belongs to a cancelled start, or an error
+        // was reported before the decision or between its two looks.
+        for (int32 Case=0; Case<4; ++Case)
+        {
+            auto R=New();
+            auto Ring=R->Ring;
+            if (Case==0) R->ReportPlay(EPlayEvent::Ending);
+            if (Case==1)
+            {
+                R->ReportPlay(EPlayEvent::Ending);
+                R->ReportPlay(EPlayEvent::Starting);
+                R->ReportPlay(EPlayEvent::Ended);
+            }
+            if (Case>1) End(*R);
+            if (Case==3) Tick(*R,1);
+            R->ProbeCritical=Case>1;
+            Tick(*R,3,2);
+            if (Case==3) Test.TestTrue(TEXT("second look refused"),Ring->Asked && !Ring->Revoked);
+            if (Case<2) R->Clear();
+            Drain(*R);
+            Kept(*FString::Printf(TEXT("copy kept without proof, case %d"),Case),Ring);
+        }
+        {
+            // Travel inside one Play. The earlier seconds stay until they are older than the window.
+            auto R=New();
+            auto Ring=R->Ring;
+            R->CloseRing();
+            R->Clear();
+            Tick(*R);
+            Test.TestTrue(TEXT("kept just after travel"),!Ring->Gone && !Ring->Revoked && Ring->Table.Count==1);
+            const double Later=FPlatformTime::Seconds()+31;
+            for (int32 I=0; I<3; ++I) { R->TickClosing(Later+I); Drain(*R); }
+            Test.TestTrue(TEXT("gone after the window"),Ring->Gone && Deleted(Ring->Identity->Root) && R->Retiring.IsEmpty());
+        }
+        for (int32 Case=0; Case<6; ++Case)
+        {
+            // The same copy, when a choice it was made under changes. In the last two cases the editor closes at
+            // once with Play still open.
+            auto R=New();
+            auto Ring=R->Ring;
+            R->bKeys=true;
+            R->CloseRing();
+            R->Clear();
+            if (Case==0 || Case==4) R->SetMode(EHistory::Off);
+            if (Case==1 || Case==5) R->SetKeys(false);
+            if (Case==2) R->SetSeconds(2);
+            if (Case==3) R->EveryTick(true);
+            if (Case>3) R->StopCapture(true);
+            else Drain(*R);
+            Test.TestTrue(*FString::Printf(TEXT("a changed choice deletes the earlier map's copy, case %d"),Case),
+                Ring->Gone && Deleted(Ring->Identity->Root));
+        }
+        {
+            // A shorter window also holds for the earlier map, and a longer one later does not bring it back.
+            auto R=New();
+            auto Ring=R->Ring;
+            R->CloseRing();
+            R->Clear();
+            R->SetSeconds(5);
+            Drain(*R);
+            Test.TestTrue(TEXT("shortened on disk"),Ring->Window==5 && Ring->Table.Window==5 && !Ring->Revoked);
+            R->SetSeconds(30);
+            Drain(*R);
+            R->TickClosing(Ring->ClosedAt+4);
+            Drain(*R);
+            Test.TestTrue(TEXT("kept within the shorter window"),Ring->Window==5 && !Ring->Gone);
+            R->TickClosing(Ring->ClosedAt+5.1);
+            Drain(*R);
+            Test.TestTrue(TEXT("gone after the shorter window"),Ring->Gone && Deleted(Ring->Identity->Root));
+        }
+        {
+            // A map which loads for more than a minute leaves no interrupted recording.
+            auto R=New();
+            auto Ring=R->Ring;
+            R->Ended=FPlatformTime::Seconds()-61;
+            R->Update();
+            Drain(*R);
+            Test.TestTrue(TEXT("expires during a long load"),!R->Ring && Ring->Gone && Deleted(Ring->Identity->Root));
+        }
+        {
+            // The statistics promise a copy only while there is one.
+            const TCHAR* Promise=TEXT("also kept on disk");
+            auto R=New(false);
+            Test.TestTrue(TEXT("statistics without the choice"),R->Statistics(true).Contains(TEXT("No crash recovery")));
+            R->SetProtection(true);
+            Test.TestTrue(TEXT("statistics before the first block"),!R->Statistics(true).Contains(Promise) &&
+                R->Statistics(true).Contains(TEXT("No current disk copy yet")));
+            T=R->Current->Start;
+            Seal(*R);
+            Test.TestTrue(TEXT("statistics with a copy"),R->Statistics(true).Contains(Promise));
+            FString Short;
+            R->Statistics(false,&Short);
+            Test.TestTrue(TEXT("toolbar statistics with a copy"),Short.Contains(TEXT("  Disk ")) && Short.EndsWith(TEXT("s ago")));
+            R->Ring->Failed=true;
+            Test.TestTrue(TEXT("statistics while paused"),!R->Statistics(true).Contains(Promise) &&
+                R->Statistics(true).Contains(TEXT("is paused")));
+            R->Ring->Failed=false;
+            R->SetSeconds(2);
+            Drain(*R);
+            Test.TestTrue(TEXT("statistics below three seconds"),R->Protecting() && !R->Statistics(true).Contains(Promise));
+        }
+        for (int32 Close=0; Close<3; ++Close)
+        {
+            // A file which cannot be deleted, then a retry, or the editor closes while it still fails. In the last
+            // case the disk does not take the mark either, and the status must not claim that it did.
+            auto R=New();
+            auto Ring=R->Ring;
+            const FString Busy=Ring->Identity->Root/Recent::FDisk::Leaf(Ring->Generation,Ring->Table.Items[0].Slot);
+            Storage::Handle Held(::CreateFileW(*Busy,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
+            if (Close==2) Ring->Fault=TEXT("control_write");
+            End(*R);
+            Tick(*R,4,2);
+            Test.TestTrue(TEXT("a failed deletion is shown"),!Ring->Gone && Ring->Marked==(Close!=2) && R->Retiring.Num()==1 &&
+                R->ProtectionStatus().Contains(TEXT("could not be deleted")) &&
+                R->ProtectionStatus().Contains(Close==2 ? TEXT("could still be recovered") : TEXT("no longer be recovered")));
+            if (Close==1)
+            {
+                Test.AddExpectedMessagePlain(FString::Printf(TEXT("recent history %s could not be deleted"),*Ring->Identity->Id),
+                    ELogVerbosity::Warning,EAutomationExpectedMessageFlags::Contains,1);
+                R->FinishClosing();
+                R.Reset();
+                Ring->Identity->JournalLease->Release();     // The recorder's own reference would have gone with it.
+                FItem Item;
+                Item.Id=Ring->Identity->Id;
+                Item.History=Item.Request.History=Item.Checked=true;
+                Item.Request.Id=Item.Id;
+                Item.Request.Root=FClipWriter::Directory();
+                Item.Request.Project=Journal::ProjectIdentity();
+                Item.Request.Generation=Ring->Generation;
+                ::CloseHandle(Held.Take());
+                Item.Outcome.Status=Snapshot(Item.Request);
+                if (Item.Outcome.Status==Result::Ok) Item.Outcome=Recovery::Apply(Item.Request,Cancel);
+                Test.TestTrue(TEXT("what remains can only be discarded"),Item.Outcome.State==EState::Unproven &&
+                    Item.Outcome.Revoked && Item.Describe().Contains(TEXT("turned off or no longer needed")));
+                Item.Request.Action=EAction::Discard;
+                if (Snapshot(Item.Request)==Result::Ok) Item.Outcome=Recovery::Apply(Item.Request,Cancel);
+                Test.TestTrue(TEXT("and is"),Item.Outcome.State==EState::Discarded);
+                Files.DeleteDirectory(*(Item.Request.Root/Item.Id),false,false);
+                continue;
+            }
+            ::CloseHandle(Held.Take());
+            R->TickClosing(FPlatformTime::Seconds()+20);
+            Drain(*R);
+            R->TickClosing(FPlatformTime::Seconds()+20);
+            Test.TestTrue(TEXT("the retry deletes it"),Ring->Gone && Deleted(Ring->Identity->Root) && R->Retiring.IsEmpty());
+        }
+        for (int32 Case=0; Case<4; ++Case)
+        {
+            // Closing the editor: after a normal end, with an error, with Play still open, and without objects.
+            auto R=New();
+            auto Ring=R->Ring;
+            if (Case!=2) End(*R);
+            R->ProbeCritical=Case==1;
+            R->StopCapture(Case!=3);
+            if (!Case) Test.TestTrue(TEXT("clean close leaves nothing"),Ring->Gone && Deleted(Ring->Identity->Root));
+            else Kept(*FString::Printf(TEXT("close keeps the copy, case %d"),Case),Ring);
+        }
+        Test.TestTrue(TEXT("earlier interrupted copy unchanged"),!Before.IsEmpty() && Hashes()==Before);
+        Kept(TEXT("earlier interrupted copy still recoverable"),Old);
+        UE_LOG(LogTemp,Display,TEXT("PW_CONSENT errors=%d"),int32(Test.HasAnyErrors()));
+    }
+
     static void CheckHistory(FAutomationTestBase& Test)
     {
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireBacklog"))) { BacklogPairs(Test); return; }
         Losses(Test);
         ReportRows(Test);
         Faults(Test);
         SaveFaults(Test);
         Windows(Test);
         Overlapping(Test);
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireJournalTrial")))
+        {
+            HistoryDisk(Test);
+            Consent(Test);
+        }
         Stalled(Test);
         HeldAtCap(Test);
         MemoryPeak(Test);
+        ExitStops(Test);
     }
 };
 
@@ -1135,7 +2154,8 @@ static void CheckRollingWriter(FAutomationTestBase& Test)
         Put(11.999,TEXT("input"),TEXT("up"));
         Put(12,Trial!=0 ? TEXT("markers") : TEXT("input"),TEXT("save"));
         Put(12.002,TEXT("input"),TEXT("late"));
-        Clip->MarkerSeq=4;
+        Clip->MarkerSeq=Trial ? 4 : 0;
+        Clip->bAfterPlay=!Trial;
         Put(11.5,TEXT("visuals"),TEXT("change"));
         Block->Rows.Last().View=ECaptureView::Manual;
         Put(11.6,TEXT("state"),TEXT("refresh"));
@@ -1223,13 +2243,14 @@ static void CheckSparseIndex(FAutomationTestBase& Test)
     Clip->Project=FApp::GetProjectName();
     Clip->Start=10;
     Clip->Press=Clip->Mark=610;
+    Clip->bAfterPlay=true;
     Clip->Mode=Clip->Detail=TEXT("Lite");
     TArray<TSharedPtr<FChunk>> Seals;
     for (int N=0;N<300;++N)
     {
         auto B=MakeShared<FChunk>();
         B->Start=10+N*2;
-        if (N==0 || N==9) B->Record(TEXT("motion"),TEXT("test"),B->Start+1,1);
+        if (N==0 || N==9) B->Record(TEXT("motion"),TEXT("frame_limit"),B->Start+1,1);
         B->End=B->Start+2;
         FObservation E;
         E.Time=B->Start+1;

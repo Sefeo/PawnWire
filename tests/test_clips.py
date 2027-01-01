@@ -1010,3 +1010,608 @@ class ReaderPackage(unittest.TestCase):
                 self.assertIn("track unavailable", denied.stderr)
             policy.unlink()
             self.assertIn("private", read().stderr)
+
+
+def recovered(folder, *, origin=571.61, custom=False, source="history", press=None, stop=False, gap=None, duplicate=False):
+    """A retained 28.39 s run. Build generation-clock bytes independently of projection."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "shared.json").write_text('{"revision":"1","exclude":"","note":""}')
+    end = 28.39
+    r = dict(source=source, retained_from_s=origin, verified_through_s=end, missing_end=True,
+             missing_duration_s=None, termination="unknown", rejected=[],
+             evidence=dict(recent=[], changes=[]))
+    m = dict(schema=5, id=folder.name, project="WireTest", world="PIE", map="Door", engine="5.7",
+             revision="rev", plugin="test", build="Development", recovered_utc="2027-01-01T12:00:00Z",
+             captured_utc="2027-01-01T10:00:00Z", sample_p95_us=None, sample_peak_us=None,
+             duration=end, save=None, viewport_keys=True, motion_samples=0, counts={}, events={},
+             drops=0, gaps={}, loss_windows={}, blocks=[], ended_early="interrupted", recovery=r,
+             mode="Manual" if source == "manual" else "Custom" if custom else "Lite",
+             capture_detail="Custom" if custom else "Full" if source == "manual" else "Lite")
+    if custom:
+        policy = dict.fromkeys(clips.TRACKS, "on")
+        policy.update({k: v[-1] for k, v in clips.DETAILS.items()})
+        m["capture_policy"] = policy
+    if source == "f9":
+        r["press"] = press
+        if press == "verified":
+            m.update(save=26.39, marker_seq=6, tail_requested=3, tail_actual=2)
+    else:
+        r["checkpoint_ends_us"] = [25_390_000, 26_390_000, 26_390_000, 28_390_000]
+    data = bytearray()
+
+    def block(track, rows, **extra):
+        raw = json.dumps(dict(rows=rows, **extra)).encode()
+        encoded = zlib.compress(raw)
+        crc = zlib.crc32(encoded)
+        b = dict(track=track, n=len(rows), offset=len(data), stored=len(encoded), size=len(raw),
+                 crc=f"{crc:08x}", first=rows[0]["seq"], last=rows[-1]["seq"], to=end, **{"from": 0})
+        if track == "actors":
+            b["travel_from"] = 25.39
+        m["blocks"].append(b)
+        m["counts"][track] = sum(row.get("count", 1) for row in rows)
+        data.extend(clips.RECORD.pack(b"PWB1", len(encoded), len(raw), crc, track.encode(),
+                                      round(origin * 1e6), round(origin * 1e6) + 28_390_000, len(rows)))
+        data.extend(encoded)
+
+    def row(seq, t, event, **kw):
+        return dict(seq=seq, tick=seq, sim=42, t=round(origin+t, 6), event=event, source="recorder", **kw)
+
+    if gap is not None:
+        block("keys", [row(1, .1, "down", key="MouseScrollUp"), row(2, .2, "down", key="MouseScrollUp")])
+        block("adapters", [row(i, t, "snapshot", data=dict(name="test", peer="local", world="w",
+              generation=1, status="ok", fields=dict(value=i), through_tick=i)) for i,t in ((12,.1),(13,.2))])
+        m["network"] = {"@c1": {"seat": "peer"}}
+        block("peers", [dict(row(14, .125, "sample", action="pawn", pos=[1, 2, 3]), source="@c1")])
+        if gap:
+            m.update(gaps={"adapters": 1}, drops=1,
+                     loss_windows={"adapters": dict(first=.15, last=.15, reason="track_limit")})
+    else:
+        block("keys", [dict(row(1, .1, "down", key="E"), source="viewport"),
+                       dict(row(2, .2, "up", key="E"), source="viewport")], held={"W": True})
+    block("actors", [row(3, 26.39, "travel", data=dict(object="Door", peak_cm_s=1, nested=598, end="save"),
+                         **{"from": round(origin+25.39, 6)})])
+    block("diagnostics", [row(4, 25.39, "warning", count=2, last=round(origin+26.39, 6),
+                              data=dict(message="private"*400))])
+    block("markers", [row(5, 26, "save" if source == "f9" else "bookmark"),
+                      row(6, 26.39, "stop" if stop else "save" if source == "f9" else "bookmark")])
+    block("objects", [row(6 if duplicate else 7, 26.39, "save", data=dict(related=6, object="Gate"))])
+    block("actions", [row(8, 27, "value", action="Move", value=[1, 0, 0])])
+    block("anim", [dict(row(9, 27.1, "montage_start"), source="callback")])
+    block("contacts", [dict(row(10, 27.2, "block"), source="actor_hit")])
+    block("fx", [dict(row(11, 27.3, "activated"), source="callback")])
+    m["data_bytes"] = len(data)
+    (folder / "blocks.bin").write_bytes(data)
+    (folder / "manifest.json").write_text(json.dumps(m))
+    return m
+
+
+def incident(folder, tracks, recent=(), changes=(), end=24, baseline=None, **meta):
+    """A manual recording which stopped at `end`: one block per track, and references by sequence number."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "shared.json").write_text('{"revision":"1","exclude":"","note":""}')
+    data, blocks, where = bytearray(), [], {}
+    for track, rows in tracks.items():
+        rows = [dict(dict(tick=row["seq"], sim=row["t"], source="test"), **row) for row in rows]
+        raw = json.dumps(dict(rows=rows, **(baseline or {}).get(track, {}))).encode()
+        encoded = zlib.compress(raw)
+        crc = zlib.crc32(encoded)
+        where.update({row["seq"]: dict(seq=row["seq"], s=row["t"], track=track, event=row["event"].lower(),
+                                       block=len(blocks)) for row in rows})
+        blocks.append(dict(track=track, n=len(rows), offset=len(data), stored=len(encoded), size=len(raw),
+                           crc=f"{crc:08x}", first=rows[0]["seq"], last=rows[-1]["seq"], to=end, **{"from": 0}))
+        data += clips.RECORD.pack(b"PWB1", len(encoded), len(raw), crc, track.encode(), 0, end * 1_000_000, len(rows))
+        data += encoded
+    m = dict(schema=5, id=folder.name, project="WireTest", world="PIE", map="Door", engine="5.7", revision="rev",
+             plugin="test", build="Development", recovered_utc="2027-01-01T12:00:00Z",
+             captured_utc="2027-01-01T10:00:00Z", sample_p95_us=None, sample_peak_us=None, duration=end, save=None,
+             viewport_keys=True, motion_samples=0, events={}, drops=0, gaps={}, loss_windows={}, blocks=blocks,
+             counts={track: sum(row.get("count", 1) for row in rows) for track, rows in tracks.items()},
+             ended_early="interrupted", mode="Manual", capture_detail="Full", data_bytes=len(data), recovery=dict(
+                 source="manual", retained_from_s=0, verified_through_s=end, missing_end=True, missing_duration_s=None,
+                 termination="unknown", rejected=[dict(state="damaged", reason="checksum")],
+                 checkpoint_ends_us=[(end - 2) * 1_000_000, end * 1_000_000],
+                 evidence=dict(recent=[where[n] for n in recent], changes=[[where[a], where[b]] for a, b in changes])))
+    m.update(meta)
+    (folder / "blocks.bin").write_bytes(data)
+    (folder / "manifest.json").write_text(json.dumps(m))
+    return m
+
+
+class Recovery(unittest.TestCase):
+    query = Offline.query
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.key = "abcdef0123456789"
+        self.folder = self.root / self.key
+
+    def write(self, m):
+        (self.folder / "manifest.json").write_text(json.dumps(m))
+
+    def grant(self, tracks):
+        (self.folder / "shared.json").write_text(json.dumps(dict(note="", exclude=tracks, revision="2")))
+
+    def pages(self, op, *options):
+        seen = set()
+        cursor = []
+        while True:
+            page = self.query(op, *options, *cursor)
+            self.assertTrue(page["missing_end"])
+            for mode in (True, False):
+                self.assertIn("interrupted", clips.render(page, mode))
+            yield from page["rows"]
+            if "next" not in page:
+                break
+            self.assertTrue(page["rows"])
+            self.assertNotIn(page["next"], seen)
+            seen.add(page["next"])
+            cursor = ["--cursor", page["next"]]
+
+    def test_public_clock(self):
+        for custom in (True, False):
+            for origin in (571.61, 0):
+                with self.subTest(custom=custom, origin=origin):
+                    m = recovered(self.folder, origin=origin, custom=custom)
+                    show = self.query("show", "--build")
+                    self.assertIsNone(show["sample_p95_us"])
+                    self.assertIsNone(show["sample_peak_us"])
+                    self.assertIsNone(show["save"])
+                    self.assertNotIn("saved", show)
+                    self.assertEqual(show["duration"], 28.39)
+                    self.assertEqual(show["recovery"]["checkpoint_intervals"], 2)
+                    self.assertEqual(show["recovery"]["recent_max_checkpoint_span_s"], 2)
+                    for flag in ("--around", "--at"):
+                        with self.assertRaisesRegex(ValueError, "anchor unavailable"):
+                            self.query("read", flag, "save")
+                    rows = list(self.pages("read", "--limit", "1"))
+                    self.assertEqual(rows[0]["t"], 0)
+                    self.assertEqual(rows[0]["held"], {"W": True})
+                    fragments = [row["fragment"] for row in rows if "fragment" in row]
+                    self.assertEqual(json.loads("".join(fragments))["last"], 26.39)
+                    item = self.query("inspect", "--event", "e3")["rows"][0]
+                    self.assertEqual((item["t"], item["from"], item["sim"], item["tick"], item["data"]["nested"]),
+                                     (26.39, 25.39, 42, 3, 598))
+                    self.assertEqual(next(self.pages("motion"))["t"], 25.39)
+                    self.assertEqual(next(self.pages("object", "Door"))["t"], 26.39)
+                    self.assertIn(26.39, [row["t"] for row in self.pages("summarize", "--limit", "1")])
+                    self.assertEqual(list(self.pages("coverage", "--sources")), [])
+                    tracks = {row["track"]: row for row in self.pages("coverage")}
+                    self.assertEqual(tracks["diagnostics"]["last_observed_s"], 26.39)
+                    self.assertEqual(tracks["markers"]["last_event"], "e6")
+                    self.assertEqual(list(self.pages("read", "--from", "29", "--to", "30")), [])
+                    self.assertTrue(self.query("impact", "e8", "e9", "e10", "e11")["missing_end"])
+                    m["recovery"]["retained_from_s"] = origin + .01
+                    self.write(m)
+                    with self.assertRaisesRegex(ValueError, "damaged"):
+                        self.query("show")
+
+    def test_states_and_spacing(self):
+        damaged = dict(state="damaged", reason="checksum")
+        unknown = dict(state="uncommitted", reason="no_checkpoint")
+        for rejected in ([], [damaged], [unknown], [damaged, unknown]):
+            m = recovered(self.folder, origin=0, source="manual", stop=True)
+            m["recovery"].update(rejected=rejected, checkpoint_ends_us=[28_390_000])
+            m.update(drops=2, gaps=dict(keys=2), loss_windows=dict(keys=dict(
+                reason="track_limit", first=1, last=4, ranges=[[1, 2], [3, 4]], at_most=True)))
+            self.write(m)
+            overview = self.query("show")
+            self.assertEqual(overview["finalization"], "interrupted")
+            self.assertEqual(overview["recovery"]["rejected"], rejected)
+            self.assertIsNone(overview["recovery"]["recent_max_checkpoint_span_s"])
+            self.assertEqual(overview["recovery"]["checkpoint_intervals"], 0)
+            keys = next(r for r in self.pages("coverage") if r["track"] == "keys")
+            self.assertEqual(keys["gap_intervals_s"], [[1, 2], [3, 4]])
+            self.assertTrue(keys["lost_at_most"])
+            self.assertEqual(clips.execute(pw.parse(["clip", "list"]), self.root)["rows"][0]["ended_early"], "interrupted")
+
+    def test_reject_inconsistent_claims(self):
+        for update in (dict(missing_end=False), dict(missing_duration_s=0), dict(termination="crash"),
+                       dict(source="unknown"), dict(verified_through_s=29), dict(retained_from_s=-1),
+                       dict(retained_from_s=1e15), dict(retained_from_s=.0000001),
+                       dict(checkpoint_ends_us=[True]), dict(checkpoint_ends_us=[3, 2, 28_390_000]),
+                       dict(rejected=[dict(state="damaged", reason="private")]),
+                       dict(rejected=[dict(state="verified", reason="checksum")]),
+                       dict(rejected=[dict(state="damaged", reason="checksum", track="keys")]),
+                       dict(rejected=[dict(state="damaged", reason="checksum")]*5)):
+            m = recovered(self.folder)
+            m["recovery"].update(update)
+            self.write(m)
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.query("show")
+        for update in (dict(schema=4), dict(ended_early="memory"), dict(save=0), dict(marker_seq=0),
+                       dict(blocks=[], data_bytes=0), dict(duration=5), dict(recovery=None),
+                       dict(drops=1, gaps={"keys": 1}), dict(recovered_utc="invalid")):
+            m = recovered(self.folder)
+            m.update(update)
+            self.write(m)
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.query("show")
+
+    def test_press_proof_and_restricted_grant(self):
+        for state in ("post_play", "before_press", "unverified", "verified"):
+            m = recovered(self.folder, origin=0, source="f9", press=state)
+            show = self.query("show")
+            self.assertEqual(show["recovery"]["press"], state)
+            self.assertNotIn("checkpoint_intervals", show["recovery"])
+            if state != "verified":
+                self.assertIsNone(show["save"])
+                with self.assertRaisesRegex(ValueError, "unavailable"):
+                    self.query("read", "--at", "save")
+                continue
+            self.assertEqual(show["save"], 26.39)
+            self.assertEqual([r["seq"] for r in self.query("read", "--at", "save")["rows"]], [6, 7])
+            m["marker_seq"] = 5
+            self.write(m)
+            with self.assertRaises(ValueError):
+                self.query("show")
+            m["marker_seq"] = 6
+            self.write(m)
+            self.grant("markers,diagnostics")
+            data = self.folder / "blocks.bin"
+            with data.open("r+b") as stream:
+                stream.seek(m["blocks"][2]["offset"])
+                stream.write(b"BAD!")
+            with patch.object(clips, "read_block", wraps=clips.read_block) as spy:
+                visible = self.query("show")
+                self.assertIsNone(visible["save"])
+                self.assertNotIn("press", visible["recovery"])
+                self.assertNotIn("tail_actual", visible)
+                self.assertEqual(list(self.pages("object", "Gate")), [])
+                self.assertNotIn("markers", str(list(self.pages("coverage"))))
+                self.assertNotIn("save", str(list(self.pages("motion"))))
+                self.assertFalse(any(call.args[1]["track"] in ("diagnostics", "markers") for call in spy.call_args_list))
+            self.grant("")
+            with self.assertRaisesRegex(ValueError, "damaged"):
+                list(self.pages("coverage"))
+
+
+    def test_delayed_diagnostic_and_coverage_cursor(self):
+        m = recovered(self.folder)
+        b = m["blocks"][2]
+        b["from"] = 26
+        with (self.folder / "blocks.bin").open("r+b") as stream:
+            stream.seek(b["offset"] + 32)
+            stream.write((597_610_000).to_bytes(8, "little"))
+        self.write(m)
+        before = self.query("read", "--tracks", "diagnostics", "--from", "25.3", "--to", "25.4", "--fields", "seq")
+        self.assertEqual(before["rows"][0]["seq"], 4)
+        self.assertEqual(self.query("inspect", "--event", "e4", "--fields", "seq")["rows"][0]["t"], 25.39)
+        with patch.object(clips, "read_block", wraps=clips.read_block) as spy:
+            page = self.query("coverage")
+            self.assertEqual({c.args[1]["track"] for c in spy.call_args_list},
+                             {r["track"] for r in page["rows"] if r.get("count")})
+        self.grant("diagnostics")
+        with self.assertRaisesRegex(ValueError, "cursor"):
+            self.query("coverage", "--cursor", page["next"])
+        self.assertNotIn("checkpoint_intervals", self.query("show")["recovery"])
+        self.assertNotIn("rejected", self.query("show")["recovery"])
+
+    def test_store_inspector_recovery_envelope(self):
+        import subprocess
+        m = recovered(self.folder)
+        def inspect():
+            script = Path(__file__).resolve().parents[1] / "tools/Inspect-ClipStore.ps1"
+            done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                   str(script), "-Root", str(self.root)], timeout=20, capture_output=True, check=True)
+            return done.stdout
+        self.assertIn(b"indexed (recovered)", inspect())
+        m = self.door()
+        self.assertIn(b"indexed (recovered)", inspect())
+        for broken in (None, dict(recent=[]), dict(recent=[{}] * 65, changes=[])):
+            self.write(dict(m, recovery=dict(m["recovery"], evidence=broken)))
+            self.assertIn(b"invalid manifest", inspect())
+        m["recovery"]["missing_end"] = False
+        self.write(m)
+        self.assertIn(b"invalid manifest", inspect())
+        # Recovery's own files belong to an unfinished recording only while its journal is there.
+        m["recovery"]["missing_end"] = True
+        self.write(m)
+        stage = "recover-" + "a" * 32
+        (self.folder / (stage + ".bin")).write_bytes(b"x")
+        self.assertIn(b"unrecognized", inspect())
+        (self.folder / "journal.bin").write_bytes(b"x")
+        (self.folder / (stage + "-639344145055120000.json")).write_bytes(b"x")
+        self.assertIn(b"interrupted or in use", inspect())
+        (self.folder / "other.bin").write_bytes(b"x")
+        self.assertIn(b"unrecognized", inspect())
+
+    def test_intervening_gap_preserves_observations(self):
+        for gap in (True, False):
+            recovered(self.folder, custom=True, gap=gap)
+            events = list(self.pages("summarize"))
+            wheel = [r["count"] for r in events if r.get("event") == "wheel_burst"]
+            self.assertEqual(wheel, [1, 1] if gap else [2])
+            views, = [r["views"] for r in events if "views" in r]
+            self.assertEqual(views["@c1"]["pawn"], [1, 2, 3])
+            snapshots = [r for r in events if r.get("event") == "snapshot"]
+            self.assertEqual(len(snapshots), 2)
+            self.assertEqual("before" in snapshots[-1], not gap)
+            source, = self.pages("coverage", "--sources")
+            self.assertEqual(source["ranges"], 2 if gap else 1)
+
+    def door(self, opened=True, **extra):
+        """The same log in both variants. Only the recorded door differs."""
+        def fact(seq, t, locked, **kw):
+            return dict(seq=seq, t=t, event="fact", data=dict(name="door", peer="standalone", world="w", pawn="Hero",
+                        schema="locked:bool", version=1, fields=dict(locked=locked, uses=2, **kw)))
+        tracks = {"keys": [dict(seq=401, t=22.81, event="down", key="E")],
+                  "adapters": [fact(399, 22.8, True), fact(406, 22.86, not opened, **({} if opened else dict(jammed=True)))],
+                  "contacts": [dict(seq=417, t=23.4, event="block", data=dict(object="DoorA"))],
+                  "diagnostics": [dict(seq=420, t=23.5, event="warning", count=3, last=23.9, scope="shared/unknown",
+                                       data=dict(category="Log", message="PRIVATE TEXT"))]}
+        return incident(self.folder, tracks, (401, 406, 417, 420), [(399, 406)], **extra)
+
+    def chosen(self):
+        """The selection before the reply's limit shortens it, in the order in which it is shown."""
+        rows = clips.Clip(self.root, self.key).last_evidence()["rows"]
+        return sorted(rows, key=lambda row: (row["s"], int(row["id"][1:])))
+
+    def test_same_log_different_game(self):
+        shown = {}
+        for opened in (True, False):
+            self.door(opened)
+            show = self.query("show")
+            self.assertEqual(show["evidence"], "selected, age_s is before the verified end")
+            rows = self.chosen()
+            self.assertEqual([row["id"] for row in rows], ["e401", "e406", "e417", "e420"])
+            key, change, contact, log = rows
+            self.assertIn(change, show["rows"])
+            self.assertEqual(key, dict(id="e401", track="keys", s=22.81, age_s=1.19, event="down", key="E"))
+            self.assertEqual((change["since"], change["since_s"], change["of"], change["age_s"]), ("e399", 22.8, "door", 1.14))
+            self.assertEqual((contact["of"], contact["age_s"]), ("DoorA", .6))
+            self.assertEqual((log["scope"], log["count"], log["s"], log["last_s"], log["age_s"]),
+                             ("shared/unknown", 3, 23.5, 23.9, .1))
+            self.assertNotIn("PRIVATE", compact_reply := json.dumps(show))
+            self.assertNotIn("crash", compact_reply.lower())
+            self.assertIsNone(show["recovery"]["missing_duration_s"])
+            for row in rows:
+                self.assertEqual(self.query("inspect", "--event", row["id"])["rows"][0]["seq"], int(row["id"][1:]))
+            self.assertNotIn("rows", self.query("show", "--build"))
+            shown[opened] = rows
+        self.assertEqual(shown[True][1]["changed"], dict(locked=[True, False]))
+        self.assertEqual(shown[False][1]["changed"], dict(jammed=[None, True]))
+        self.assertEqual([r for r in shown[True] if r["track"] != "adapters"],
+                         [r for r in shown[False] if r["track"] != "adapters"])
+        # The same rows in a recording which ended normally make no claim of an interruption.
+        m = self.door()
+        del m["recovery"], m["ended_early"]
+        m.update(schema=4, save=24)
+        self.write(m)
+        show = self.query("show")
+        self.assertFalse({"evidence", "ended_early", "missing_end", "recovery"} & show.keys())
+        self.assertNotIn("age_s", str(show))
+
+    def test_evidence_obeys_the_grant_before_it_reads(self):
+        m = self.door()
+        full = self.chosen()
+        for hidden in ("diagnostics", "keys", "adapters", "contacts"):
+            self.grant(hidden)
+            # A hidden block which cannot be read must not matter.
+            data = bytearray((self.folder / "blocks.bin").read_bytes())
+            block = next(b for b in m["blocks"] if b["track"] == hidden)
+            clean = bytes(data)
+            data[block["offset"] + clips.RECORD.size] ^= 255
+            (self.folder / "blocks.bin").write_bytes(data)
+            with patch.object(clips, "read_block", wraps=clips.read_block) as spy:
+                show = self.query("show")
+            self.assertNotIn(hidden, {call.args[1]["track"] for call in spy.call_args_list})
+            self.assertEqual(self.chosen(), [row for row in full if row["track"] != hidden])
+            self.assertTrue(show["rows"])
+            self.assertNotIn(hidden, json.dumps(show))
+            (self.folder / "blocks.bin").write_bytes(clean)
+        self.grant("keys,adapters,contacts,diagnostics")
+        show = self.query("show")
+        self.assertEqual((show["rows"], show["evidence"]), ([], "none visible"))
+
+    def test_five_examples_keep_a_place_for_an_older_fault(self):
+        def rows(track, first):
+            return [dict(seq=first + i, t=10 + first / 10 + i / 100, event=kind) for i, kind in enumerate(("one", "two"))]
+        tracks = {"diagnostics": [dict(seq=3, t=2, event="blueprint", data=dict(scope="world", object="Lamp")),
+                                  dict(seq=90, t=21, event="warning", scope="shared/unknown")],
+                  "markers": [dict(seq=5, t=3, event="bookmark")],
+                  **{track: rows(track, n) for track, n in (("anim", 10), ("fx", 20), ("gas", 30), ("actors", 40))}}
+        recent = (3, 5, 10, 11, 20, 21, 30, 31, 40, 41, 90)
+        incident(self.folder, tracks, recent)
+        ids = lambda: [row["id"] for row in self.chosen()]
+        self.assertEqual(ids(), ["e3", "e31", "e40", "e41", "e90"])
+        self.assertEqual(self.chosen()[0]["scope"], "world")
+        self.assertIn("e3", [row["id"] for row in self.query("show")["rows"]])
+        self.grant("diagnostics")
+        self.assertEqual(ids(), ["e21", "e30", "e31", "e40", "e41"])
+        # Five newer examples which are not shared take no place from the older ones.
+        self.grant("diagnostics,gas,actors,fx")
+        self.assertEqual(ids(), ["e5", "e10", "e11"])
+
+    def test_snapshots_need_the_track_which_caused_them(self):
+        def gate(seq, t, event, opened, related):
+            return dict(seq=seq, t=t, event=event, data=dict(object="Gate", uid=1, lifetime=2, bOpen=opened,
+                        pos=[t, 0, 0], related=related, **{"class": "Gate_C"}))
+        tracks = {"markers": [dict(seq=7, t=5, event="bookmark"), dict(seq=9, t=6, event="bookmark")],
+                  "contacts": [dict(seq=1, t=1, event="block"), dict(seq=3, t=2, event="block")],
+                  "objects": [gate(2, 1, "incident", False, 1), gate(4, 2, "incident", True, 3),
+                              gate(8, 5, "bookmark", True, 7), gate(10, 6, "bookmark", False, 9)]}
+        incident(self.folder, tracks, (3, 4, 9, 10), [(2, 4), (8, 10)])
+        for hidden, ids, since in (("", ["e3", "e4", "e9", "e10"], "e8"), ("markers", ["e3", "e4"], "e2"),
+                                   ("contacts", ["e9", "e10"], "e8"), ("contacts,markers", [], None),
+                                   ("objects", ["e3", "e9"], None)):
+            self.grant(hidden)
+            rows = self.chosen()
+            self.assertEqual([row["id"] for row in rows], ids, hidden)
+            self.assertEqual([row["since"] for row in rows if "since" in row], [since] if since else [])
+            if since:
+                self.assertEqual(next(row for row in rows if "since" in row)["changed"],
+                                 dict(bOpen=[True, False] if since == "e8" else [False, True]))
+
+    def test_changes_are_compared_again(self):
+        def snapshot(seq, t, value, tick, through, **kw):
+            return dict(seq=seq, t=t, tick=tick, event="snapshot", data=dict(dict(name="s", peer="@c1", world="w",
+                        generation=1, status="ok", through_tick=through, fields=dict(hp=value)), **kw))
+        good = [snapshot(1, 10, 5, 100, 109), snapshot(2, 11, 4, 110, 110)]
+        def show(rows, **meta):
+            incident(self.folder, {"adapters": rows}, (), [(1, 2)], **meta)
+            return self.query("show")
+        row, = show(good)["rows"]
+        self.assertEqual((row["changed"], row["peer"], row["world"]), (dict(hp=[5, 4]), "@c1", "w"))
+        gap = dict(drops=1, gaps=dict(adapters=1), loss_windows=dict(adapters=dict(first=10.5, last=10.5, reason="track_limit")))
+        for rows, meta in ((good, gap), ([good[0], snapshot(2, 11, 4, 112, 112)], {}),
+                           ([good[0], snapshot(2, 11, 5, 110, 110)], {}),
+                           *(([good[0], snapshot(2, 11, 4, 110, 110, **wrong)], {}) for wrong in (
+                               dict(peer="@s"), dict(world="v"), dict(generation=2), dict(status="missing"),
+                               dict(truncated=True), dict(clipped=True), dict(name="other")))):
+            reply = show(rows, **meta)
+            self.assertEqual((reply["rows"], reply["unconfirmed_changes"]), ([], 1))
+        late = dict(drops=1, gaps=dict(adapters=1), loss_windows=dict(adapters=dict(first=12, last=12, reason="track_limit")))
+        self.assertEqual(len(show(good, **late)["rows"]), 1)
+        # An action's value belongs to one possession, and true is not 1.
+        press = [dict(seq=1, t=1, event="value", action="Use", value=[0, 0, 0]),
+                 dict(seq=2, t=2, event="value", action="Use", value=[1, 0, 0])]
+        incident(self.folder, {"actions": press}, (), [(1, 2)], baseline=dict(actions=dict(possession=1, body_kind="pawn")))
+        self.assertEqual(self.query("show")["rows"][0]["changed"], dict(value=[[0, 0, 0], [1, 0, 0]]))
+
+    def test_false_references_are_refused(self):
+        def change(**update):
+            m = self.door()
+            ref = m["recovery"]["evidence"]["recent"][0]
+            ref.update(update)
+            return m
+        for update in (dict(seq=402), dict(s=22.82), dict(track="input"), dict(event="up"), dict(event="axis"),
+                       dict(block=9), dict(block=-1), dict(block=1), dict(block=True), dict(s=25), dict(event="x" * 65),
+                       dict(text="private")):
+            self.write(change(**update))
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                self.query("show")
+        for edit in (lambda e: e.pop("changes"), lambda e: e.update(more=1), lambda e: e["recent"].reverse(),
+                     lambda e: e["recent"].append(e["recent"][-1]), lambda e: e["changes"].append(e["changes"][0]),
+                     lambda e: e["changes"][0].reverse(), lambda e: e["changes"][0].pop(),
+                     lambda e: e["changes"][0].__setitem__(0, e["recent"][0]), lambda e: e.update(recent=None)):
+            m = self.door()
+            edit(m["recovery"]["evidence"])
+            self.write(m)
+            with self.assertRaises(ValueError):
+                self.query("show")
+
+    def crowded(self, name="M", note="", network=True):
+        """A recovered clip whose overview has as much to say as the format allows."""
+        fact = lambda seq, t, locked: dict(seq=seq, t=t, event="fact", data=dict(name="Door_" + "x" * 60, peer="standalone",
+                                           world="w", fields={"a" * 48: "b" * 40 + str(locked), "c" * 40: locked}))
+        press = lambda seq, t, value: dict(seq=seq, t=t, event="value", action="IA_" + "y" * 60, value=[value, 0, 0])
+        tracks = {track: [dict(seq=10 * n + i, t=10 + n / 2 + i / 10, event=f"kind_{i}_" + "k" * 50) for i in (1, 2)]
+                  for n, track in enumerate(sorted(clips.TRACKS - {"adapters", "actions", "diagnostics"}), 10)}
+        tracks.update(adapters=[fact(701, 21, True), fact(702, 22, False)], actions=[press(711, 21, 0), press(712, 22, 1)],
+                      diagnostics=[dict(seq=3, t=1.5, event="blueprint", count=40, last=9.25, scope="shared/unknown",
+                                        data=dict(object="BP_" + "z" * 60, message="PRIVATE"))])
+        recent = sorted(row["seq"] for track, rows in tracks.items() if track not in ("adapters", "actions") for row in rows)
+        views = {alias: dict(seat=alias, transport="dedicated", status="ok", WorldId="w" * 12, PIEInstance=n,
+                             NetPktLag=60, NetPktLoss=5, NetPktIncomingLagMin=30, NetPktIncomingLagMax=90)
+                 for n, alias in enumerate(["@s", *(f"@c{i}" for i in range(1, 9))])} if network else None
+        return incident(self.folder, tracks, recent, [(701, 702), (711, 712)], map=name, drops=99,
+                        gaps=dict(keys=99), loss_windows=dict(keys=dict(first=1, last=2, reason="track_limit", at_most=True)),
+                        action_name_conflicts=dict(actions=dict(names=["n" * 60 + str(i) for i in range(8)], more=True)),
+                        **(dict(network=views) if network else {})), (self.folder / "shared.json").write_text(
+                            json.dumps(dict(revision="1", exclude="", note=note)))
+
+    def test_an_overview_shows_at_most_five_rows(self):
+        self.crowded(network=False)
+        rows = clips.Clip(self.root, self.key).last_evidence()["rows"]
+        self.assertEqual((len(rows), rows[0]["id"], rows[1]["id"], rows[-1]["id"]), (5, "e3", "e702", "e712"))
+
+    def test_build_escaped_text_always_gets_shorter(self):
+        m, _ = self.crowded(network=False)
+        for field in ("project", "world", "engine", "revision", "plugin", "build"):
+            m[field] = "\U0001f680" * 64
+        m["recovery"].update(rejected=[dict(state="damaged", reason="compression")] * 4,
+                             rejected_truncated=True)
+        self.write(m)
+        shorten = clips.Clip.shorten
+        sizes = []
+
+        def checked(clip, result, build, multiplayer):
+            before = len(clips.compact(result))
+            shorten(clip, result, build, multiplayer)
+            sizes.append(len(clips.compact(result)))
+            self.assertLess(sizes[-1], before)
+
+        # Halving can also remove exactly three ASCII bytes and add three dots.
+        checked(clips.Clip(self.root, self.key), {"map": "\U0001f680abcd"}, True, False)
+        with patch.object(clips.Clip, "shorten", checked):
+            show = self.query("show", "--build")
+        self.assertTrue(sizes)
+        self.assertTrue(clips.fits(show, 1024))
+        self.assertTrue(show["missing_end"])
+        self.assertEqual(show["recovery"]["verified_through_s"], 24)
+
+    def test_a_shortened_overview_keeps_the_warning(self):
+        seen = set()
+        for size, letter in ((4, "M"), (600, "M"), (1000, "M"), (400, "\u0428")):
+            for note, network in (("", False), ("n" * 2000, True)):
+                m, _ = self.crowded(letter * size, note, network)
+                m["recovery"].update(rejected=[dict(state="damaged", reason="compression")] * 4, rejected_truncated=True)
+                self.write(m)
+                for hidden in ("", "diagnostics", "markers,keys,adapters", "peers,actions,diagnostics"):
+                    grant = dict(revision="1", exclude=hidden, note=note)
+                    (self.folder / "shared.json").write_text(json.dumps(grant))
+                    for options in ([], ["--build"], *([["--multiplayer"]] if network and "peers" not in hidden else [])):
+                        with self.subTest(size=size, letter=letter, note=len(note), hidden=hidden, options=options):
+                            show = self.query("show", *options)
+                            self.assertTrue(clips.fits(show, 1024 if "--build" in options and not network else 2048))
+                            self.assertEqual((show["ended_early"], show["missing_end"]), ("interrupted", True))
+                            self.assertEqual(show["recovery"]["verified_through_s"], 24)
+                            self.assertIsNone(show["recovery"]["missing_duration_s"])
+                            self.assertNotIn("PRIVATE", json.dumps(show))
+                            self.assertFalse([t for t in hidden.split(",") if t and f'"{t}"' in json.dumps(show)])
+                            if options == ["--build"]:
+                                continue
+                            rows = show["rows"]
+                            self.assertTrue(1 <= len(rows) <= 5)
+                            if "diagnostics" not in hidden:
+                                self.assertEqual(rows[0]["id"], "e3")
+                            seen.add(len(rows))
+                            if size == 4 and not note and "shortened" not in show:
+                                continue
+                            self.assertTrue(show["shortened"])
+                            command = show["follow_up"]
+                            self.assertTrue(command.startswith(clips.own_command() + " clip read " + self.key + " --from "))
+                            start = command.split(" --from ")[1]
+                            found = {row["seq"] for row in self.pages("read", "--from", start, "--fields", "seq")}
+                            whole = clips.Clip(self.root, self.key).last_evidence()["rows"]
+                            self.assertLessEqual({int(row["id"][1:]) for row in whole}, found)
+        self.assertIn(5, seen)
+        self.assertGreater(len(seen), 1)
+
+    def test_the_follow_up_runs_as_printed(self):
+        import subprocess
+        store = self.root / "PawnWire/Clips"
+        self.folder = store / self.key
+        self.crowded("M" * 200, "n" * 2000)
+        self.grant("diagnostics")
+        show = clips.Clip(store, self.key).show()
+        done = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", show["follow_up"]],
+                              cwd=Path(__file__).resolve().parents[1], env=dict(os.environ, LOCALAPPDATA=str(self.root)),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("interrupted", done.stdout)
+        self.assertIn(" seq=701 ", done.stdout)
+
+    def test_only_a_recovered_overview_has_the_larger_limit(self):
+        m, _ = self.crowded("M" * 200, "n" * 300, network=False)
+        self.assertGreater(len(clips.render(self.query("show"), True)), 1100)
+        self.assertTrue(clips.fits(self.query("show", "--build"), 1024))
+        del m["recovery"], m["ended_early"]
+        m.update(schema=4, save=24)
+        self.write(m)
+        self.assertTrue(clips.fits(self.query("show"), 1024))
+        self.assertNotIn("follow_up", self.query("show"))
+
+    def test_ambiguous_visible_event(self):
+        recovered(self.folder, duplicate=True)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.query("inspect", "--event", "e6")
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.query("show")
+        self.grant("objects")
+        self.assertEqual(self.query("inspect", "--event", "e6")["rows"][0]["track"], "markers")
+        recovered(self.folder, origin=0, source="f9", press="verified", duplicate=True)
+        with self.assertRaisesRegex(ValueError, "anchor"):
+            self.query("read", "--at", "save")

@@ -133,6 +133,7 @@ void FRecorder::PawnTrial()
         {
             auto Clip=NewClip(Cut);
             Clip->Press=Clip->Mark=Cut+30;
+            Clip->bAfterPlay=true;
             UE_LOG(LogTemp,Display,TEXT("PW_PAWN_CUT %d %s"),Cut,*Clip->Id);
             if (Writer.WriteHistory(Clip,{Car,Walker},Clip->Press)) Complete(Clip,Clip->Press);
             else { --Pending; UE_LOG(LogTemp,Error,TEXT("Pawn trial save failed")); }

@@ -25,6 +25,12 @@ namespace PawnWire
 void FRecorder::SetKeys(bool Enable)
 {
     if (bKeys == Enable) return;
+    if (Copies())
+    {
+        if (Current && InPlay()) Seal(FPlatformTime::Seconds());
+        ResetProtection();
+        if (Current) { Current->Keys.Reset(); Current->Pad.Reset(); }
+    }
     bKeys = Enable;
     ++InputEpoch;
     Probes.Previous.Reset();
@@ -46,7 +52,8 @@ void FRecorder::InputFocus(bool Private)
     Probes.Previous.Reset();
     Held.Reset();
     if (bKeys) Add(Make(TEXT("keys"),Private ? TEXT("reset") : TEXT("resume"),TEXT("focus")));
-    Add(Make(TEXT("actions"),TEXT("reset"),TEXT("focus")));
+    // Before the first pawn there are no actions to reset, and the Reader refuses such a row without an owner.
+    if (Possession) Add(Make(TEXT("actions"),TEXT("reset"),TEXT("focus")));
 }
 
 void FRecorder::Button(FKey Key,bool Down,FName Source)

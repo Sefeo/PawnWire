@@ -18,6 +18,7 @@ import traceback
 import uuid
 
 from cli import pw
+from tests import report_block
 from tests.art_recheck_live import Stock, anchors, spawn_owner
 from tests.live import check, command, session
 
@@ -45,11 +46,13 @@ def launch(engine, host, mode, out):
             f"-PawnWire -PawnWireTestHost -PawnWireDrive -PawnWireSetup -PawnWireBenchmark -PawnWireLifetime=900{extra} "
             f'-abslog="{log}" -PawnWireTruthFile="{truth}" '
             '-ExecCmds="t.MaxFPS 60,Automation RunTests PawnWire.TestHost.Benchmark" '
-            '-TestExit="Automation Test Queue Empty"')
+            '-TestExit="Automation Test Queue Empty" ' + " ".join(report_block.FLAGS))
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = 0
-    return subprocess.Popen(line, startupinfo=startup), log, truth
+    editor = subprocess.Popen(line, startupinfo=startup)
+    report_block.wait_blocked(editor.pid)
+    return editor, log, truth
 
 
 def ready(editor, timeout=240):
@@ -405,6 +408,7 @@ def verify(args):
             editor.wait(120)
         except Exception as error:
             print("closing by process id:", error)
+            report_block.end_reporter(editor.pid)
             editor.kill()
             editor.wait(60)
     problems = log_problems(log)

@@ -264,7 +264,7 @@ def write(clip, args):
     if not (type(meta["duration"]) in (float, int) and math.isfinite(meta["duration"])
             and 0 <= start < end <= meta["duration"] and end - start <= 30):
         raise ValueError("select a positive draft window up to 30 seconds within the clip")
-    issues = set()
+    issues = {"interrupted_recording"} if clip.recovery else set()
     rows = window(clip, start, end, issues)
     if meta["drops"] != 0:
         issues.add("lost_or_unknown_rows")

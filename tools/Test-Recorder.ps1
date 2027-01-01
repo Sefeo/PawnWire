@@ -8,6 +8,7 @@ param(
     [switch]$Ticks      # instead of the usual run: only approved reports reach a recording of every tick
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 if ($WindowSeconds -and ($Ticks -or $Multiplayer)) {throw "Run the Custom window trial separately."}
 if ($Ticks -and $Multiplayer) { throw 'Use -Ticks and -Multiplayer in separate runs.' }
 $project = (Resolve-Path -LiteralPath "$HostRoot/$ProjectName.uproject").Path
@@ -35,6 +36,7 @@ $arguments = @(
         '-TestExit="Automation Test Queue Empty"'
     } else { '-ExecCmds="t.MaxFPS 60"' }
     ('-abslog="' + $log + '"')
+    $ReportBlock
 )
 # The editor inherits this. Start-Process -Environment would need PowerShell 7.
 $oldStore = $env:LOCALAPPDATA
@@ -57,6 +59,7 @@ try {
 Write-Output "Recorder-only test in $ProjectName process $($editor.Id)"
 $seen=$false
 try {
+    Wait-ReportBlock $editor
     while (!$editor.WaitForExit(300)) {
         $editor.Refresh()
         if ((Get-Date)-$editor.StartTime -gt [timespan]::FromSeconds(200+$WindowSeconds)) {throw "Test host timeout, inspect $log"}
@@ -67,10 +70,7 @@ try {
     }
 } finally {
     # A failed isolation check must not leave this disposable game running.
-    if (!$editor.HasExited) {
-        $editor.Kill()
-        if (!$editor.WaitForExit(30000)) { throw "Recorder host $($editor.Id) did not exit. Inspect $log" }
-    }
+    Stop-TestEditor $editor
 }
 if (!$seen) {throw 'Recorder did not load'}
 if ($editor.ExitCode) { throw "Editor exited with code $($editor.ExitCode)" }

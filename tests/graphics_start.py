@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from tests import warm
+from tests import report_block, warm
 
 
 def verdict(log, passed):
@@ -62,6 +62,7 @@ def main():
         if pid in warm.editors(path.name):
             warm.check_owner([pid])
             passed = False
+            report_block.end_reporter(pid)
             subprocess.run(["powershell", "-NoProfile", "-Command",
                             f"Stop-Process -Id {pid} -Force -ErrorAction Stop"], check=True, timeout=15)
             if pid in warm.editors(path.name):

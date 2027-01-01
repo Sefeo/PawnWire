@@ -8,6 +8,7 @@ param(
 )
 # Unlike the test suites, leave a playable offscreen game running for later commands.
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 $project = (Resolve-Path -LiteralPath "$HostRoot/$ProjectName.uproject").Path
 if (!(Test-Path -LiteralPath "$HostRoot/Plugins/PawnWire/Binaries/Win64/UnrealEditor-PawnWireBridge.dll")) {
     throw 'Build the disposable host with the Both or Bridge profile first.'
@@ -31,6 +32,7 @@ if ($running.Count) {
         if ($Setup) { '-PawnWireSetup' }
         if ($Screenshots) { '-PawnWireScreenshots' }
         '-ExecCmds="t.MaxFPS 50"'
+        $ReportBlock
     )
     $game = Start-Process -WindowStyle Hidden -PassThru -FilePath "$EngineRoot/Engine/Binaries/Win64/UnrealEditor.exe" -ArgumentList $arguments
 }
@@ -48,6 +50,7 @@ while ($timer.Elapsed.TotalSeconds -lt 120 -and !$game.HasExited) {
         ($Setup -and !$state.capabilities.setup)) {
         throw "PID $($game.Id) does not match the requested project or capabilities. Check describe."
     }
+    Wait-ReportBlock $game
     Write-Output "Ready PID=$($game.Id) map=$($state.map) drive=$($state.drive) batch=$($state.capabilities.batch) setup=$($state.capabilities.setup) modified=$([bool]$state.modified)"
     return
 }

@@ -40,6 +40,8 @@ static bool EqualOutput(FChunk& Block,double Start,FEncode Encode)
             Same=A.Index[I].Json.Equals(B.Index[I].Json,ESearchCase::CaseSensitive);
         A.Data.Reset();
         B.Data.Reset();
+        A.JournalLease.Reset();
+        B.JournalLease.Reset();
         if (Same && A.Index.Num())
         {
             TArray<uint8> Left,Right;

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.6.0-rc.1
+
+For Windows x64 with Unreal Editor 5.7, 5.8 and 5.9. See [what was tested](docs/validation.md#recovery-and-saving-in-16).
+
+- Recover a recording after Unreal crashes or is closed by force. **Check interrupted recordings** in the PawnWire menu checks what reached the disk, and recovers it as a private clip or discards it. The clip says that its end is missing.
+- **Recovered clips are format 5. PawnWire 1.5 and older cannot read them.** All other clips stay format 4. Update the plugin, CLI and standalone Reader together.
+- Optionally keep a disk copy of up to the last 30 seconds of history, for a crash that comes before you press a key. It is off each time the editor starts, unencrypted, limited to 32 MiB and deleted when Play ends normally.
+- `clip show` on a recovered clip lists up to five chosen rows before the verified end.
+- A save which could not be finished is tried again for up to 3 seconds when Unreal closes. What remains can be recovered.
+- Recordings now skip values whose names look private by the same rule as live reading. This adds names with `Email`, `Auth` or `Credential`, so a switch such as `bHasAuthority` is no longer recorded. Saved clips do not change.
+- A clip no longer contains an input reset from before the first pawn, which the Reader refused.
+
 ## 1.5.0-rc.1
 
 - Save much smaller clips, faster. The same ten minutes of test rows took 5.6 MB in 2 files instead of 44.8 MB in 4,575. Every clip is now format 4: one compressed `blocks.bin` beside `manifest.json`. **PawnWire 1.4 and older cannot read clips saved by this version.** Update the plugin, CLI and standalone Reader together. Clips of formats 1 to 3 stay readable.

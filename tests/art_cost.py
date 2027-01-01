@@ -16,6 +16,7 @@ import sys
 import time
 
 from cli import pw
+from tests import report_block
 from tests.art_faults_live import launch, ready
 from tests.art_recheck_live import Stock
 from tests.live import check, command, session
@@ -156,6 +157,7 @@ def verify(args):
             editor.wait(120)
         except Exception as error:
             print("closing by process id:", error)
+            report_block.end_reporter(editor.pid)
             editor.kill()
             editor.wait(60)
     arms = {}

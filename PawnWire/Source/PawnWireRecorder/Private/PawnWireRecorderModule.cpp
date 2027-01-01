@@ -1,7 +1,11 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #include "WireRecorder.h"
+#include "WireRecovery.h"
 #include "WireSource.h"
 #include "WireToolbar.h"
+#include "GenericPlatform/GenericPlatformCrashContext.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/FileHelper.h"
 
 using namespace PawnWire;
 
@@ -9,9 +13,36 @@ using namespace PawnWire;
 #include "TestRecorder.inl"
 #include "RecorderPIE.inl"
 #include "CopyCommand.inl"
+#include "ExitTrial.inl"
 using FRecorderBase=ITestRecorder;
 #else
 using FRecorderBase=IRecorderModule;
+#endif
+
+#if PW_TEST_HOST
+// Says whether this editor may send anything to Epic: what the config holds, and the copy which the crash reporter
+// reads, also for an editor which is killed. The trials count a run only when all four are false.
+static void LogReportSettings()
+{
+    auto Config=[](const TCHAR* Section,const TCHAR* Key) -> const TCHAR*
+    {
+        bool Value=false;
+        if (!GConfig || !GConfig->GetBool(Section,Key,Value,GEditorSettingsIni)) return TEXT("unset");
+        return Value ? TEXT("true") : TEXT("false");
+    };
+    FString Context;
+    FFileHelper::LoadFileToString(Context,
+        *FGenericCrashContext::GetTempSessionContextFilePath(FPlatformProcess::GetCurrentProcessId()));
+    auto Reporter=[&Context](const TCHAR* Key) -> const TCHAR*
+    {
+        if (Context.Contains(FString::Printf(TEXT("<%s>false</%s>"),Key,Key))) return TEXT("false");
+        return Context.Contains(FString::Printf(TEXT("<%s>true</%s>"),Key,Key)) ? TEXT("true") : TEXT("unset");
+    };
+    UE_LOG(LogTemp,Display,TEXT("PW_REPORTS reports=%s usage=%s reporter_reports=%s reporter_usage=%s"),
+        Config(TEXT("/Script/UnrealEd.CrashReportsPrivacySettings"),TEXT("bSendUnattendedBugReports")),
+        Config(TEXT("/Script/UnrealEd.AnalyticsPrivacySettings"),TEXT("bSendUsageData")),
+        Reporter(TEXT("SendUnattendedBugReports")),Reporter(TEXT("SendUsageData")));
+}
 #endif
 
 class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<FRoster>
@@ -19,11 +50,18 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
     FRecorder Recorder;
     TSharedPtr<PawnWire::FToolbar> Toolbar;
     FTSTicker::FDelegateHandle Ticker;
-    bool Smoke=false;
+    bool Smoke=false, Started=false, Stopping=false;
+#if PW_TEST_HOST
+    bool ScanLogged=false;
+#endif
 
     FObservationSink& Initialize(bool WithBridge) override
     {
         PW_RECORDER_MEMORY();
+        Started=true;
+#if PW_TEST_HOST
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireTestHost"))) LogReportSettings();
+#endif
         if (!WithBridge)
         {
             Connect(Recorder);
@@ -38,6 +76,15 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
             Recorder.SetMode(Mode == TEXT("Full") ? EHistory::Full : Mode == TEXT("Lite") ? EHistory::Lite : EHistory::Off);
         if (GIsEditor && FSlateApplication::IsInitialized())
         {
+#if PW_TEST_HOST
+            if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireLeaveEach")))
+            {
+                const auto* Dialog=IConsoleManager::Get().FindConsoleVariable(TEXT("WindowsPlatformCrashContext.ForceCrashReportDialogOff"));
+                UE_LOG(LogTemp,Display,TEXT("PW_LEAVE done=%d crash_dialog_off=%d"),
+                    int32(PawnWire::Journal::LeaveEach()),int32(Dialog && Dialog->GetBool()));
+            }
+#endif
+            Recorder.FindInterrupted();
             Toolbar = MakeShared<PawnWire::FToolbar>(Recorder);
             Toolbar->GameFocused=[this]{ return Recorder.GameFocused && Recorder.GameFocused(); };
             Toolbar->Begin=[this]{ if(Recorder.BeginPlay) Recorder.BeginPlay(); };
@@ -45,6 +92,8 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
             FSlateApplication::Get().RegisterInputPreProcessor(Toolbar);
         }
 #if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+        if (GIsEditor && FApp::IsUnattended() && FParse::Param(FCommandLine::Get(),TEXT("PawnWireTestHost")))
+            FParse::Value(FCommandLine::Get(),TEXT("PawnWireExitCase="),ExitTrial::Case);
         Smoke = !GIsEditor && FApp::IsUnattended() &&
             FParse::Param(FCommandLine::Get(),TEXT("PawnWireTestHost")) &&
             ((!WithBridge && FParse::Param(FCommandLine::Get(),TEXT("PawnWireRecorderSmoke"))) ||
@@ -65,6 +114,17 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
 
     bool Poll(float)
     {
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+        if (!ExitTrial::Case.IsEmpty()) ExitTrial::Tick(Recorder);
+#endif
+#if PW_TEST_HOST
+        // The panel check reads this: the module started the header scan and its own ticker took the result.
+        if (!ScanLogged && Recorder.Interrupted() && !Recorder.Interrupted()->Scanning())
+        {
+            ScanLogged=true;
+            UE_LOG(LogTemp,Display,TEXT("PW_STARTUP interrupted=%d"),Recorder.Interrupted()->Items.Num());
+        }
+#endif
         if (!Consumer)
         {
             Recorder.Update();
@@ -149,6 +209,24 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
 
     void ShutdownModule() override
     {
+#if PW_TEST_HOST
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireExitTrial")))
+            UE_LOG(LogTemp,Display,TEXT("PW_EXIT Recorder unload stopped=%d objects=%d"),int32(Stopping),int32(UObjectInitialized()));
+#endif
+        StopBeforeExit();
+    }
+
+    void StopBeforeExit() override
+    {
+        if (!Started || Stopping) return;
+#if PW_TEST_HOST && WITH_DEV_AUTOMATION_TESTS
+        // Stands for a missed early stop, so that only the module's unload stops the capture.
+        if (ExitTrial::Case==TEXT("late") && UObjectInitialized()) return;
+#endif
+        Stopping=true;
+#if PW_TEST_HOST && WITH_DEV_AUTOMATION_TESTS
+        TestRequest=nullptr;
+#endif
         FTSTicker::GetCoreTicker().RemoveTicker(Ticker);
         FWorldDelegates::OnWorldTickStart.RemoveAll(this);
         FWorldDelegates::OnWorldTickEnd.RemoveAll(this);
@@ -162,6 +240,10 @@ class FPawnWireRecorderModule final : public FRecorderBase, private TPlaySource<
 
         if(Consumer) Disconnect();
         Recorder.Shutdown();
+#if PW_TEST_HOST
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireExitTrial")))
+            UE_LOG(LogTemp,Display,TEXT("PW_EXIT Recorder stopped objects=%d"),int32(UObjectInitialized()));
+#endif
     }
 };
 

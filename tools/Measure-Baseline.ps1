@@ -1,6 +1,7 @@
 # Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 param([Parameter(Mandatory)][string]$EngineRoot,[Parameter(Mandatory)][string]$HostRoot)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 $project=(Resolve-Path "$HostRoot/WireTest.uproject").Path
 $profile=(Get-Content -Raw "$HostRoot/Plugins/PawnWire/profile.json" | ConvertFrom-Json).profile
 if($profile -notin 'Recorder','Bridge','Both'){throw 'Missing staged profile'}
@@ -13,8 +14,9 @@ foreach ($case in ([ordered]@{
 }).GetEnumerator()) {
     $disable=if($case.Key -ne 'absent'){'-DisablePlugins=AIAssistant,ModelContextProtocol,AllToolsets'}else{''}
     $log="$HostRoot/$($case.Key)-$([guid]::NewGuid()).log"
-    $argsList=@(('"' + $project + '"'),'-game -nullrhi -unattended -nosound -nosplash -NoLiveCoding -NoSourceControl -NoP4 -forcelogflush -seconds=30 -ExecCmds="t.MaxFPS 60"',$case.Value,$disable,('-abslog="'+$log+'"'))
+    $argsList=@(('"' + $project + '"'),'-game -nullrhi -unattended -nosound -nosplash -NoLiveCoding -NoSourceControl -NoP4 -forcelogflush -seconds=30 -ExecCmds="t.MaxFPS 60"',$case.Value,$disable,$ReportBlock,('-abslog="'+$log+'"'))
     $proc=Start-Process -WindowStyle Hidden -PassThru "$EngineRoot/Engine/Binaries/Win64/UnrealEditor.exe" -ArgumentList $argsList
+    Wait-ReportBlock $proc
     $cpu=$null
     while (!$proc.WaitForExit(250)) {
         if ((Get-Date)-$proc.StartTime -gt [timespan]::FromMinutes(4)) { throw "Timeout $log" }

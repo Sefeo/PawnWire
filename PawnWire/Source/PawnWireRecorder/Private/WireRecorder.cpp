@@ -1,5 +1,8 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #include "WireRecorder.h"
+#include "WireHistory.h"
+#include "Windows/WindowsHWrapper.h"
+#include "WireRecovery.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
 #include "Components/BoxComponent.h"
@@ -8,6 +11,8 @@
 #include "Interfaces/IPluginManager.h"
 #if PW_TEST_HOST
 #include "TestBlocker.h"
+#include "SealProbe.h"
+#include "KillTrial.h"
 #include "InputKeyEventArgs.h"
 #include "RenderTimer.h"
 #include "Engine/Engine.h"
@@ -158,6 +163,17 @@ int32 FRecorder::StoreObservation(FObservation E)
     }
     Current->Bytes += int32(Extra);
     if (!E.Seq) E.Seq = ++Sequence;
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+    if (Manual && Manual->ProbeSeals && E.View!=ECaptureView::Rolling)
+    {
+        SealProbe::Admission(E.Seq);
+        if (ProbeErrors && E.Track==TEXT("diagnostics") &&
+            (E.Kind==TEXT("blueprint") || E.Kind==TEXT("ensure") || E.Kind==TEXT("error")))
+            ProbeUrgent=true;
+    }
+    if (KillTrial::On())
+        KillTrial::Note(FString::Printf(TEXT("row %lld %d %s"),E.Seq,int32(E.View),*E.Track.ToString().ToLower()));
+#endif
     return Current->Rows.Add(MoveTemp(E));
 }
 
@@ -202,6 +218,7 @@ void FRecorder::Seal(double Now,double CutClock)
     TMap<FName,FGap> Carried;
     if (Network && World.IsValid() && World->GetNetMode()!=NM_Standalone)
         if (auto Net=Network()) LastNetwork=Net;
+    bool Submitted=false;
     if (Current && (Current->Rows.Num() || Current->Lost.Num() || Current->ManualLoss ||
                     Current->ActionsConflict.Count || Current->PeerConflict.Count))
     {
@@ -259,12 +276,21 @@ void FRecorder::Seal(double Now,double CutClock)
             for (const auto& C : Saving) Writer.Write(C, Current, FMath::Min3(Now,C->Mark+C->Tail,C->TailEnd));
             if (Mode != EHistory::Off)
             {
+                if (Copies()) { ProtectSeal(Now,false); Submitted=true; }
                 // From here the rows belong to the writer's pipe.
                 History.Add(Current);
                 Packing.Add(Current);
                 Writer.Pack(Current);
             }
         }
+    }
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+    ProbeUrgent=false;
+#endif
+    if (Copies() && !Submitted && Current)
+    {
+        Current->End=Now;
+        ProtectSeal(Now,bSealRejected);
     }
     ++ReportBlock; // Never extend a row after its chunk is sealed.
     Probes.TravelRows=0;
@@ -284,6 +310,9 @@ void FRecorder::Seal(double Now,double CutClock)
             Current->RecordSpan(Pair.Key,TEXT("recording_limit"),Pair.Value.From,Now,Pair.Value.Count);
         for (const auto& Action:Held)
             if (!Action.Value.IsNearlyZero()) Current->Held.Add(Action.Key,Action.Value);
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+        if (ProbeHeld) Current->Held.Add(TEXT("IA_Trial"),FVector::ForwardVector);
+#endif
         Current->Keys = Probes.Held;
         for (const auto& Axis:Probes.Previous)
             if (Axis.Value!=0) Current->Pad.Add(Axis.Key,Axis.Value);
@@ -299,10 +328,18 @@ void FRecorder::Seal(double Now,double CutClock)
         History.RemoveAt(0,1,EAllowShrinking::No);
     }
     SealUs+=(Clock()-Started)*1e6;
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+    if (Manual && Manual->ProbeSeals)
+        SealProbe::Game(FString::Printf(TEXT("seal %d %.9f %.3f %lld %lld"),++ProbeSeal,Now,
+            (Clock()-Started)*1e6,Writer.Queued(),Writer.Budget->Used.load()));
+    if (KillTrial::On()) KillTrial::Note(FString::Printf(TEXT("cut %.6f"),Now));
+#endif
 }
 
 void FRecorder::Clear()
 {
+    // Forgetting RAM (including late shutdown) is not proof of a clean exit.
+    if (Ring) Abandon(MoveTemp(Ring));
     Current.Reset();
     History.Reset();
     Packing.Reset();
@@ -321,6 +358,11 @@ void FRecorder::Clear()
 void FRecorder::Hooks(bool Enable)
 {
     if (bHooks == Enable) return;
+    if (!UObjectInitialized())
+    {
+        if (!Enable) DetachDiagnostics();
+        return;
+    }
     bHooks = Enable;
     DiagnosticsEnabled=Enable && Retains(TEXT("diagnostics"));
     if (Enable)
@@ -337,19 +379,27 @@ void FRecorder::Hooks(bool Enable)
     }
     else
     {
-        GLog->RemoveOutputDevice(this);
-        FBlueprintCoreDelegates::OnScriptException.RemoveAll(this);
+        DetachDiagnostics();
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
         CountEnsures();
-#else
-        FCoreDelegates::OnEnsureFailed.RemoveAll(this);
 #endif
-        FlushProbes(TEXT("end"));
+        if (World.IsValid()) FlushProbes(TEXT("end"));
         Unbind();
-        Listener->Owner = nullptr;
+        if (IsValid(Listener.Get())) Listener->Owner=nullptr;
         Listener.Reset();
         Drain();
     }
+}
+
+void FRecorder::DetachDiagnostics()
+{
+    bHooks=false;
+    DiagnosticsEnabled=false;
+    if (GLog) GLog->RemoveOutputDevice(this);
+    FBlueprintCoreDelegates::OnScriptException.RemoveAll(this);
+#if UE_VERSION_NEWER_THAN_OR_EQUAL(5, 8, 0)
+    FCoreDelegates::OnEnsureFailed.RemoveAll(this);
+#endif
 }
 
 void FRecorder::Enter(UWorld* W, const FString& Id, ACharacter* Pawn, int64 FrameNumber)
@@ -363,6 +413,8 @@ void FRecorder::EnterBody(UWorld* W,const FString& Id,APawn* Body,int64 FrameNum
     {
         Leave();
         if (!W) return;
+        // Travel. The seconds before it stay protected until they are older than the window.
+        if (Ring && Play && Ring->Play==Play && !PlayOver) CloseRing();
         Clear();
         World = W;
         Generation = Id;
@@ -418,7 +470,7 @@ void FRecorder::Remapped()
 
 void FRecorder::Leave()
 {
-    if (!World.IsValid() && !World.IsStale()) return;
+    if (!UObjectInitialized() || (!World.IsValid() && !World.IsStale())) return;
     Hooks(false);
     if (Current)
     {
@@ -466,6 +518,7 @@ void FRecorder::SetMode(EHistory New)
         Hooks(false);
         Close(Clock());
     }
+    ResetProtection();
     Clear();
     Mode = New;
     ++InputEpoch;
@@ -474,14 +527,253 @@ void FRecorder::SetMode(EHistory New)
     ResetReportSession();
 }
 
+void FRecorder::ResetProtection()
+{
+    // What a map change closed was made under the same choices.
+    for (auto& Old:Retiring)
+        if (!Old->Revoked.exchange(true)) Writer.Expire(Old);
+    if (!Ring) return;
+    Ring->Revoked=true;
+    Writer.Expire(Ring);
+    CloseRing();
+}
+
+void FRecorder::CloseRing()
+{
+    Ring->ClosedAt=Ended ? Ended : Clock();
+    Ring->Retry=Ring->ClosedAt+2;
+    Retiring.Add(MoveTemp(Ring));
+}
+
+// Leaves the files as an interrupted recording.
+void FRecorder::Abandon(TSharedPtr<Recent::FRing> Old)
+{
+    Old->Stopped=true;
+    Writer.Expire(MoveTemp(Old));
+}
+
+bool FRecorder::Critical() const
+{
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+    if (ProbeCritical) return true;
+#endif
+    return GIsCriticalError;
+}
+
+bool FRecorder::CanProtect() const
+{
+    return Mode!=EHistory::Off && HistorySeconds>=Recent::MinSeconds;
+}
+
+bool FRecorder::SetProtection(bool Enable)
+{
+    if (Enable==ProtectHistory) return true;
+    if (Enable)
+    {
+        if (!CanProtect()) return false;
+        // Close the block from before this choice first. Nothing of it may reach the disk.
+        if (Current && InPlay())
+        {
+            Drain();
+            FlushProbes(TEXT("boundary"));
+        }
+        if (Current && !Ended) Seal(Clock());
+        ProtectHistory=true;
+        return true;
+    }
+    ProtectHistory=false;
+    ResetProtection();
+    return true;
+}
+
+// Facts from the editor. EndPIE alone also follows a start which was cancelled, and a crash while Play ends never
+// reaches the last event.
+void FRecorder::ReportPlay(EPlayEvent Event)
+{
+    if (Event==EPlayEvent::Starting)
+    {
+        ++Play;
+        PlayEnding=PlayOver=false;
+        return;
+    }
+    if (Event==EPlayEvent::Ending)
+    {
+        PlayEnding=Play!=0;
+        return;
+    }
+    if (!PlayEnding) return;
+    PlayEnding=false;
+    PlayOver=true;
+    if (Ring && Ring->Play==Play) CloseRing();
+    for (auto& Old:Retiring) Old->Ended|=Old->Play==Play;
+}
+
+// Decides what becomes of history which is no longer written. The writer only carries it out.
+void FRecorder::TickClosing(double Now)
+{
+    for (int32 I=Retiring.Num()-1; I>=0; --I)
+    {
+        auto& Old=*Retiring[I];
+        if (Old.Gone)
+        {
+            Retiring.RemoveAt(I);
+            continue;
+        }
+        if (!Old.Revoked)
+        {
+            const bool Same=Old.Play==Play && !PlayOver;
+            if (Critical() || (!Old.Ended && !Same))
+            {
+                Abandon(Retiring[I]);
+                Retiring.RemoveAt(I);
+                continue;
+            }
+            if (Old.Ended)
+            {
+                if (!Old.Asked) Writer.Settle(Retiring[I]);
+                Old.Asked=true;
+                // Asked once more here, after its last work has run and just before the deletion is ordered.
+                if (!Old.Settled) continue;
+                Old.Revoked=true;
+                Old.Retry=Now;
+            }
+            else if (Now-Old.ClosedAt>=Old.Window)
+            {
+                Old.Revoked=true;
+                Old.Retry=Now;
+            }
+            else if (Now>=Old.Retry)
+            {
+                Old.Retry=Now+2;
+                Writer.Protect(Retiring[I],nullptr,Now,Old.Window,false);
+            }
+        }
+        if (Old.Revoked && Now>=Old.Retry)
+        {
+            Old.Retry=Now+2;
+            ++Old.Tries;
+            Writer.Expire(Retiring[I]);
+        }
+    }
+}
+
+// Closing the editor is no proof by itself. Only history whose Play has ended, or which was turned off, goes.
+void FRecorder::FinishClosing()
+{
+    if (Ring) Abandon(MoveTemp(Ring));
+    if (Retiring.IsEmpty()) return;
+    Writer.Flush();
+    for (auto& Old:Retiring)
+    {
+        if (!Old->Revoked)
+        {
+            if (Old->Ended && !Critical()) Old->Revoked=true;
+            else Old->Stopped=true;
+        }
+        Writer.Expire(Old);
+    }
+    Writer.Flush();
+    for (auto& Old:Retiring)
+    {
+        if (Old->Stopped || Old->Gone) continue;
+        FPlatformProcess::Sleep(.05f);
+        Writer.Expire(Old);
+        Writer.Flush();
+        if (!Old->Gone)
+            UE_LOG(LogTemp,Warning,TEXT("PawnWire: recent history %s could not be deleted. Discard it under interrupted recordings."),
+                *Old->Identity->Id);
+    }
+    Retiring.Reset();
+}
+
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+FString FRecorder::TrialCopy() const { return Ring && Ring->Through>0 ? Ring->Identity->Root : FString(); }
+
+// One frame of the cost trial. BlockTrial.inl names the columns.
+FString FRecorder::TrialSafety() const
+{
+    if (!Ring) return TEXT(",0,0,0,0,0,0,0,0,0,0,0,0,0");
+    return FString::Printf(TEXT(",%d,%lld,%lld,%lld,%lld,%lld,%d,%d,%d,%.3f,%.3f,%lld,%d"),Writer.HistoryJobs,
+        Journal::Micros(Clock()-Ring->Identity->Start),Ring->Through.load(),Writer.Queued(),Drops,Ring->Rejected.load(),
+        Ring->Made.load(),Ring->Retired.load(),Ring->Conflicts.load(),Ring->WriteMs.load(),Ring->RetireMs.load(),
+        Ring->Stored.load(),int32(Ring->Failed));
+}
+#endif
+
+FString FRecorder::ProtectionNote() const
+{
+    if (!CanProtect())
+        return Mode==EHistory::Off ? TEXT("Needs Lite, Full or Custom history.") : TEXT("Needs at least 3 s of history.");
+    return FString(TEXT("Up to 30 s and 32 MiB, unencrypted. Deleted when Play ends normally or you turn this off. "))+
+        (bKeys ? TEXT("Includes physical keys.") : TEXT("Turning Keys on adds physical keys to it."));
+}
+
+// Seconds since the end of what the copy holds.
+double FRecorder::DiskAge() const
+{
+    return FMath::Max(0.,(Ended ? Ended : Clock())-Ring->Identity->Start-Ring->Through.load()/1e6);
+}
+
+FString FRecorder::ProtectionStatus() const
+{
+    FString Result;
+    if (Copies())
+    {
+        if (HistorySeconds<Recent::MinSeconds) Result=TEXT("Disk history needs at least 3 s");
+        else if (!Ring) Result=PlayOver ? TEXT("Play has ended, no new disk history") : TEXT("Disk history waiting");
+        else if (Ring->Failed || Ring->CleanupPending) Result=TEXT("Disk history paused. Check storage and interrupted recordings.");
+        else
+        {
+            Result=FString::Printf(TEXT("Disk %.1f s"),Ring->Span.load()/1e6);
+            if (Ring->Through) Result+=FString::Printf(TEXT(", last checkpoint %.1f s ago"),DiskAge());
+            if (Ring->Requested>Ring->Acknowledged.load()) Result+=TEXT(" (expiry pending)");
+            if (Ring->Through<Ring->Clock.load() || Ring->Skipped) Result+=TEXT(" (behind or skipped)");
+        }
+    }
+    for (const auto& Old:Retiring)
+        if (Old->Revoked && !Old->Gone && Old->Tries>1)
+        {
+            if (!Result.IsEmpty()) Result+=TEXT(" | ");
+            Result+=TEXT("An earlier disk copy could not be deleted yet. Trying again. ");
+            Result+=Old->Marked ? TEXT("It can no longer be recovered.") : TEXT("Until then it could still be recovered.");
+            break;
+        }
+    return Result;
+}
+
+void FRecorder::ProtectSeal(double Now,bool Skip)
+{
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+    if (ProbeHold) return;
+#endif
+    if (Mode==EHistory::Off || HistorySeconds<Recent::MinSeconds || !Current || Now<Current->Start) return;
+    if (!Ring)
+    {
+        // The world may be left only after its Play has ended.
+        if (Skip || PlayOver || Current->Rows.IsEmpty()) return;
+        Ring=MakeShared<Recent::FRing>();
+        Ring->Play=Play;
+        Ring->Identity=SnapshotClip(Current->Start);
+    }
+    Writer.Protect(Ring,Current,Now,HistorySeconds,Skip);
+}
+
 TSharedPtr<FClip> FRecorder::NewClip(double Start)
+{
+    auto C=SnapshotClip(Start);
+    LastId=C->Id;
+    ++Pending;
+    return C;
+}
+
+TSharedPtr<FClip> FRecorder::SnapshotClip(double Start)
 {
     auto C = MakeShared<FClip>();
     C->Metadata.Pool = Writer.Budget;
     C->Id = Token().Left(16).ToLower();
-    LastId = C->Id;
     C->Root = FClipWriter::Directory() / C->Id;
     C->Project = FApp::GetProjectName();
+    C->CapturedUtc=FDateTime::UtcNow().ToIso8601();
     C->PluginVersion = IPluginManager::Get().FindPlugin(TEXT("PawnWire"))->GetDescriptor().VersionName;
     C->Build = FApp::GetBuildVersion();
     C->Revision = TEXT("unknown");
@@ -493,6 +785,12 @@ TSharedPtr<FClip> FRecorder::NewClip(double Start)
     C->World = Generation;
     if(Network) C->Network=Network();
     if (!C->Network && Ended) C->Network=LastNetwork;
+    if (C->Network)
+    {
+        FData Copy=MakeShared<FJsonObject>();
+        FJsonObject::Duplicate(C->Network,Copy);
+        C->Network=MoveTemp(Copy);
+    }
     if (Mode==EHistory::Custom)
     {
         // Keep multiplayer identity without retaining disabled peer settings.
@@ -511,7 +809,6 @@ TSharedPtr<FClip> FRecorder::NewClip(double Start)
     }
     C->Start = Start;
     C->InitialLoss = Drops;
-    ++Pending;
     return C;
 }
 
@@ -680,6 +977,7 @@ void FRecorder::Save()
     C->RequestedSeconds=HistorySeconds;
     C->HistoryReason=Reason();
     C->Press = Press;
+    C->bAfterPlay = !InPlay();
     C->MarkerSeq = Marker;
     C->Mark = Press;
     C->Tail = bTail && !Ended ? 3 : 0;
@@ -699,6 +997,14 @@ void FRecorder::SetSeconds(int32 Value)
     if (Locked() || Value<1 || Value>600 || Value==HistorySeconds) return;
     const double Now=Ended ? Ended : Clock();
     if (Begin) Begin=FMath::Max(Begin,Now-FMath::Min(HistorySeconds,Value));
+    if (Copies() && HistorySeconds<Recent::MinSeconds && Value>=Recent::MinSeconds && Current && InPlay()) Seal(Now);
+    if (Value<Recent::MinSeconds) ResetProtection();
+    else
+    {
+        if (Ring) Writer.Protect(Ring,nullptr,Now,FMath::Min(HistorySeconds,Value),false);
+        for (auto& Old:Retiring)
+            if (!Old->Revoked) Writer.Protect(Old,nullptr,Clock(),FMath::Min<int32>(Old->Window,Value),false);
+    }
     HistorySeconds=Value;
     if (Begin) Evict(Now);
 }
@@ -759,6 +1065,13 @@ FString FRecorder::Statistics(bool Detailed,FString* CompactLine) const
     Result+=Mean;
     if (CompactLine) *CompactLine=FString::Printf(TEXT("%d/%ds  %.1f MiB  %s"),
         int32(Kept()),Seconds(),BudgetMiB(),*Mean);
+    if (CompactLine && Copies() && HistorySeconds>=Recent::MinSeconds && (Ring || !PlayOver))
+    {
+        if (!Ring) *CompactLine+=TEXT("  Disk waiting");
+        else if (Ring->Failed || Ring->CleanupPending) *CompactLine+=TEXT("  Disk paused");
+        else if (Ring->Through<=0) *CompactLine+=TEXT("  Disk waiting");
+        else *CompactLine+=FString::Printf(TEXT("  Disk %ds, %.1fs ago"),int32(Ring->Span.load()/1000000),DiskAge());
+    }
     if (Detailed)
     {
         if (N)
@@ -773,7 +1086,11 @@ FString FRecorder::Statistics(bool Detailed,FString* CompactLine) const
             }
             Result+=FString::Printf(TEXT(" | p95 %.3f ms (%d samples)"),CachedP95,N);
         }
-        Result+=TEXT("\nIncludes 20 MiB reserved. History in RAM only. No crash recovery.");
+        Result+=TEXT("\nIncludes 20 MiB reserved. ");
+        if (!Copies()) Result+=TEXT("History in RAM only. No crash recovery.");
+        else if (Ring && (Ring->Failed || Ring->CleanupPending)) Result+=TEXT("The disk copy is paused. Do not rely on it for crash recovery.");
+        else if (Ring && Ring->Through>0) Result+=TEXT("Recent history is also kept on disk for crash recovery.");
+        else Result+=TEXT("No current disk copy yet. History in RAM only.");
         const int64 Bytes=Writer.StorageBytes();
         Result+=Bytes<0 ? FString(TEXT("\nClip storage unchecked / 2 GiB")) :
             FString::Printf(TEXT("\nClip storage at last save %.1f MiB / 2 GiB"),double(Bytes)/MiB);
@@ -790,6 +1107,7 @@ FString FRecorder::Summary(int64 Lost,bool AtMost) const
     FString Result=Manual ? FString::Printf(TEXT("REC %.1fs | "),Clock()-Manual->Start) : FString();
     if (Mode!=EHistory::Off)
         Result+=FString::Printf(TEXT("%s %.1f / %d s kept  %s"),*ModeName(Mode),Kept(),HistorySeconds,*Reason());
+    if (const FString Disk=ProtectionStatus(); !Disk.IsEmpty()) Result+=TEXT(" | ")+Disk;
     Result+=FString::Printf(TEXT(" | %s%lld drops"),AtMost ? TEXT("at most ") : TEXT(""),Lost);
     if (LastActionConflict && LastActionConflict>=FMath::Max(Begin,(Ended ? Ended : Clock())-HistorySeconds))
         Result+=TEXT(" | Duplicate action names skipped: ")+LastConflictName.ToString().Left(64);
@@ -806,23 +1124,27 @@ void FRecorder::RemoveClips(const TSet<FString>& Ids)
     if (!Removing.IsEmpty()) Writer.Remove(Removing.Array());
 }
 
-void FRecorder::Update()
+// Update reads the writer's answers while it runs. Closing is the last read, which also logs what failed.
+void FRecorder::TakeNotices(bool Closing)
 {
-    PW_RECORDER_MEMORY();
-    TArray<FString> Done;
-    if (Writer.ReceiveRemoved(Done))
+    FString Notice;
+    while (Writer.Notice(Notice))
     {
-        ++LibraryRevision;
-        Library.RemoveAll([&](const FReceipt& Item){return Done.Contains(Item.Id);});
-        Message = FString::Printf(TEXT("Removed %d of %d clips"),Done.Num(),Removing.Num());
-        if (Done.Num()!=Removing.Num()) Message += TEXT(". Some files could not be removed.");
-        Removing.Reset();
+        Warn(Notice);
+        // Nothing can be retried once the editor closes. The clip's receipt names why it was not published, and a
+        // last cleanup which failed reports itself.
+        if (Closing && !Notice.Contains(TEXT("Retry"))) UE_LOG(LogTemp,Warning,TEXT("PawnWire: %s"),*Notice);
     }
-    if (Manual && Manual->Stopped.load()!=EClipStop::None) EndManual();
+}
+
+void FRecorder::TakeReceipts(bool Closing)
+{
     FReceipt R;
     while (Writer.Receive(R))
     {
         --Pending;
+        if (R.bPrivatePrefix && Reopening) Reopening->Rescan();
+        if (R.bProtectionFailed) Warn(R.Id+TEXT("  Interrupted recording protection was incomplete."));
         if (R.Error.IsEmpty() && !R.EndedEarly.IsEmpty())
             Warn(R.Id+TEXT("  Recording stopped early: ")+R.EndedEarly+TEXT(". The clip keeps what fit."));
         if (R.Error.IsEmpty()) LastSuccess=FText::AsDateTime(R.SavedUtc,TEXT("HH:mm:ss")).ToString();
@@ -834,6 +1156,7 @@ void FRecorder::Update()
                 Hint=TEXT("  Wait for pending saves or shorten the window.");
             else if (R.Error==TEXT("index_limit")) Hint=TEXT("  Shorten the recording.");
             else if (R.Error.Contains(TEXT("write_failed"))) Hint=TEXT("  Check free space and permissions.");
+            if (R.bPrivatePrefix) Hint+=TEXT("  Private checkpoints retained. The clip was not published.");
             Warn(R.Id+TEXT("  ")+R.Error+Hint);
         }
         Message = R.Error.IsEmpty() ? TEXT("Saved ") + FText::AsDateTime(R.SavedUtc,TEXT("HH:mm:ss")).ToString() + TEXT("  ") + R.Id : R.Error;
@@ -843,9 +1166,39 @@ void FRecorder::Update()
             ++LibraryRevision;
             Library.Insert(R,0);
         }
+        if (Closing && !R.Error.IsEmpty())
+            UE_LOG(LogTemp,Warning,TEXT("PawnWire: clip %s was not published before the editor closed (%s). %s"),*R.Id,*R.Error,
+                R.bPrivatePrefix ? TEXT("Its private checkpoints were kept.") : TEXT("It has no recoverable copy."));
+    }
+}
+
+void FRecorder::Update()
+{
+    PW_RECORDER_MEMORY();
+    Writer.Pump();
+    TakeNotices(false);
+    TArray<FString> Done;
+    if (Writer.ReceiveRemoved(Done))
+    {
+        ++LibraryRevision;
+        Library.RemoveAll([&](const FReceipt& Item){return Done.Contains(Item.Id);});
+        Message = FString::Printf(TEXT("Removed %d of %d clips"),Done.Num(),Removing.Num());
+        if (Done.Num()!=Removing.Num()) Message += TEXT(". Some files could not be removed.");
+        Removing.Reset();
+    }
+    if (Manual && Manual->Stopped.load()!=EClipStop::None) EndManual();
+    TakeReceipts(false);
+    // A choice which has run may have added a clip to the library or changed one.
+    if (Reopening && Reopening->Pump(LibraryRevision))
+    {
+        ++LibraryRevision;
+        Message=Reopening->Message;
     }
     Settle();
     const double Now = Clock();
+    // Between two maps of one Play nothing is recorded, however long the load takes, but the copy still grows old.
+    if (Ended && Ring && Play && Ring->Play==Play && !PlayOver) CloseRing();
+    TickClosing(Now);
     if (Ended && Now-Ended > 60) Clear();
     if (!Current || Ended) return;
     ManualFrameBudget=FrameBudget = 0;
@@ -856,6 +1209,22 @@ void FRecorder::Update()
         ReportSeats.Reset();
         Mark(bPaused ? TEXT("pause") : TEXT("resume"));
     }
+#if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
+    if (Manual && Manual->ProbeSeals)
+    {
+        const double Cut=Clock();
+        const double Age=Cut-Current->Start;
+        ProbeExtras.RemoveAll([Cut](double T){return Cut-T>=10;});
+        if (Age>=ProbeInterval) Seal(Cut);
+        else if (ProbeUrgent && Age>=.25 && ProbeExtras.Num()<4)
+        {
+            ProbeExtras.Add(Cut);
+            SealProbe::Game(FString::Printf(TEXT("extra %.9f %.6f"),Cut,Age));
+            Seal(Cut);
+        }
+    }
+    else
+#endif
     if (Now-Current->Start >= 2) Seal(Now);
     for (int32 I = Saving.Num()-1; I>=0; --I)
     {
@@ -871,15 +1240,74 @@ void FRecorder::Update()
 
 void FRecorder::Shutdown()
 {
-    Leave();
-    Hooks(false);
+    StopCapture(UObjectInitialized());
+}
+
+void FRecorder::StopCapture(bool Objects)
+{
+    if (Objects)
+    {
+        Leave();
+        Hooks(false);
+        // An explicit save can outlive its world. Leave may have had nothing to detach.
+        if (Manual || !Saving.IsEmpty()) Close(Clock());
+    }
+    else
+    {
+        // OnExit may already have purged every UObject. Do not sample, mark,
+        // run game callbacks or publish an incomplete capture as a normal save.
+        if (bHooks) DetachDiagnostics();
+        Listener.Reset();
+        HooksLive.History={};
+        HooksLive.Manual={};
+        HooksLive.Listener.Reset();
+        FullProbes.Reset();
+        World.Reset();
+    }
+    if (Reopening) Reopening->CancelWork();
+    if (Objects) FinishClosing();
+    else
+    {
+        // Nothing can be decided any more. What was already ordered still runs.
+        if (Ring) Abandon(MoveTemp(Ring));
+        for (auto& Old:Retiring)
+            if (!Old->Revoked) Abandon(Old);
+        Retiring.Reset();
+    }
     Writer.Shutdown();
+    if (Reopening) Reopening->Shutdown();
+    // Nothing updates after this.
+    TakeNotices(true);
+    TakeReceipts(true);
+    if (!Objects)
+    {
+        // Closing queued every open recording above. Without objects they stay unfinished.
+        TArray<TSharedPtr<FClip>> Unfinished=Saving;
+        if (Manual) Unfinished.Add(Manual);
+        Writer.WarnUnfinished(Unfinished);
+        Pending-=int32(Manual.IsValid())+Saving.Num();
+        Manual.Reset();
+        Saving.Reset();
+        Clear();
+    }
 }
 
 void FRecorder::Unbind()
 {
+    if (!UObjectInitialized()) return;
     if (FullProbes) { FullProbes->Stop(*this); FullProbes->Manual=true; }
     Probes.Stop(*this);
+    if (!IsValid(Listener.Get()))
+    {
+        Systems.Reset();
+        Anim.Reset();
+        Player.Reset();
+        CapturedBody.Reset();
+        Held.Reset();
+        Blocker.Reset();
+        RecentContacts.Reset();
+        return;
+    }
     if (Player.IsValid()) Player->OnActorHit.RemoveAll(Listener.Get());
     if (Anim.IsValid())
     {
@@ -961,6 +1389,11 @@ void FRecorder::ResetReportSession()
 
 void FRecorder::EveryTick(bool Enable)
 {
+    if (Copies() && TickReports!=Enable)
+    {
+        if (Current && InPlay()) Seal(Clock());
+        ResetProtection();
+    }
     TickReports=Enable;
     ResetReportSession();
     // Keep the seat and source selection until the editor exits.
@@ -1533,6 +1966,7 @@ bool FAlternatingContactsTest::RunTest(const FString&)
 
 void FRecorder::FlushProbes(FName Reason)
 {
+    if (!UObjectInitialized()) return;
     Probes.Flush(*this,Reason);
     if (FullProbes) FullProbes->Flush(*this,Reason);
 }
@@ -1721,6 +2155,7 @@ void FRecorder::CountEnsures()
 
 void FRecorder::Drain()
 {
+    if (!UObjectInitialized()) return;
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
     if (bHooks) CountEnsures();
 #endif
@@ -1782,6 +2217,101 @@ void FRecorder::Script(const UObject* Context, const FFrame& Stack, const FBluep
     Add(MoveTemp(E));
 }
 
+// Enumeration checks the envelope only. It cannot establish payload integrity or ownership.
+static bool LibraryFormat(const FData& M,double Seconds,FDateTime& Saved)
+{
+    const double Schema=M->GetNumberField(TEXT("schema"));
+    if (Schema==1 || Schema==2 || Schema==3 || Schema==NormalClipSchema)
+        return !M->HasField(TEXT("recovery"));
+    auto Number=[](const FData& Object,const TCHAR* Name,double& Value) {
+        return Object->HasTypedField<EJson::Number>(Name) && Object->TryGetNumberField(Name,Value) &&
+            FMath::IsFinite(Value) && Value>=0 && Value<=4503599627370495.;
+    };
+    const FData* Recovery=nullptr;
+    double Drops=0;
+    if (Schema!=RecoveredClipSchema || !Number(M,TEXT("duration"),Seconds) || !Number(M,TEXT("drops"),Drops) ||
+        Drops!=double(int64(Drops)) || !M->TryGetObjectField(TEXT("recovery"),Recovery) || !*Recovery ||
+        Field(M,TEXT("ended_early"))!=TEXT("interrupted") || M->HasField(TEXT("saved_utc")) ||
+        !FDateTime::ParseIso8601(*Field(M,TEXT("recovered_utc")),Saved)) return false;
+    const auto& R=*Recovery;
+    const FString Source=Field(R,TEXT("source"));
+    const bool Manual=Source==TEXT("manual"), Save=Source==TEXT("f9");
+    const FString Mode=Field(M,TEXT("mode"));
+    if (Mode!=TEXT("Manual") && Mode!=TEXT("Full") && Mode!=TEXT("Lite") && Mode!=TEXT("Custom")) return false;
+    const FValues* Rejected=nullptr;
+    double Origin=0,Through=0;
+    bool Missing=false;
+    if ((!Manual && !Save && Source!=TEXT("history")) || Manual!=(Mode==TEXT("Manual")) ||
+        !R->HasTypedField<EJson::Boolean>(TEXT("missing_end")) || !R->TryGetBoolField(TEXT("missing_end"),Missing) ||
+        !Missing || !R->HasTypedField<EJson::Null>(TEXT("missing_duration_s")) ||
+        Field(R,TEXT("termination"))!=TEXT("unknown") ||
+        !Number(R,TEXT("verified_through_s"),Through) || Through!=Seconds ||
+        !Number(R,TEXT("retained_from_s"),Origin) || Origin<0 || ((Save || Manual) && Origin!=0) ||
+        (Origin+Through)*1e6>4503599627370495. || !R->TryGetArrayField(TEXT("rejected"),Rejected) ||
+        Rejected->Num()>4 || M->GetArrayField(TEXT("blocks")).IsEmpty() ||
+        M->GetArrayField(TEXT("blocks")).Num()>12000) return false;
+    const FData* Evidence=nullptr;
+    const FValues *Recent=nullptr,*Changes=nullptr;
+    if (!R->TryGetObjectField(TEXT("evidence"),Evidence) || (*Evidence)->Values.Num()!=2 ||
+        !(*Evidence)->TryGetArrayField(TEXT("recent"),Recent) || Recent->Num()>64 ||
+        !(*Evidence)->TryGetArrayField(TEXT("changes"),Changes) || Changes->Num()>16) return false;
+    bool HasRows=false;
+    for (const auto& Value:M->GetArrayField(TEXT("blocks")))
+    {
+        const FData* Block=nullptr;
+        double From=0,To=0,Count=0;
+        if (!Value->TryGetObject(Block) || !*Block || !Number(*Block,TEXT("from"),From) ||
+            !Number(*Block,TEXT("to"),To) || From>To || To>Through ||
+            !Number(*Block,TEXT("n"),Count) || Count!=double(int64(Count))) return false;
+        HasRows|=Count>0;
+    }
+    if (!HasRows) return false;
+    for (const auto& Entry:*Rejected)
+    {
+        const FData* Region=nullptr;
+        if (!Entry->TryGetObject(Region) || !*Region || (*Region)->Values.Num()!=2) return false;
+        const FString State=Field(*Region,TEXT("state")), Reason=Field(*Region,TEXT("reason"));
+        if (State==TEXT("damaged"))
+        {
+            if (Reason!=TEXT("checksum") && Reason!=TEXT("length") && Reason!=TEXT("compression") &&
+                Reason!=TEXT("schema") && Reason!=TEXT("semantic") && Reason!=TEXT("header")) return false;
+        }
+        else if (State!=TEXT("uncommitted") || (Reason!=TEXT("no_checkpoint") &&
+                 Reason!=TEXT("torn_checkpoint") && Reason!=TEXT("after_damage"))) return false;
+    }
+    if (Save)
+    {
+        const FString Press=Field(R,TEXT("press"));
+        if (Press==TEXT("verified"))
+        {
+            double At=0,Marker=0,Requested=0,Actual=0;
+            return Number(M,TEXT("save"),At) && At<=Through &&
+                Number(M,TEXT("marker_seq"),Marker) && Marker>0 && Marker==double(int64(Marker)) &&
+                Number(M,TEXT("tail_requested"),Requested) && Number(M,TEXT("tail_actual"),Actual) &&
+                Actual<=Requested && Actual<=Through &&
+                FMath::RoundToInt64(At*1e6)+FMath::RoundToInt64(Actual*1e6)==FMath::RoundToInt64(Through*1e6);
+        }
+        if (Press!=TEXT("before_press") && Press!=TEXT("unverified") && Press!=TEXT("post_play")) return false;
+    }
+    else
+    {
+        const FValues* Ends=nullptr;
+        if (!R->TryGetArrayField(TEXT("checkpoint_ends_us"),Ends) || Ends->IsEmpty() || Ends->Num()>5) return false;
+        double Previous=0;
+        for (const auto& End:*Ends)
+        {
+            double Value=0;
+            if (End->Type!=EJson::Number || !End->TryGetNumber(Value) || Value<Previous ||
+                Value>4503599627370495. || Value!=double(int64(Value))) return false;
+            Previous=Value;
+        }
+        if (Journal::InSeconds(int64(Previous))!=Through) return false;
+    }
+    return M->HasTypedField<EJson::Null>(TEXT("save")) && !M->HasField(TEXT("marker_seq")) &&
+        (!M->HasField(TEXT("tail_requested")) || M->HasTypedField<EJson::Null>(TEXT("tail_requested"))) &&
+        (!M->HasField(TEXT("tail_actual")) || M->HasTypedField<EJson::Null>(TEXT("tail_actual")));
+}
+
 TArray<FReceipt> FRecorder::ReadLibrary()
 {
     TArray<FReceipt> Items;
@@ -1796,16 +2326,18 @@ TArray<FReceipt> FRecorder::ReadLibrary()
         if (IFileManager::Get().FileSize(*Path)>8*1024*1024 || !FFileHelper::LoadFileToString(Text,*Path)) continue;
         FData Data;
         double Seconds = 0, Loss = 0;
+        FDateTime Saved;
         if (ReadJson(Text,Data) && Field(Data,TEXT("project")) == FApp::GetProjectName() &&
             Field(Data,TEXT("id"))==Id && Data->HasTypedField<EJson::Array>(TEXT("blocks")) &&
             Data->HasTypedField<EJson::Number>(TEXT("schema")) &&
-            Data->GetNumberField(TEXT("schema"))>=1 && Data->GetNumberField(TEXT("schema"))<=4 &&
-            Data->TryGetNumberField(TEXT("duration"),Seconds) && Data->TryGetNumberField(TEXT("drops"),Loss))
+            Data->TryGetNumberField(TEXT("duration"),Seconds) && Data->TryGetNumberField(TEXT("drops"),Loss) &&
+            LibraryFormat(Data,Seconds,Saved))
         {
-            FDateTime Saved;
-            if (!FDateTime::ParseIso8601(*Field(Data,TEXT("saved_utc")),Saved))
+            const bool Recovered=Data->HasField(TEXT("recovery"));
+            if (!Recovered && !FDateTime::ParseIso8601(*Field(Data,TEXT("saved_utc")),Saved))
                 Saved = IFileManager::Get().GetTimeStamp(*Path);
             FReceipt Item{Id, {}, {}, Saved, Data->HasTypedField<EJson::Object>(TEXT("network"))};
+            Item.bRecovered=Recovered;
             Item.Describe(Data);
             auto& Files = IFileManager::Get();
             const FString Shared = Root / Id / TEXT("shared.json");
@@ -1833,11 +2365,42 @@ TArray<FReceipt> FRecorder::ReadLibrary()
     return Items;
 }
 
+void FRecorder::FindInterrupted()
+{
+    if (!Reopening)
+        Reopening=MakeShared<Recovery::FReview>(FClipWriter::Directory(),Journal::ProjectIdentity());
+}
+
+// A recovered clip is granted as the published pair only: no work file is left beside it, its manifest still passes
+// and the data is as long as the manifest says. The caller holds the store and has seen that the journal is gone.
+static bool RecoveredPair(const FString& Dir,const FString& Id)
+{
+    const FString Folder=FPaths::ConvertRelativePathToFull(Dir);
+    Storage::Inventory Files;
+    if (!Storage::Plain(*Folder) || Storage::List(*Folder,Files)!=Storage::Result::Ok) return false;
+    for (const auto& Pair:Files)
+        if (Pair.Key!=TEXT("manifest.json") && Pair.Key!=TEXT("blocks.bin") && Pair.Key!=TEXT("shared.json") &&
+            Pair.Key!=TEXT("shared.json.part") && Pair.Key!=TEXT("withdrawn.json")) return false;
+    const FString Manifest=Folder/TEXT("manifest.json");
+    FString Text;
+    FData Data;
+    double Seconds=0,Bytes=-1;
+    FDateTime Saved;
+    return IFileManager::Get().FileSize(*Manifest)<=8*1024*1024 && FFileHelper::LoadFileToString(Text,*Manifest) &&
+        ReadJson(Text,Data) && Field(Data,TEXT("id"))==Id && Field(Data,TEXT("project"))==FApp::GetProjectName() &&
+        Data->HasTypedField<EJson::Array>(TEXT("blocks")) && Data->HasTypedField<EJson::Number>(TEXT("schema")) &&
+        Data->TryGetNumberField(TEXT("duration"),Seconds) && Data->HasField(TEXT("recovery")) &&
+        LibraryFormat(Data,Seconds,Saved) && Data->TryGetNumberField(TEXT("data_bytes"),Bytes) &&
+        Bytes==double(IFileManager::Get().FileSize(*(Folder/TEXT("blocks.bin"))));
+}
+
 bool FRecorder::Share(const FString& Id, bool Grant, const FString& Note, const FString& Exclude)
 {
     auto* Item = Library.FindByPredicate([&](const FReceipt& R){return R.Id == Id;});
     if (Removing.Contains(Id) || !Item) return false;
     const FString Dir = FClipWriter::Directory()/Id;
+    Storage::Guard Lock(*FPaths::ConvertRelativePathToFull(FClipWriter::Directory()));
+    if (!Lock.Locked || !Storage::Missing(*(Dir/TEXT("journal.bin")))) return false;
     const FString Path = Dir/TEXT("shared.json");
     const FString Withdrawn = Dir/TEXT("withdrawn.json");
     auto& Files = IFileManager::Get();
@@ -1849,6 +2412,8 @@ bool FRecorder::Share(const FString& Id, bool Grant, const FString& Note, const 
         Item->Access = EClipAccess::Withdrawn;
         return true;
     }
+    // A catalog entry alone cannot authorize a recovered grant.
+    if (Item->bRecovered && !RecoveredPair(Dir,Id)) return false;
     TArray<FString> Names;
     Exclude.ParseIntoArray(Names,TEXT(","),true);
     const TArray<FString> Known = {TEXT("diagnostics"),TEXT("objects"),TEXT("anim"),TEXT("fx"),TEXT("markers"),TEXT("contacts"),TEXT("input"),TEXT("actions"),TEXT("motion"),TEXT("keys"),TEXT("state"),TEXT("actors"),TEXT("aim"),TEXT("environment"),TEXT("gas"),TEXT("visuals"),TEXT("adapters"),TEXT("peers"),TEXT("peer_input")};
@@ -1875,5 +2440,7 @@ bool FRecorder::Share(const FString& Id, bool Grant, const FString& Note, const 
 
 #if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
 #include "RecorderSmoke.inl"
+#include "RecoveryTrial.inl"
+#include "KillRecord.inl"
 #endif
 }

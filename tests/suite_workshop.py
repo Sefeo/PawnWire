@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 from cli import pw, suite
+from tests import report_block
 
 
 def run(engine, project, source, root):
@@ -29,7 +30,8 @@ def run(engine, project, source, root):
     args.output.mkdir()
     prepared = suite.discover(pw, args, rows)
     print("prepared", rows, flush=True)
-    suite.launch(pw, args, prepared, engine/"Engine/Binaries/Win64/UnrealEditor.exe")
+    with report_block.watched(project):
+        suite.launch(pw, args, prepared, engine/"Engine/Binaries/Win64/UnrealEditor.exe")
     code = suite.publish(args.output, rows, "", True)
     print(code, rows)
     assert code == (2 if mixed else int(os.environ["WORKSHOP_DOUBLE_USE"]))

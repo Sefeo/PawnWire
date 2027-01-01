@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+from tests import report_block
+
 
 def run(engine, root, out):
     project = root/"WireTest.uproject"
@@ -23,13 +25,14 @@ def run(engine, root, out):
     worker = [sys.executable, "-E", "-B", str(plugin/"CLI/cli/pw.py"), "suite", str(cases),
               "--project", str(project), "--map", "/Game/ThirdPerson/Lvl_ThirdPerson",
               "--engine", str(engine), "--output", str(out/"report")]
-    env = dict(os.environ, LOCALAPPDATA=str(out/"store"), WORKSHOP_DOUBLE_USE="0")
     log = root/"Saved/Logs/WireTest.log"
     # UE can truncate the current log in place after copying it to a backup.
     previous = log.read_bytes().splitlines()[0] if log.exists() else None
     opts = dict(stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, cwd=out)
-    with (out/"worker.log").open("xb") as stream, subprocess.Popen(
+    with report_block.watched(project) as prove, (out/"worker.log").open("xb") as stream, subprocess.Popen(
             [sys.executable, "-B", "-c", "import time;time.sleep(300)"], **opts) as sentinel:
+        # After watched() has added the flags.
+        env = dict(os.environ, LOCALAPPDATA=str(out/"store"), WORKSHOP_DOUBLE_USE="0")
         try:
             with subprocess.Popen(worker, env=env, stdout=stream, stderr=subprocess.STDOUT, **opts) as parent:
                 handle = None
@@ -42,6 +45,9 @@ def run(engine, root, out):
                                 assert len(manifests) == 1
                                 pid = int(manifests[0].stem)
                                 handle = win.OpenProcess(0x100000, False, pid)
+                                # The editor dies with the worker below, which must not be reported.
+                                prove()
+                                report_block.end_reporter(pid)
                         if handle and log.exists():
                             with log.open("rb") as file:
                                 header = file.readline().strip()

@@ -4,11 +4,17 @@
 // judges the CSV this writes. With -PawnWireSingle the session has one standalone player instead. In
 // multiplayer, players are sampled as in Lite, so only this session shows what Full adds: lights with a cube
 // move, switch and hide around the player, and a mapped button is pressed once a second.
+// With -PawnWireSafety the recording never stops, and what goes off and on is the copy of recent history on disk.
+// Its blocks are longer, because the copy gets one part every two seconds. -PawnWirePilot tries that for a minute.
 static bool Single=false;
 static void TickBlocks(FRecorder& Recorder)
 {
-    constexpr int32 Hz=30, BlockFrames=3*Hz, Settle=Hz, WarmFrames=10*Hz, MemoryFrames=45*Hz;
-    constexpr int32 ControlPairs=30, MinPairs=30, MaxPairs=200;
+    static const bool Safety=FParse::Param(FCommandLine::Get(),TEXT("PawnWireSafety"));
+    static const bool Pilot=Safety && FParse::Param(FCommandLine::Get(),TEXT("PawnWirePilot"));
+    constexpr int32 Hz=30, WarmFrames=10*Hz;
+    const int32 BlockFrames=(Safety ? 6 : 3)*Hz, Settle=(Safety ? 2 : 1)*Hz, MemoryFrames=(Pilot ? 16 : Safety ? 125 : 45)*Hz;
+    const int32 ControlPairs=Pilot ? 1 : 30, MinPairs=ControlPairs, MaxPairs=Pilot ? 1 : 200;
+    auto Hold=[&](bool Value){ (Safety ? Recorder.ProbeHold : Paused)=Value; };
     constexpr double HalfRange=0.06;
     enum EPhase { Warm, Memory, Control, Measure, Done };
     struct FSeat { APlayerController* PC; ACameraActor* Camera; ACharacter* Pawn; double Time=-1; };
@@ -17,6 +23,7 @@ static void TickBlocks(FRecorder& Recorder)
     static TArray<APointLight*> Lights;
     static TArray<UStaticMeshComponent*> Cubes;
     static EPhase Phase=Warm;
+    static double PilotStart=0;
     static int32 Frame=0, Step=0, Pair=0, Half=0, Pairs=0;
     static bool OnFirst=false;
     static double Sum=0, Means[2]={}, Last=0;
@@ -74,7 +81,16 @@ static void TickBlocks(FRecorder& Recorder)
         Random.Initialize(Seed);
         UE_LOG(LogTemp,Display,TEXT("PW_BLOCKS seed=%d"),Seed);
         UE_LOG(LogTemp,Display,TEXT("PW_BLOCKS players=%d"),Seats.Num());
-        Csv=TEXT("phase,pair,half,on,step,game_ms,wall_ms,gc,world_ms,sampling_ms,reports_ms,save_ms,worker_ms,serialization_ms,llm_bytes\n");
+        Csv=TEXT("phase,pair,half,on,step,game_ms,wall_ms,gc,world_ms,sampling_ms,reports_ms,save_ms,worker_ms,serialization_ms,llm_bytes");
+        if(Safety) Csv+=TEXT(",jobs,now_us,through_us,queued,drops,skipped,written,retired,conflicts,write_ms,retire_ms,stored,failed");
+        Csv+=TEXT("\n");
+        if(Safety)
+        {
+            if(Pilot) Recorder.SetSeconds(6);   // So that parts already leave the window.
+            if(!Recorder.SetProtection(true)) { UE_LOG(LogTemp,Error,TEXT("PW_BLOCKS no copy on disk")); Running=false; return; }
+            if(Pilot) PilotStart=FPlatformTime::Seconds();
+            UE_LOG(LogTemp,Display,TEXT("PW_BLOCKS safety=1 pilot=%d window=%d"),int32(Pilot),Recorder.Seconds());
+        }
         GC=FCoreUObjectDelegates::GetPreGarbageCollectDelegate().AddLambda([]{ SawGC=true; });
         Stage=1;
     }
@@ -99,17 +115,21 @@ static void TickBlocks(FRecorder& Recorder)
         Spans[I]=FTrialSpan::Cycles[I].exchange(0)*FPlatformTime::GetSecondsPerCycle64()*1000.;
     const bool Collected=SawGC.exchange(false);
     const double Game=FPlatformTime::ToMilliseconds(GGameThreadTime);
-    const bool On=!Paused;
+    const bool On=!(Safety ? Recorder.ProbeHold : Paused);
+    // Read before the counters. Encoding clears only after the commit or rejection is counted.
+    const bool HistoryPending=Safety && Phase==Memory && Recorder.TrialHistoryPending();
     if(Phase!=Warm)
     {
         Csv+=FString::Printf(TEXT("%d,%d,%d,%d,%d,%.6f,%.6f,%d"),int32(Phase),Pair,Half,int32(On),Step,Game,
             (Now-Last)*1000,int32(Collected));
         for(double Value:Spans) Csv+=FString::Printf(TEXT(",%.6f"),Value);
-        Csv+=FString::Printf(TEXT(",%lld\n"),Bytes);
+        Csv+=FString::Printf(TEXT(",%lld"),Bytes);
+        if(Safety) Csv+=Recorder.TrialSafety();
+        Csv+=TEXT("\n");
     }
     Last=Now;
 
-    // Both blocks of a pair play the same three seconds of this path, so that both sides do the same work.
+    // Both blocks of a pair play the same seconds of this path, so that both sides do the same work.
     const double Angle=2*PI*(Frame%(10*Hz))/(10.*Hz);
     const int32 FirstId=Seats[0].Pawn->GetPlayerState()->GetPlayerId();
     for(auto* P:Pawns)
@@ -173,14 +193,14 @@ static void TickBlocks(FRecorder& Recorder)
     {
         // Recording without a break, so that the full 30 s is kept while two clips are saved.
         ++Step;
-        if((Step==32*Hz || Step==40*Hz) && Recorder.CanSave()) Recorder.Save();
-        if(Step>=MemoryFrames && !Recorder.Pending)
+        if(!Pilot && (Step==32*Hz || Step==40*Hz) && Recorder.CanSave()) Recorder.Save();
+        if(Step>=MemoryFrames && !Recorder.Pending && !HistoryPending)
         {
             UE_LOG(LogTemp,Display,TEXT("PW_BLOCKS memory peak=%lld budget=%lld"),Peak,Recorder.TrialPeak());
             Phase=Control;
             Step=0;
             Frame=0;
-            Paused=true;
+            Hold(true);
         }
     }
     else if(Phase==Control || Phase==Measure)
@@ -203,7 +223,7 @@ static void TickBlocks(FRecorder& Recorder)
                 double Mean=0, Square=0;
                 for(double D:Differences) Mean+=D/Differences.Num();
                 for(double D:Differences) Square+=FMath::Square(D-Mean);
-                const double Spread=FMath::Sqrt(Square/(Differences.Num()-1));
+                const double Spread=FMath::Sqrt(Square/FMath::Max(1,Differences.Num()-1));
                 const int32 Wanted=FMath::CeilToInt32(FMath::Square(1.96*Spread/HalfRange));
                 Pairs=FMath::Clamp(Wanted,MinPairs,MaxPairs);
                 UE_LOG(LogTemp,Display,TEXT("PW_BLOCKS control mean=%.6f spread=%.6f wanted=%d pairs=%d"),
@@ -215,16 +235,22 @@ static void TickBlocks(FRecorder& Recorder)
             if(Phase==Measure && Pair==Pairs) Phase=Done;
             if(Phase==Measure) OnFirst=Random.FRand()<.5f;
         }
-        Frame=Pair*BlockFrames%(10*Hz);    // Pairs start at ten places, which cover the path evenly.
-        Paused=Phase==Control || (Phase==Measure && (Half==0)!=OnFirst);
+        Frame=Pair*BlockFrames%(10*Hz);    // Pairs start at ten places, or five, which cover the path evenly.
+        Hold(Phase==Control || (Phase==Measure && (Half==0)!=OnFirst));
     }
     else
     {
-        Paused=false;
+        Hold(false);
         FCoreUObjectDelegates::GetPreGarbageCollectDelegate().Remove(GC);
         if(FFileHelper::SaveStringToFile(Csv,*(FPaths::ProjectSavedDir()/TEXT("Blocks.csv")),
             FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
         {
+            if(Pilot && FPlatformTime::Seconds()-PilotStart>60.)
+            {
+                UE_LOG(LogTemp,Error,TEXT("PW_BLOCKS pilot exceeded 60 seconds"));
+                Running=false;
+                return;
+            }
             UE_LOG(LogTemp,Display,TEXT("PW_BLOCKS done pairs=%d peak=%lld budget=%lld"),Pairs,Peak,Recorder.TrialPeak());
         }
         Running=false;

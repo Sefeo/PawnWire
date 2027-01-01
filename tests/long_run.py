@@ -22,6 +22,8 @@ import subprocess
 import sys
 import time
 
+from tests import report_block
+
 ROOT = Path(__file__).resolve().parents[1]
 BUSIEST = 293          # Rows a second, the busiest rate seen in real clips.
 MEMORY = 64 << 20
@@ -154,11 +156,11 @@ def run(engine, project, folder, seconds, reports, untracked):
                f"-PawnWireLongReports={reports}", "-PawnWireMode=Recorder", "-PawnWireHistory=Full",
                "-ExecCmds=t.MaxFPS 30,r.VSync 0,r.ScreenPercentage 40,sg.ShadowQuality 0,"
                "sg.GlobalIlluminationQuality 0,sg.ReflectionQuality 0,Automation RunTests PawnWire.TestHost.RecorderPeers",
-               "-TestExit=Automation Test Queue Empty", "-abslog=" + str(folder.resolve() / "run.log")]
-    done = subprocess.run(command, env=dict(os.environ, LOCALAPPDATA=str(store.resolve()), UE_SKIP_UBT_SDK_SETUP="1"),
-                          timeout=seconds + 1800)
-    if done.returncode:
-        raise SystemExit(f"the editor ended with {done.returncode}, see {folder / 'run.log'}")
+               "-TestExit=Automation Test Queue Empty", "-abslog=" + str(folder.resolve() / "run.log"), *report_block.FLAGS]
+    code = report_block.run(command, dict(os.environ, LOCALAPPDATA=str(store.resolve()), UE_SKIP_UBT_SDK_SETUP="1"),
+                            seconds + 1800)
+    if code:
+        raise SystemExit(f"the editor ended with {code}, see {folder / 'run.log'}")
 
 
 def main():

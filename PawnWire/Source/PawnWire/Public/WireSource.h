@@ -1,6 +1,7 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "WireAdapters.h"
+#include "UObject/UObjectBase.h"
 #include "UnrealClient.h"
 #include "Widgets/SViewport.h"
 #include "Engine/Console.h"
@@ -131,9 +132,11 @@ struct TPlaySource
     }
     void Disconnect()
     {
-        DetachViewport();
-
+        if (!Consumer) return;
+        if (UObjectInitialized()) DetachViewport();
         Adapters.Stop();
+        Adapters.Recorder=nullptr;
+        Sink().OnEvidence=nullptr;
         Sink().PeerId=nullptr;
         Sink().Network=nullptr;
         Sink().GameFocused=nullptr;

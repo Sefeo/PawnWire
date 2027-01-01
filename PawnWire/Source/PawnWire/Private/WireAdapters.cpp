@@ -1,6 +1,7 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #include "WireAdapters.h"
 #include "WireObservation.h"
+#include "UObject/UObjectBase.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/PlayerState.h"
 #include "GameFramework/PlayerController.h"
@@ -122,7 +123,7 @@ void UnregisterCapability(uint64 Token)
     if (ActiveAdapters) ActiveAdapters->Reset();
     auto Removed=MoveTemp(PeerCleanup);
     PeerCleanup.Reset();
-    for(auto& Pair:Removed) Pair.Value();
+    if (UObjectInitialized()) for(auto& Pair:Removed) Pair.Value();
     Registry.Remove(Token);
     ++RevisionCounter;
 }
@@ -289,7 +290,7 @@ void FAdapters::Load()
 void FAdapters::Reset()
 {
     Subscriptions.Reset();
-    for (auto& P:Cleanup) if (P.Value) P.Value();
+    if (UObjectInitialized()) for (auto& P:Cleanup) if (P.Value) P.Value();
     Cleanup.Reset();
     State.Reset();
     Last.Reset();

@@ -10,7 +10,9 @@ This page shows where PawnWire is going. The most useful work comes first. Nothi
 
 Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 
-**Your reports change the order.** We updated the order on 28 December 2026. On 1 January 2027 longer recordings became v1.5 and the later versions moved up by one. We will revisit it after the first month of public use and before each version starts. Priorities after v1.3 are especially open to change. One real project with a problem counts more than an idea on this page.
+**Your reports change the order.** We updated the order on 28 December 2026. On 1 January 2027 longer recordings became v1.5 and the later versions moved up by one. Recording in packaged games and on Linux servers now comes before larger multiplayer, because we expect it to help more teams. Before both, a new v1.8 makes recordings show more, so that testers outside Unreal get that from the start. We will revisit it after the first month of public use and before each version starts. Priorities after v1.3 are especially open to change. One real project with a problem counts more than an idea on this page.
+
+**Bigger teams.** From v1.9 on, PawnWire should also fit a studio with its own engine build, Perforce, testers without Unreal and separate servers. We would like one such team to try it before we fix the design of v1.9. If that could be you, open an issue.
 
 | Version | What you will be able to do |
 |---|---|
@@ -19,10 +21,13 @@ Later versions must keep reading v1.0 clips and both v1 and v2 cases.
 | [**v1.3**](#v13--extended-lab-mode) | Reuse Lab setups and create and remove test objects with project approval (RC1) |
 | [**v1.4**](#v14--turn-a-bug-into-a-test) | Turn a recorded bug into a test that runs without you (RC1) |
 | [**v1.5**](#v15--longer-recordings) | Keep much more of a busy game in a recording (RC1) |
-| [**v1.6**](#v16--recordings-that-survive-a-crash) | See what led up to a crash |
-| [**v1.7**](#v17--every-menu) | Let the agent use inventories, lists and menus inside the world |
-| [**v1.8**](#v18--larger-multiplayer) | Test four players and newer networking with confidence |
-| [**v2.0**](#v20--outside-the-editor) | Test a packaged development build and separate servers |
+| [**v1.6**](#v16--recordings-that-survive-a-crash) | See what led up to a crash (RC1) |
+| [**v1.7**](#v17--every-menu) | Let the agent use inventories, lists and menus inside the world. Planned as the first stable release |
+| [**v1.8**](#v18--see-hear-and-replay-a-bug) | See and hear what the player did, and turn bugs that need aiming into tests |
+| [**v1.9**](#v19--recordings-from-a-packaged-game) | Record a bug in a packaged development build |
+| [**v1.10**](#v110--linux-game-servers) | See what a Linux game server did when a player hit a bug |
+| [**v1.11**](#v111--larger-multiplayer) | Test four players and newer networking with confidence, and record on a full server |
+| [**v2.0**](#v20--outside-the-editor) | Test packaged games and separate servers automatically |
 
 ## v1.1 · Engine compatibility
 
@@ -67,7 +72,7 @@ In **1.4.0-rc.1**, turn a shared clip into a reviewed single-player case and run
 
 **1.5.0-rc.1** keeps more of what happened before you save.
 
-- **History is compressed,** so a busy game keeps far more of it within the same memory. In our test, [ten busy minutes fit with no row lost](../Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep).
+- **History is compressed,** so a busy game keeps far more of it within the same memory.
 - **A clip is one small file.** Update the plugin, CLI and Reader together to read it.
 - **A long recording which hits a limit keeps what fit,** instead of losing everything.
 - **Tests press several inputs and mouse buttons at once,** so more recorded bugs can become tests. One such test [told the broken game from the fixed one in 60 of 60 runs](../Benchmarks.md#does-a-recorded-bug-become-a-reliable-test).
@@ -75,12 +80,12 @@ In **1.4.0-rc.1**, turn a shared clip into a reviewed single-player case and run
 
 ## v1.6 · Recordings that survive a crash
 
-The last 30 seconds matter most when the game crashes, and today they are lost with it.
+**1.6.0-rc.1** brings back what a crash would have taken. After an interruption, open **Check interrupted recordings** to see what reached disk. In [forced-exit tests](validation.md#recovery-and-saving-in-16), the Reader could open the verified part of a recording and show where the evidence ended.
 
 - **Rescue a started recording.** Parts that were already saved can be read after a crash and stay private until you share them.
-- **Optional safety copies of the last seconds,** written to disk while you play. Off by default, limited in size, and deleted when you close Unreal normally.
+- **Optional disk history** keeps up to 30 seconds within 32 MiB. It starts off each editor session and is removed when Play ends normally.
 
-**Done when** Unreal is killed in the middle of a recording and the clip opens up to the last good part, with the missing end clearly marked. It never claims to show the exact moment of the crash.
+We also [saved ten busy minutes](../Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep) twice in one session without losing a row. A recovered clip can have a missing end. It cannot establish the crash time or cause.
 
 ## v1.7 · Every menu
 
@@ -93,23 +98,64 @@ Buttons, text fields, sliders and scrolling work in v1.0.0. These are missing, o
 
 **Done when** an agent moves an item in an inventory at three window sizes, the game confirms that the right item moved, and a cancelled drag leaves nothing held.
 
-## v1.8 · Larger multiplayer
+**v1.7 is planned as the first stable release.** Until then every version is a release candidate.
+
+## v1.8 · See, hear and replay a bug
+
+Today a clip is text, and a test drafted from it leaves out mouse and stick motion. With this version a clip shows more of what the player saw and heard, and more bugs can become tests.
+
+- **Tests that aim.** A drafted test turns the camera the way the player did, and repeats stick motion.
+- **Sounds.** A clip lists which sounds started, when and where, next to the animations and effects. Sounds that bypass Unreal's own audio, as Wwise and FMOD usually do, are not listed.
+- **Small pictures of the last seconds,** so you can still see a glitch that is gone when you press save. Off by default and with its own permission, because a picture can show names and chat. We will add it only if it does not slow the game down noticeably.
+- **A clip as a page.** Open it in a browser, with pictures, sounds, effects and inputs on one timeline. It is one local file, and you need no agent to read it.
+- **Animation events,** and the animations of one other character, such as the enemy that hit you.
+
+**Done when** a bug that needs aiming becomes a test which fails before the fix and passes after it. A clip also reveals a planted late sound and a planted short flash, and a healthy copy shows neither.
+
+## v1.9 · Recordings from a packaged game
+
+Today PawnWire runs only inside the Unreal Editor. With this version, a tester without Unreal can save a clip when a bug happens. You open it and work from there.
+
+- Recording only, in a single-player Windows build. PawnWire does not control a packaged game yet.
+- For Development and Test builds, off until you switch it on for each. The tester can see that it is recording. Use it with your own testers, not in a public beta.
+- **Your game's own facts come along.** [Adapters](adapters.md) will work in these builds too.
+- **A clip is one file** which you can attach to a bug report. Log messages can hold addresses or account names, and pictures can show names and chat, so both stay out unless you add them. A Reader that is too old says which version it needs.
+- **One file in your project sets the limits:** how much access PawnWire may get, what it never records and how long clips are kept. Launch options cannot go past them.
+- **Fits a studio's setup:** checked on an engine built from source, with a guide for Perforce.
+- **Shipping stays clean.** A Shipping build that includes PawnWire fails, and a command checks your finished package, including the game's executable.
+
+**Done when** a clip from a packaged game opens on another computer with the game's own facts in it. The package check finds planted PawnWire code and passes a clean Shipping build.
+
+## v1.10 · Linux game servers
+
+Many studios run their game servers on Linux while everyone works on Windows.
+
+- Record on a Linux test server and read the clip on Windows.
+- Record a player in a packaged multiplayer game, and put both clips side by side to see what each side knew and when. If two events are too close to call, PawnWire says so.
+- Choose whom to record. The clip says what was left out. We will test it with a few players first. Full servers follow in v1.11.
+- The server opens no extra network port. Its clips can hold data about every player, so this is for test servers only.
+
+**Done when** the two clips reveal a planted server fault, a healthy copy passes, and uneven network delay never leads to a wrong order.
+
+## v1.11 · Larger multiplayer
 
 v1.0.0 supports up to three players in one editor. A fourth player and Unreal's newer networking system, Iris, are previews.
 
 - Four players, reliably, on an ordinary computer.
 - Iris as a supported choice.
+- Recording one player on a full server, at a cost with a fixed limit.
 - Show when the game corrected a player's position, and tell a late update from a wrong one.
 - Checks under bad connections: loss, duplicates and changed order while players move.
 
-**Done when** each of these passes repeated runs on a real multiplayer game and finds a planted fault beside a healthy copy.
+**Done when** the checks pass repeated runs on a real multiplayer game and find a planted fault beside a healthy copy. Recording one player among 64 moving characters stays within the limit.
 
 ## v2.0 · Outside the editor
 
-PawnWire runs only inside the Unreal Editor and stays out of released games. Testing a packaged development build, or a server and clients as separate programs, needs new safety rules. That is why it is a new main version.
+Versions 1.9 and 1.10 only record outside the editor. Controlling a packaged game, and testing a server and its clients as separate programs, needs new safety rules. That is why it is a new main version.
 
-- First a development build of one game, switched on by hand.
-- Then a separate server with two clients, where one of them can disconnect without a false pass.
+- First control of a development build of one game, switched on by hand.
+- Then a separate Linux server with two clients, where one of them can disconnect without a false pass.
+- Unreal's own test tool, Gauntlet, starts the server and the clients. PawnWire plugs into it.
 
 **Shipping builds stay excluded, always.**
 
@@ -128,10 +174,17 @@ These ideas wait for a real project with a problem that PawnWire cannot solve to
 - Checks of foot placement and animation blending.
 - Aiming arcing shots, such as grenades, at moving targets, and steering vehicles along a path.
 - Text that a game draws straight onto the screen.
-- A visual history of the last seconds.
 - Unreal's AI and navigation log inside a recording.
 - Prebuilt plugins, subject to distribution rights and maintenance capacity.
-- Mac and Linux.
+- Mac, and the editor on Linux.
 - Pausing and stepping frame by frame.
+- Shortening a failing test to the fewest steps that still fail. This needs the replay of v1.8 first.
 
 If one of these would help you, open an issue and describe the bug you could not find.
+
+## Not planned
+
+- **Consoles.** Their development tools are under NDA and cannot be part of a public project. We keep platform code in one place, so a studio with access can add its own.
+- **What Unreal's own tools already do:** looking inside Niagara systems, models, textures and Blueprints, and comparing screenshots with an approved picture.
+- **Load tests.** Other tools create hundreds of players. PawnWire should only keep recording while they play.
+- **A cloud service, dashboards or bug tracker links.** PawnWire stays on your computers, and a clip is a file you can attach anywhere.

@@ -14,7 +14,7 @@ Keep your editing tools for assets and Blueprints. Use PawnWire when you press P
 
 - **Real input with exact timing.** An agent can use keys, the mouse, a simulated gamepad, Enhanced Input and your menus. It can hold W, jump and push a stick together, [each on its own tick](docs/cases.md#simultaneous-controls). The steps run inside Unreal, so a slow reply from the model does not spoil them.
 - **Facts before pictures.** It reads Blueprint-visible values, the HUD, nearby actors, menus and errors. It also says [when each effect or animation began and where](docs/visuals.md). A screenshot is for how things look.
-- **The bug you saw only once.** Switch history on once and keep playing. In our test, [ten busy minutes fit into a 5 MB clip with no row lost](Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep).
+- **The bug you saw only once.** Switch history on once and keep playing. In our test, [ten busy minutes fit into a 5.9 MB clip with no row lost](Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep).
 - **Recorded bugs become tests.** Draft a test from a clip, review it, then [run a whole folder unattended](docs/cases.md#run-a-folder-unattended) with JUnit reports. One such test [told a broken game from the fixed one in 60 of 60 runs](Benchmarks.md#does-a-recorded-bug-become-a-reliable-test).
 - **Multiplayer in one editor.** Drive [up to three players at the same moment](docs/multiplayer.md), add lag and compare what the server and each client see. PawnWire also suggests why they differ, such as a value that does not replicate.
 - **Hard situations on demand.** In single player, [Lab mode](docs/reusable-lab-tests.md) can pause a moment, change one value or check the starting state before input. With a small C++ editor module it also places temporary actors and removes them afterward.
@@ -49,12 +49,12 @@ PawnWire starts Unreal, gives each test a fresh Play, closes the editor and writ
 
 ## Install the release candidate
 
-**PawnWire 1.5 RC1** runs on Windows x64 with Unreal Engine 5.7, 5.8 and 5.9. One [source wheel](docs/install.md#choosing-an-engine) builds against the engine selected by your project. C++ and Blueprint-only projects both need the C++ build tools and the Windows SDK. Allow 4 GB for the build.
+**PawnWire 1.6 RC1** runs on Windows x64 with Unreal Engine 5.7, 5.8 and 5.9. One [source wheel](docs/install.md#choosing-an-engine) builds against the engine selected by your project. C++ and Blueprint-only projects both need the C++ build tools and the Windows SDK. Allow 4 GB for the build.
 
 Close the project in Unreal. With [uv](https://docs.astral.sh/uv/) installed, run this in PowerShell from the project folder. Use the path to your local RC1 wheel. If you have the source checkout, you can run its `pw.cmd` instead of `uvx --from ... pw`.
 
 ```powershell
-uvx --from "C:\Downloads\pawnwire-1.5.0rc1-py3-none-any.whl" pw install --project .
+uvx --from "C:\Downloads\pawnwire-1.6.0rc1-py3-none-any.whl" pw install --project .
 ```
 
 This copies PawnWire into `Plugins/PawnWire`, enables it in your `.uproject` and builds it.
@@ -68,7 +68,7 @@ This copies PawnWire into `Plugins/PawnWire`, enables it in your `.uproject` and
 
 To let an agent play, choose **Tools → PawnWire → Live access → Play and control** and start Play. Then ask for something concrete, such as "check that the door in front of me opens with E". Access turns off again when you close the editor.
 
-**Updating?** [Recordings keep much more of a busy game](docs/recording.md#limits) in 1.5 and saved clips are much smaller. PawnWire 1.4 and older cannot read the new clips, so update the plugin, CLI and Reader together. See [installation](docs/install.md) for a preview, updates and removal.
+**Updating?** 1.6 adds [recovery after an interruption](docs/recording.md#after-a-crash). PawnWire 1.5 and older cannot read recovered clips, which are format 5. Update the plugin, CLI and Reader together. See [installation](docs/install.md) for a preview, updates and removal.
 
 ## Benchmarks
 
@@ -76,15 +76,14 @@ To let an agent play, choose **Tools → PawnWire → Live access → Play and c
 
 ### PawnWire on its own
 
-Scripted tests of 1.5 RC1 on one PC with Unreal Engine 5.9, 1 January 2027. Stock MCP was not run on them.
+Scripted tests on one PC with Unreal Engine 5.9 on 1 and 2 January 2027. Stock MCP was not run on them.
 
 | Question | Result | Conditions |
 |---|---|---|
-| [How much of a busy game can a recording keep?](Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep) | The full 10 minutes, no row lost | Two players, about 325 rows a second, two runs. Busier games can lose rows, and the clip then says how many |
-| [Does a recorded bug become a reliable test?](Benchmarks.md#does-a-recorded-bug-become-a-reliable-test) | 30 of 30 runs failed on the broken game, 30 of 30 passed on the fixed one | One planted bug in one sample game, recorded and reviewed by a script |
-| [Does the same multiplayer test give the same answer?](Benchmarks.md#does-the-same-multiplayer-test-give-the-same-answer) | 840 checks passed in 80 runs | One healthy case, two players, listen and dedicated servers, with and without lag |
-| [Does recording hold up in a long session?](Benchmarks.md#does-recording-hold-up-in-a-long-session) | 90 of 90 clips complete, no row lost | 20 short sessions and one of 30 minutes, two players, light load |
-| [What does recording cost?](Benchmarks.md#what-does-recording-cost) | About 0.1 ms a frame with two players, about 0.16 ms for Full history with one | 30 fps cap. One of three two-player runs added 0.236 ms and missed its 0.2 ms limit while the PC was in use |
+| [How much of a busy game can a recording keep?](Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep) · 1.6 | The full 10 minutes, no row lost | Two players, about 390 rows a second, one run with memory tracking off. Busier games can lose rows, and the clip then says how many |
+| [Does a recorded bug become a reliable test?](Benchmarks.md#does-a-recorded-bug-become-a-reliable-test) · 1.5 RC1 | 30 of 30 runs failed on the broken game, 30 of 30 passed on the fixed one | One planted bug in one sample game, recorded and reviewed by a script |
+| [Does the same multiplayer test give the same answer?](Benchmarks.md#does-the-same-multiplayer-test-give-the-same-answer) · 1.5 RC1 | 840 checks passed in 80 runs | One healthy case, two players, listen and dedicated servers, with and without lag |
+| [What does recording cost?](Benchmarks.md#what-does-recording-cost) · 1.5 RC1 | About 0.1 ms a frame with two players, about 0.16 ms for Full history with one | 30 fps cap. One of three two-player runs added 0.236 ms and missed its 0.2 ms limit while the PC was in use |
 
 ### PawnWire vs. stock Unreal MCP
 
@@ -98,14 +97,14 @@ Scripted tests of 1.5 RC1 on one PC with Unreal Engine 5.9, 1 January 2027. Stoc
 | Visible transcript tokens across three attempts | 31,822 | 62,090 |
 | All model tokens across three attempts, with repeated context | 660,022 | 1,582,853 |
 
-These agents used a development build before the final CLI changes in `1.0.0-rc.2`, and the trial was not repeated on 1.5. Visible counts include discovery using `o200k_base`. The tool shortened one discovery reply in each stock attempt. Billing was unavailable. In the [earlier campaign](Benchmarks.md#blind-agent-trials), under other conditions, stock was faster and used fewer visible tokens in every pair.
+These agents used a development build before the final CLI changes in `1.0.0-rc.2`, and the trial was not repeated on 1.5 or 1.6. Visible counts include discovery using `o200k_base`. The tool shortened one discovery reply in each stock attempt. Billing was unavailable. In the [earlier campaign](Benchmarks.md#blind-agent-trials), under other conditions, stock was faster and used fewer visible tokens in every pair.
 
 ## Good to know
 
 - **Editor only.** PawnWire cannot test a packaged game, and the installer keeps it out of Shipping builds.
 - **Walking and jumping commands** need Character Movement. Other pawns are driven with keys, the gamepad or mapped actions.
 - **Recorded tests** replay keys and buttons, not mouse or stick motion.
-- **Clips hold no pictures,** and a crash loses the history that was not saved.
+- **Clips hold no pictures.** After a crash you can [recover a started recording](docs/recording.md#after-a-crash). History that was not saved is lost unless you turned on its disk copy.
 - **A fourth player and Iris** are previews.
 - **Most tests ran on Epic's templates and test projects.** [Limits](docs/limits.md) says what was never tried, and the [roadmap](docs/roadmap.md) what comes next.
 

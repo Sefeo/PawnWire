@@ -196,11 +196,11 @@
 #endif
         FEditorDelegates::CancelPIE.RemoveAll(this);
         FEditorDelegates::ShutdownPIE.RemoveAll(this);
-        if (GEditor)
+        if (UObjectInitialized() && IsValid(GEditor))
             GEditor->ShouldDisableCPUThrottlingDelegates.RemoveAll(
                 [this](const UEditorEngine::FShouldDisableCPUThrottling& D){ return D.GetHandle()==ThrottleHandle; });
         if (MenuHandle.IsValid()) UToolMenus::UnRegisterStartupCallback(MenuHandle);
-        UToolMenus::UnregisterOwner(this);
+        if (UObjectInitialized()) UToolMenus::UnregisterOwner(this);
     }
 
     // Play. PawnWire stops only what it started, unless the caller asks for any.

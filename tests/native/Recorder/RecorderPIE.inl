@@ -20,6 +20,7 @@
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SBox.h"
 #include "PawnWireAdapter.h"
+#include "KillTrial.h"
 #include "LevelEditor.h"
 #include "Settings/LevelEditorPlaySettings.h"
 #include "PlayInEditorDataTypes.h"
@@ -36,6 +37,8 @@ static int32 Stage=0;
 static double Since=0;
 static bool Paused=false;    // Read by the module: history is kept while nothing is sampled.
 static bool Blocks=false;
+static bool Recovery=false;
+static bool Killing=false;     // Ended by tests/interruption_trial.py.
 
 #include "PeerTrial.inl"
 
@@ -48,6 +51,8 @@ static bool Blocks=false;
 static void Observe(FRoster& Peers,FRecorder& Recorder,ITestRecorder& Module)
 {
     if(Attended) { TickAttended(Recorder); return; }
+    if(Recovery) { Recorder.RecoveryTrial(); return; }
+    if(Killing) { Recorder.KillRecord(); return; }
     if(LongSeconds) { TickLong(Recorder); return; }
     if(Blocks) { TickBlocks(Recorder); return; }
     if(StressCycles) { StressTick(Peers,Recorder); return; }
@@ -236,7 +241,7 @@ bool FStartCycle::Update() { ++Cycle; StartSession(); return true; }
 DEFINE_LATENT_AUTOMATION_COMMAND_ONE_PARAMETER(FWaitRecorder, FAutomationTestBase*, Test);
 bool FWaitRecorder::Update()
 {
-    if(Running && GetCurrentRunTime()<(Trial?5400:45+StressSeconds*3)) return false;
+    if(Running && GetCurrentRunTime()<(Recovery || Killing ? 120 : Trial?5400:45+StressSeconds*3)) return false;
     Test->TestFalse(TEXT("Peer recording checks completed"),Running);
     Running=false;
     return true;
@@ -249,7 +254,9 @@ bool FRecorderPeers::RunTest(const FString&)
     if(!FApp::IsUnattended() || GEditor->PlayWorld ||
        !FParse::Param(FCommandLine::Get(),TEXT("PawnWireTestHost"))) return false;
     Blocks=FParse::Param(FCommandLine::Get(),TEXT("PawnWireBlocks"));
-    Single=Blocks && FParse::Param(FCommandLine::Get(),TEXT("PawnWireSingle"));
+    Recovery=FParse::Param(FCommandLine::Get(),TEXT("PawnWireRecoveryTrial"));
+    Killing=PawnWire::KillTrial::At(TEXT("Record"));
+    Single=Recovery || Killing || (Blocks && FParse::Param(FCommandLine::Get(),TEXT("PawnWireSingle")));
     LongSeconds=0;
     FParse::Value(FCommandLine::Get(),TEXT("PawnWireLongRun="),LongSeconds);
     Trial=Blocks || LongSeconds || FParse::Param(FCommandLine::Get(),TEXT("PawnWirePeerTrial"));

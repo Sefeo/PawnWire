@@ -1,6 +1,7 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #include "WireClip.h"
-#include "Windows/WindowsHWrapper.h"
+#include "WireJournal.h"
+#include "WireStorage.h"
 #include "PlayState.h"
 #include "WireJson.h"
 #include "Serialization/JsonSerializer.h"
@@ -12,13 +13,34 @@
 #include "Algo/AllOf.h"
 #if PW_TEST_HOST
 #include "PackTrial.inl"
+#include "SealProbe.h"
+#include "KillTrial.h"
 #endif
 
 namespace PawnWire
 {
-static bool Store(const FString& Path, const FData& Object, int64& Bytes, FString& Checksum, int64 Available,
-                  const TArray<FBlockIndex>* Index=nullptr)
+struct FPublication
 {
+    TSharedPtr<FClip> Clip;
+    FData Manifest;
+    TSharedPtr<FStage> Stage;
+    FDateTime Utc;
+    FString Crc;
+    int64 Size=0;
+    double Until=0, Next=0, Delay=.025;
+    bool Published=false, Blocked=false, Reported=false;
+    bool Keep=false;    // The journal holds work which a failure from here on must not remove.
+#if PW_TEST_HOST
+    int32 Fault=0, Tries=0;
+#endif
+};
+
+static bool StageManifest(FPublication& Job)
+{
+    auto& Clip=*Job.Clip;
+    const auto& Object=Job.Manifest;
+    auto& Bytes=Job.Size;
+    const auto* Index=&Clip.Index;
     PW_SPAN(Serialization);
     FString Text;
     auto Writer = TJsonWriterFactory<TCHAR,TCondensedJsonPrintPolicy<TCHAR>>::Create(&Text);
@@ -37,14 +59,23 @@ static bool Store(const FString& Path, const FData& Object, int64& Bytes, FStrin
     else if (!FJsonSerializer::Serialize(Object.ToSharedRef(), Writer)) return false;
     FTCHARToUTF8 Utf8(*Text);
     Bytes = Utf8.Length();
-    if (Bytes > Available || Bytes > 8 * 1024 * 1024) return false;
-    Checksum = FString::Printf(TEXT("%08x"), FCrc::MemCrc32(Utf8.Get(), Utf8.Length()));
-    const FString Temp = Path + TEXT(".part");
-    const TArrayView64<const uint8> PayloadBytes(reinterpret_cast<const uint8*>(Utf8.Get()),Utf8.Length());
-    if (!FFileHelper::SaveArrayToFile(PayloadBytes,*Temp)) return false;
+    if (Bytes>8*1024*1024 || !Clip.JournalLease) return false;
+    Clip.Error=Clip.JournalLease->Reserve(Clip.DataBytes+Clip.JournalLease->Bytes+Bytes);
+    if (!Clip.Error.IsEmpty()) return false;
+    Job.Crc=FString::Printf(TEXT("%08x"),FCrc::MemCrc32(Utf8.Get(),Utf8.Length()));
+    Job.Stage=MakeShared<FStage>(Clip.Root/TEXT("manifest.json"));
+    if (!Job.Stage->Attach(*Clip.JournalLease->Space,true))
+    {
+        Clip.Error=TEXT("manifest_stage_unavailable");
+        return false;
+    }
+    return Job.Stage->Write(reinterpret_cast<const uint8*>(Utf8.Get()),int32(Bytes));
+}
+
 #if PW_TEST_HOST
-    if (Path.EndsWith(TEXT("manifest.json")) && FParse::Param(FCommandLine::Get(),TEXT("PawnWirePauseBeforePublish")))
-        FPlatformProcess::Sleep(15.f);
+static bool AllowPublish(const FString& Id)
+{
+    if (KillTrial::At(TEXT("PauseBeforePublish"))) KillTrial::Hold(Id);
     if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireWriterSmoke")))
     {
         static bool Injected=false;
@@ -55,9 +86,9 @@ static bool Store(const FString& Path, const FData& Object, int64& Bytes, FStrin
             return false;
         }
     }
-#endif
-    return IFileManager::Get().Move(*Path, *Temp, true, true, false, true);
+    return true;
 }
+#endif
 
 int64 FChunk::DetailCost(const FData& Detail)
 {
@@ -85,9 +116,11 @@ static bool DeleteClip(const FString& Id, const FString& Project)
     if (Id.Len()!=16 || !Algo::AllOf(Id, [](TCHAR C){return FChar::IsHexDigit(C);})) return false;
     const FString Root = FClipWriter::Directory();
     const FString Dir = Root / Id;
+    Storage::Guard Lock(*FPaths::ConvertRelativePathToFull(Root));
+    if (!Lock.Locked || !Storage::Missing(*(Dir/TEXT("journal.bin")))) return false;
     const FString Manifest = Dir / TEXT("manifest.json");
     for (const auto& Path : {FPaths::GetPath(Root), Root, Dir, Manifest})
-        if (::GetFileAttributesW(*Path) & FILE_ATTRIBUTE_REPARSE_POINT) return false;
+        if (!Storage::Plain(*Path)) return false;
 
     auto& Files = IFileManager::Get();
     FString Text;
@@ -105,7 +138,7 @@ static bool DeleteClip(const FString& Id, const FString& Project)
         if (Base!=TEXT("manifest.json") && Base!=TEXT("shared.json") && Base!=TEXT("withdrawn.json") &&
             Base!=TEXT("blocks.bin") && !(Base.Len()==10 && Base.EndsWith(TEXT(".json")) &&
               Algo::AllOf(Base.Left(5),[](TCHAR C){return FChar::IsDigit(C); }))) return false;
-        if (::GetFileAttributesW(*(Dir/Name)) & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)) return false;
+        if (!Storage::Removable(*(Dir/Name))) return false;
     }
     // Revoke access first. Keep the manifest until the blocks are gone so failures can be retried.
     if (!Files.Delete(*(Dir/TEXT("shared.json")),false)) return false;
@@ -119,7 +152,6 @@ void FClipWriter::Remove(TArray<FString> Ids)
     Pipe.Launch(UE_SOURCE_LOCATION, [this,Ids=MoveTemp(Ids),Project=FString(FApp::GetProjectName())] {
         TArray<FString> Done;
         for (const auto& Id : Ids) if (DeleteClip(Id,Project)) Done.Add(Id);
-        Used = -1;
         LastStorage=-1;
         Removed.Enqueue(MoveTemp(Done));
     });
@@ -238,7 +270,7 @@ static FData Row(const FObservation& E, double Start)
 
 // One block in blocks.bin: a header of 52 bytes, then its JSON as a zlib stream. cli/clips.py reads the same layout.
 static constexpr int32 RecordHeader=52;
-static bool PackRecord(const FData& Payload,const FString& Track,int64 FirstUs,int64 LastUs,uint32 Rows,
+bool Journal::PackRecord(const FData& Payload,const FString& Track,int64 FirstUs,int64 LastUs,uint32 Rows,
     TArray<uint8>& Record,uint32& Stored,uint32& Size,uint32& Crc)
 {
     PW_SPAN(Serialization);
@@ -270,6 +302,11 @@ static bool PackRecord(const FData& Payload,const FString& Track,int64 FirstUs,i
 
 bool FClipWriter::Append(FClip& C, const TArray<uint8>& Record)
 {
+    if (C.JournalLease->Segment)
+    {
+        C.JournalLease->Records.Append(Record);
+        return true;
+    }
 #if PW_TEST_HOST
     // The writer fault check's first run: the first record of the first save fails.
     static bool Injected=false;
@@ -287,39 +324,42 @@ bool FClipWriter::Append(FClip& C, const TArray<uint8>& Record)
 #if PW_TEST_HOST
         if (Fault==2) { Fault=0; return false; }
 #endif
-        C.Data.Reset(FPlatformFileManager::Get().GetPlatformFile().OpenWrite(*(C.Root/TEXT("blocks.bin.part")),false,true));
-        if (!C.Data) return false;
+        C.Data=MakeShared<FStage>(C.Root/TEXT("blocks.bin"));
+        if (!C.Data->Attach(*C.JournalLease->Space,false)) { C.Data.Reset(); return false; }
     }
 #if PW_TEST_HOST
-    if (Fault==1 && C.Index.Num()>=FaultAfter)
+    if (KillTrial::Armed && C.Mode==TEXT("Manual"))
     {
-        Fault=0;
         C.Data->Write(Record.GetData(),Record.Num()/2);
+        KillTrial::Hold(C.Id);
+    }
+    if ((Fault==1 || Fault==11) && C.Index.Num()>=FaultAfter)
+    {
+        C.Data->Write(Record.GetData(),Record.Num()/2);
+        if (Fault==11) { C.bDamaged=true; Fault=0; return false; }
+        Fault=0;
     }
     else
 #endif
     if (C.Data->Write(Record.GetData(),Record.Num())) return true;
     // Cut the file back to its last complete record.
-    if (!C.Data->Truncate(C.DataBytes)) C.bDamaged=true;
+    if (!C.Data->Truncate(C.JournalLease->Space->Root,C.DataBytes)) C.bDamaged=true;
     return false;
 }
 
-void FClipWriter::Measure()
+// A refused save is over at once. A crash before its receipt must not leave it to be offered back.
+static void Withdraw(FClip& C)
 {
-    if (Used >= 0) return;
-    Used = 0;
-    TArray<FString> Files;
-    IFileManager::Get().FindFilesRecursive(Files, *Directory(), TEXT("*"), true, false);
-    for (const auto& File : Files) Used += FMath::Max<int64>(0, IFileManager::Get().FileSize(*File));
-}
-
-int64 FClipWriter::FreeBytes(const FString& Folder) const
-{
-#if PW_TEST_HOST
-    if (TrialFree>=0) return TrialFree;
-#endif
-    uint64 Total=0, Free=0;
-    return FPlatformMisc::GetDiskTotalAndFreeSpace(Folder,Total,Free) ? int64(Free) : MAX_int64;
+    const auto& Lease=C.JournalLease;
+    if (C.Mode==TEXT("Manual") || !Lease || Lease->Segment) return;
+    C.ProtectionReported=true;
+    if (C.Data)
+    {
+        if (C.Data->Discard()!=Storage::Result::Ok) return; // Finish retries with the journal intact.
+        Lease->Space->Data=nullptr;
+        C.Data.Reset();
+    }
+    if (Lease->Retire()==Storage::Result::Ok) Lease->Committed=0;
 }
 
 // The most a manifest can take with one record more than these.
@@ -332,23 +372,33 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
     if (!C.Error.IsEmpty() || C.Stopped.load()!=EClipStop::None || Block.End < C.Start || Block.Start > Through) return;
     const bool Manual=C.Mode==TEXT("Manual");
     const FTrackLosses& Ledger=Manual && Block.ManualLoss ? *Block.ManualLoss : static_cast<const FTrackLosses&>(Block);
-    Measure();
     if (!C.bCreated)
     {
-        auto& Files=IFileManager::Get();
-        if (Files.DirectoryExists(*C.Root) || !Files.MakeDirectory(*C.Root,true))
+        if (!Journal::CreateFolder(C.Root))
         {
             C.Error=TEXT("storage_unavailable");
             return;
         }
         C.bCreated=true;
+        if (C.Revision == TEXT("unknown")) C.Revision = Revision;
+        int64 Free=-1;
+#if PW_TEST_HOST
+        Free=TrialFree;
+#endif
+        Journal::Start(C,Quota,Free);
+        if (!C.Error.IsEmpty())
+        {
+            return;
+        }
     }
-    if (C.Revision == TEXT("unknown")) C.Revision = Revision;
     // A block of which nothing gets written must leave no trace of its losses either.
     const auto GapsBefore=C.Gaps;
     const auto WindowsBefore=C.LossWindows;
     const auto BoundedBefore=C.Bounded;
-    Ledger.VisitLosses(C.Start,Through,[&](FName Track,int32 Count,FName Why,double First,double Last,bool AtMost){
+    const bool Segment=C.JournalLease->Segment;
+    const double LocalStart=Segment ? Block.Start : C.Start;
+    Ledger.VisitLosses(LocalStart,Through,[&](FName Track,int32 Count,FName Why,double First,double Last,bool AtMost){
+        if (Segment && Track==TEXT("keys") && !C.bKeys) return;
         C.Gaps.FindOrAdd(Track)+=Count;
         C.LossWindows.FindOrAdd(Track).Include(Why,First,Last);
         if (AtMost) C.Bounded.Add(Track);
@@ -358,6 +408,7 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
     if (Block.Packed.IsValid() && !UnpackRows(Block.Packed,Restored))
     {
         C.Error=TEXT("history_damaged");
+        Withdraw(C);
         return;
     }
     const TArray<FObservation>& Rows=Block.Packed.IsValid() ? Restored : Block.Rows;
@@ -370,9 +421,11 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
     TMap<FString,FData> Warnings;
     TSet<int64> Contacts;
     double TravelFrom=BIG_NUMBER;
+    bool bPress=false;      // This block holds the row of the save marker.
     TArray<TPair<const FObservation*,bool>> Taken;    // Rows of the clip, and whether an earlier warning holds it.
     for (const auto& E : Rows)
     {
+        if (Segment && E.Track==TEXT("keys") && !C.bKeys) continue;
         if (E.View==(Manual ? ECaptureView::Rolling : ECaptureView::Manual)) continue;
         // A grouped count cannot be split at an arbitrary press or tail boundary.
         if (E.Last>E.Time && E.Time<=Through && E.Last>=C.Start &&
@@ -409,6 +462,7 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
             continue;
         }
         if (E.Time > Through) continue;
+        bPress|=!Manual && C.MarkerSeq && E.Seq==C.MarkerSeq && E.Track==TEXT("markers") && E.Kind==TEXT("save");
         // Incident snapshots immediately follow their contact in the same block.
         if (E.Track==TEXT("contacts")) Contacts.Add(E.Seq);
         double Related=0;
@@ -482,11 +536,16 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
     if (Uncertain(TEXT("actions"))) Held.Reset();
     // A block touching the cut contributes only its retained events, never an expired baseline.
     if (Block.End==C.Start && Block.Start<C.Start) { Held.Reset(); Keys.Reset(); Pad.Reset(); }
+    if (Segment && !C.bKeys) { Keys.Reset(); Pad.Reset(); }
     if (Keys.Num() || Pad.Num()) Tracks.FindOrAdd(TEXT("keys"));
     for (const auto& H : Held)
         if (!H.Value.IsNearlyZero()) { Tracks.FindOrAdd(TEXT("actions")); break; }
     const int64 LengthBefore=C.DataBytes;
     const int32 RecordsBefore=C.Index.Num();
+    uint32 HeaderCrc=0;
+#if PW_TEST_HOST
+    uint32 SealCrc=0;
+#endif
     TSet<FName> Written;
     EClipStop Stop=EClipStop::None;
     const TCHAR* Why=nullptr;
@@ -528,12 +587,29 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
         const FString Track=Pair.Key.ToString().ToLower();
         TArray<uint8> Record;
         uint32 Stored=0, Unpacked=0, Crc=0;
-        if (!PackRecord(Payload,Track,FMath::RoundToInt64(From->AsNumber()*1e6),FMath::RoundToInt64(To->AsNumber()*1e6),
+        if (!Journal::PackRecord(Payload,Track,FMath::RoundToInt64(From->AsNumber()*1e6),FMath::RoundToInt64(To->AsNumber()*1e6),
             Pair.Value.Num(),Record,Stored,Unpacked,Crc)) { Fail(EClipStop::Write,TEXT("block_write_failed")); break; }
         // A recording which is kept when the store or the drive fills up needs room left for its manifest.
-        const int64 Room=Manual ? ManifestRoom(C.Index.Num()) : ManifestHeld;
-        if (Used+Record.Num()+Room > Quota) { Fail(EClipStop::Store,TEXT("quota")); break; }
-        if (Room && FreeBytes(C.Root) < Record.Num()+Room) { Fail(EClipStop::Write,TEXT("block_write_failed")); break; }
+        auto& Lease=*C.JournalLease;
+#if PW_TEST_HOST
+        Lease.Free=TrialFree;
+        if (TrialFree>=0 && TrialFree<Record.Num()+ManifestRoom(C.Index.Num()))
+        {
+            Fail(EClipStop::Write,TEXT("block_write_failed"));
+            break;
+        }
+#endif
+        const FString Admission=Lease.Reserve(C.DataBytes+Record.Num()+Lease.Bytes+ManifestRoom(C.Index.Num()));
+        if (!Admission.IsEmpty())
+        {
+            if (Admission==TEXT("quota")) Fail(EClipStop::Store,TEXT("quota"));
+            else
+            {
+                Notices.Enqueue(C.Id+TEXT("  ")+Admission);
+                Fail(EClipStop::Write,TEXT("block_write_failed"));
+            }
+            break;
+        }
         if (C.Prepaid>=FBlockIndex::Charge) C.Prepaid-=FBlockIndex::Charge;
         else if (!C.Metadata.Grow(FBlockIndex::Charge)) { Fail(EClipStop::Memory,TEXT("metadata_budget")); break; }
         auto I = MakeShared<FJsonObject>();
@@ -561,30 +637,18 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
             I->SetNumberField(TEXT("last"), Pair.Value.Last()->AsObject()->GetNumberField(TEXT("seq")));
         }
         FUtf8String Json;
-        auto Spell=[&](){
-            FString Text;
-            auto Encoder=TJsonWriterFactory<TCHAR,TCondensedJsonPrintPolicy<TCHAR>>::Create(&Text);
-            if (!FJsonSerializer::Serialize(I,Encoder)) return false;
-            FTCHARToUTF8 Utf8(*Text);
-            if (Utf8.Length()>FBlockIndex::MaxBytes) return false;
-            Json=FUtf8String(*Text);
-            return true;
-        };
-        if (!Spell())
-        {
-            // The name filter is optional. Truncating it would hide real matches.
-            I->RemoveField(TEXT("objects"));
-            if (!Spell()) { Fail(EClipStop::Index,TEXT("index_entry_limit")); break; }
-        }
+        if (!Journal::IndexText(I,Json)) { Fail(EClipStop::Index,TEXT("index_entry_limit")); break; }
         if (!Append(C,Record)) { Fail(EClipStop::Write,TEXT("block_write_failed")); break; }
+#if PW_TEST_HOST
+        if (C.ProbeSeals) SealCrc=FCrc::MemCrc32(Record.GetData(),Record.Num(),SealCrc);
+#endif
+        if (C.JournalLease) HeaderCrc=FCrc::MemCrc32(Record.GetData(),RecordHeader,HeaderCrc);
         C.DataBytes+=Record.Num();
-        Used+=Record.Num();
         C.Size+=Record.Num();
         auto& Entry=C.Index.AddDefaulted_GetRef();
         Entry.Track=Pair.Key;
         Entry.Json=MoveTemp(Json);
         Written.Add(Pair.Key);
-        if (Manual) { ManifestHeld=ManifestRoom(C.Index.Num()); HeldFor=&C; }
         if (Owned)
         {
             if (!C.FirstPossession) C.FirstPossession=Block.Possession;
@@ -604,9 +668,8 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
     if (!Flushed)
     {
         // Nothing of this block is known to be on the disk. Leave it out.
-        if (!C.Data->Truncate(LengthBefore)) C.bDamaged=true;
+        if (!C.Data->Truncate(C.JournalLease->Space->Root,LengthBefore)) C.bDamaged=true;
         C.Size-=C.DataBytes-LengthBefore;
-        Used-=C.DataBytes-LengthBefore;
         C.DataBytes=LengthBefore;
         C.Index.SetNum(RecordsBefore);
         Written.Reset();
@@ -625,8 +688,8 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
     else
     {
         C.CutAt=FMath::Max(C.CutAt,FMath::Min(Block.End,Through));
-        C.ActionsConflict.Append(Block.ActionsConflict,C.Start,Through);
-        C.PeerConflict.Append(Block.PeerConflict,C.Start,Through);
+        C.ActionsConflict.Append(Block.ActionsConflict,LocalStart,Through);
+        C.PeerConflict.Append(Block.PeerConflict,LocalStart,Through);
     }
     for (const auto& Pair : Taken)
     {
@@ -675,6 +738,25 @@ void FClipWriter::Encode(FClip& C, const FChunk& Block, double Through)
         if (E.Track != TEXT("objects") && E.Kind != TEXT("travel") && E.Kind != TEXT("sample") && E.Kind != TEXT("value") && C.Highlights.Num() < 32)
             C.Highlights.FindOrAdd(E.Kind) += E.Count;
     }
+#if PW_TEST_HOST
+    if (C.ProbeSeals && Stop==EClipStop::None && Written.Num())
+        SealProbe::Commit(C,LengthBefore,C.Index.Num()-RecordsBefore,SealCrc);
+#endif
+    if (C.JournalLease && Stop==EClipStop::None)
+    {
+#if PW_TEST_HOST
+        if (Fault==5 && C.Index.Num()>FaultAfter) { C.JournalLease->Failed=true; Fault=15; }
+#endif
+        Journal::Commit(C,Block.Start,LengthBefore,C.Index.Num()-RecordsBefore,HeaderCrc,bPress,
+            C.DataBytes+ManifestRoom(C.Index.Num()));
+    }
+    else if (C.JournalLease && !Written.IsEmpty()) C.JournalLease->Failed=true;
+    if (Stop!=EClipStop::None) Withdraw(C);
+    if (!Segment && C.JournalLease && C.JournalLease->Failed && !C.ProtectionReported)
+    {
+        Notices.Enqueue(C.Id+TEXT("  Checkpoint protection stopped. Ordinary saving will still be attempted."));
+        C.ProtectionReported=true;
+    }
     if (Ends) C.Stopped=Stop;
     else if (Stop!=EClipStop::None) C.Error=Why;
 }
@@ -686,7 +768,7 @@ void FClipWriter::FailCapacity(TSharedPtr<FClip> C)
     Pipe.Launch(UE_SOURCE_LOCATION,[C]{
         if (!C->Error.IsEmpty() || C->Stopped.load()!=EClipStop::None) return;
         if (C->Mode==TEXT("Manual") && C->Index.Num()) C->Stopped=EClipStop::Memory;
-        else C->Error=TEXT("capture_budget");
+        else { C->Error=TEXT("capture_budget"); Withdraw(*C); }
     });
 }
 
@@ -718,11 +800,17 @@ void FClipWriter::Write(TSharedPtr<FClip> C, TSharedPtr<const FChunk> B, double 
         if (C->Mode==TEXT("Manual") && FParse::Param(FCommandLine::Get(),TEXT("PawnWirePackTrial")))
         {
             FClipWriter Trial;
-            Trial.Used=0;
             PackTrial::Run(*B,[&Trial](FClip& Clip,const FChunk& Block){
                 Clip.Metadata.Pool=Trial.Budget;
                 Trial.Encode(Clip,Block,Block.End);
             });
+        }
+#endif
+#if PW_TEST_HOST
+        if (C->ProbeSeals)
+        {
+            SealProbe::Worker(TEXT("work"),*C,C->ProbeOrdinal+1);
+            if (C->ProbeStall && !C->ProbeOrdinal) FPlatformProcess::Sleep(1.4f);
         }
 #endif
         Encode(*C, *B, Through);
@@ -782,16 +870,21 @@ void FReceipt::Describe(const FData& M)
     const FString Early=Field(M,TEXT("ended_early"));
     EndedEarly=Early.IsEmpty() ? FString() : Early==TEXT("index_limit") ? FString(TEXT("the clip holds no more blocks")) :
         Early==TEXT("store_full") ? FString(TEXT("the clip store is full")) :
-        Early==TEXT("memory") ? FString(TEXT("the capture budget is full")) : FString(TEXT("a write failed"));
+        Early==TEXT("memory") ? FString(TEXT("the capture budget is full")) :
+        Early.Equals(TEXT("write_failed"),ESearchCase::CaseSensitive) ? FString(TEXT("a write failed")) :
+        bRecovered ? FString(TEXT("recording or finalization interrupted")) : FString(TEXT("reason unknown"));
     Summary = FString::Printf(TEXT("%s   %.1fs   %s%.0f drops   %s"), *Title, Duration, Bound, Drops, *Field(M,TEXT("map")));
-    if (!EndedEarly.IsEmpty()) Summary+=TEXT("   stopped early");
+    if (bRecovered) Summary+=TEXT("   recovered, ending unknown");
+    else if (!EndedEarly.IsEmpty()) Summary+=TEXT("   stopped early");
     Details = FString::Printf(TEXT("%s  |  %s  |  %.1fs  |  %s%.0f drops  |  %d tracks  |  %.2f MiB\n")
         TEXT("Keys enabled: %s   |   Tail (actual / requested): %s\n")
         TEXT("Every-tick at %s: %s   |   Every-tick samples: %s"),
         *Field(M,TEXT("map")), *Title, Duration, Bound, Drops, Tracks, Size/1048576.,
         Flag(TEXT("viewport_keys")), *Tail, Manual ? TEXT("start") : TEXT("save"),
         Flag(TEXT("every_tick_requested")), Flag(TEXT("every_tick_samples")));
-    if (!EndedEarly.IsEmpty())
+    if (bRecovered)
+        Details+=TEXT("\nRecovered after interrupted recording or finalization. Missing duration and cause unknown.");
+    else if (!EndedEarly.IsEmpty())
         Details+=FString::Printf(TEXT("\nStopped early: %s. The clip holds the first %.1f s."),*EndedEarly,Duration);
     double RequestedHistory=0, Kept=0;
     if (M->TryGetNumberField(TEXT("requested_history_s"),RequestedHistory) && M->TryGetNumberField(TEXT("save"),Kept))
@@ -816,104 +909,153 @@ void FReceipt::Describe(const FData& M)
     }
 }
 
+FData Journal::Identity(const FClip& C)
+{
+    auto M=MakeShared<FJsonObject>();
+    if (C.Network) M->SetObjectField(TEXT("network"),C.Network);
+    if (C.Policy)
+    {
+        auto Policy=MakeShared<FJsonObject>();
+        Policy->Values=C.Policy->Values;
+        M->SetObjectField(TEXT("capture_policy"),Policy);
+    }
+    M->SetBoolField(TEXT("every_tick_requested"), C.bEveryTickRequested);
+    M->SetStringField(TEXT("plugin"), C.PluginVersion);
+    M->SetStringField(TEXT("engine"), FEngineVersion::Current().ToString());
+    M->SetStringField(TEXT("build"), C.Build);
+    M->SetStringField(TEXT("revision"), C.Revision);
+    M->SetStringField(TEXT("project"), C.Project);
+    M->SetStringField(TEXT("map"), C.Map);
+    M->SetStringField(TEXT("world"), C.World);
+    M->SetStringField(TEXT("mode"), C.Mode);
+    M->SetStringField(TEXT("capture_detail"), C.Detail);
+    M->SetStringField(TEXT("id"), C.Id);
+    return M;
+}
+
+FData Journal::Producer(const FClip& C,double Ending)
+{
+    auto M=MakeShared<FJsonObject>();
+    auto Conflicts=MakeShared<FJsonObject>();
+    auto Describe=[&](const TCHAR* Track,const FActionConflict& Conflict){
+        if (!Conflict.Count && !Conflict.Overflow.First) return;
+        auto Notice=MakeShared<FJsonObject>();
+        FValues Names;
+        for (int32 I=0; I<Conflict.Count; ++I)
+            Names.Add(MakeShared<FJsonValueString>(Conflict.Entries[I].Name.ToString().Left(64)));
+        Notice->SetArrayField(TEXT("names"),Names);
+        Notice->SetBoolField(TEXT("more"),Conflict.Overflow.First!=0);
+        Conflicts->SetObjectField(Track,Notice);
+    };
+    Describe(TEXT("actions"),C.ActionsConflict);
+    Describe(TEXT("peer_input"),C.PeerConflict);
+    if (!Conflicts->Values.IsEmpty()) M->SetObjectField(TEXT("action_name_conflicts"),Conflicts);
+    int64 LocalDrops = 0;
+    for (const auto& Gap : C.Gaps) LocalDrops += Gap.Value;
+    M->SetNumberField(TEXT("drops"), LocalDrops);
+    auto Loss = MakeShared<FJsonObject>();
+    for (const auto& Gap : C.Gaps) Loss->SetNumberField(Gap.Key.ToString().ToLower(), Gap.Value);
+    M->SetObjectField(TEXT("gaps"), Loss);
+    auto Windows = MakeShared<FJsonObject>();
+    for (const auto& Pair : C.LossWindows)
+    {
+        auto Window = MakeShared<FJsonObject>();
+        Window->SetStringField(TEXT("reason"), Pair.Value.Reason.ToString().ToLower());
+        SetTime(Window,TEXT("first"), FMath::Clamp(Pair.Value.First, C.Start, Ending)-C.Start);
+        SetTime(Window,TEXT("last"), FMath::Clamp(Pair.Value.Last, C.Start, Ending)-C.Start);
+        if (Pair.Value.Ranges.Num()>1)
+        {
+            FValues Ranges;
+            for (const auto& Span:Pair.Value.Ranges)
+            {
+                FValues Bounds;
+                Bounds.Add(ShortNumber(FMath::Clamp(Span.From,C.Start,Ending)-C.Start,6));
+                Bounds.Add(ShortNumber(FMath::Clamp(Span.To,C.Start,Ending)-C.Start,6));
+                Ranges.Add(MakeShared<FJsonValueArray>(MoveTemp(Bounds)));
+            }
+            Window->SetArrayField(TEXT("ranges"),Ranges);
+        }
+        if (C.Bounded.Contains(Pair.Key)) Window->SetBoolField(TEXT("at_most"),true);
+        Windows->SetObjectField(Pair.Key.ToString().ToLower(), Window);
+    }
+    M->SetObjectField(TEXT("loss_windows"),Windows);
+    auto Events = MakeShared<FJsonObject>();
+    for (const auto& It : C.Highlights) Events->SetNumberField(It.Key.ToString().ToLower(),It.Value);
+    M->SetObjectField(TEXT("events"), Events);
+    return M;
+}
+
+void Journal::Observed(const FClip& C,const FData& M)
+{
+    if (C.Policy || C.NeedsPawnSchema) M->SetNumberField(TEXT("motion_samples"),C.MotionSamples);
+    if (C.InterruptedInputs.Num())
+    {
+        FValues Partial;
+        for (FName Track:C.InterruptedInputs)
+            Partial.Add(MakeShared<FJsonValueString>(Track.ToString().ToLower()));
+        M->SetArrayField(TEXT("input_transitions"),Partial);
+    }
+    M->SetBoolField(TEXT("every_tick_samples"), C.bDenseSamples);
+    M->SetNumberField(TEXT("mouse_axes"),C.Mouse);
+    M->SetNumberField(TEXT("wheel_up"),C.WheelUp);
+    M->SetNumberField(TEXT("wheel_down"),C.WheelDown);
+    M->SetArrayField(TEXT("highlights"), C.Timeline);
+    auto Totals = MakeShared<FJsonObject>();
+    for (const auto& It : C.Totals) Totals->SetNumberField(It.Key.ToString().ToLower(),It.Value);
+    M->SetObjectField(TEXT("counts"), Totals);
+}
+
+bool Journal::IndexText(const FData& I,FUtf8String& Json)
+{
+    auto Spell=[&](){
+        FString Text;
+        auto Encoder=TJsonWriterFactory<TCHAR,TCondensedJsonPrintPolicy<TCHAR>>::Create(&Text);
+        if (!FJsonSerializer::Serialize(I.ToSharedRef(),Encoder)) return false;
+        FTCHARToUTF8 Utf8(*Text);
+        if (Utf8.Length()>FBlockIndex::MaxBytes) return false;
+        Json=FUtf8String(*Text);
+        return true;
+    };
+    if (Spell()) return true;
+    I->RemoveField(TEXT("objects"));
+    return Spell();
+}
+
 void FClipWriter::Finish(TSharedPtr<FClip> C, double End, int64 Lost, double P95, double Peak)
 {
     Pipe.Launch(UE_SOURCE_LOCATION, [this,C,End,P95,Peak] {
         PW_SPAN(Worker);
         PW_RECORDER_MEMORY();
-        auto M = MakeShared<FJsonObject>();
-        M->SetNumberField(TEXT("schema"), 4);
+        auto M=Journal::Identity(*C);
+        M->SetNumberField(TEXT("schema"), NormalClipSchema);
         if (C->Policy || C->NeedsPawnSchema) M->SetBoolField(TEXT("pawns"),true);
         const EClipStop Stopped=C->Stopped.load();
         // A recording which stopped by itself ends with its last block.
         const double Ending=Stopped==EClipStop::None ? End : C->CutAt;
         const double Press=Stopped==EClipStop::None ? C->Press : 0;
-        if (C->Policy) M->SetObjectField(TEXT("capture_policy"),C->Policy);
+        const auto Facts=Journal::Producer(*C,Ending);
+        M->Values.Append(Facts->Values);
+        auto Windows=M->GetObjectField(TEXT("loss_windows"));
+        Journal::Observed(*C,M);
         if (C->RequestedSeconds)
         {
             M->SetNumberField(TEXT("requested_history_s"),C->RequestedSeconds);
             M->SetStringField(TEXT("history_reason"),C->HistoryReason);
         }
-        if (C->Policy || C->NeedsPawnSchema) M->SetNumberField(TEXT("motion_samples"),C->MotionSamples);
-        if(C->Network) M->SetObjectField(TEXT("network"),C->Network);
+
         const bool KeysPresent=C->bKeys || C->Totals.Contains(TEXT("keys")) || C->Gaps.Contains(TEXT("keys")) ||
             C->Index.ContainsByPredicate([](const auto& Entry){
                 return Entry.Track==TEXT("keys");
             });
         M->SetBoolField(TEXT("viewport_keys"),KeysPresent);
-        auto Conflicts=MakeShared<FJsonObject>();
-        auto Describe=[&](const TCHAR* Track,const FActionConflict& Conflict){
-            if (!Conflict.Count && !Conflict.Overflow.First) return;
-            auto Notice=MakeShared<FJsonObject>();
-            FValues Names;
-            for (int32 I=0; I<Conflict.Count; ++I)
-                Names.Add(MakeShared<FJsonValueString>(Conflict.Entries[I].Name.ToString().Left(64)));
-            Notice->SetArrayField(TEXT("names"),Names);
-            Notice->SetBoolField(TEXT("more"),Conflict.Overflow.First!=0);
-            Conflicts->SetObjectField(Track,Notice);
-        };
-        Describe(TEXT("actions"),C->ActionsConflict);
-        Describe(TEXT("peer_input"),C->PeerConflict);
-        if (!Conflicts->Values.IsEmpty()) M->SetObjectField(TEXT("action_name_conflicts"),Conflicts);
-        if (C->InterruptedInputs.Num())
-        {
-            FValues Partial;
-            for (FName Track:C->InterruptedInputs)
-                Partial.Add(MakeShared<FJsonValueString>(Track.ToString().ToLower()));
-            M->SetArrayField(TEXT("input_transitions"),Partial);
-        }
-        M->SetBoolField(TEXT("every_tick_requested"), C->bEveryTickRequested);
-        M->SetBoolField(TEXT("every_tick_samples"), C->bDenseSamples);
-        M->SetStringField(TEXT("plugin"), C->PluginVersion);
         const FDateTime SavedUtc = FDateTime::UtcNow();
         M->SetStringField(TEXT("saved_utc"), SavedUtc.ToIso8601());
-        M->SetStringField(TEXT("engine"), FEngineVersion::Current().ToString());
-        M->SetStringField(TEXT("build"), C->Build);
-        M->SetStringField(TEXT("revision"), C->Revision);
-        M->SetStringField(TEXT("project"), C->Project);
-        M->SetStringField(TEXT("map"), C->Map);
-        M->SetStringField(TEXT("world"), C->World);
-        M->SetStringField(TEXT("mode"), C->Mode);
-        M->SetStringField(TEXT("capture_detail"), C->Detail);
-        M->SetStringField(TEXT("id"), C->Id);
         SetTime(M,TEXT("duration"), Ending-C->Start);
         SetTime(M,TEXT("save"), Press ? Press-C->Start : Ending-C->Start);
         // A recording which stopped by itself has no Stop marker among its rows.
         M->SetNumberField(TEXT("marker_seq"), Stopped==EClipStop::None ? C->MarkerSeq : 0);
-        M->SetNumberField(TEXT("mouse_axes"),C->Mouse);
-        M->SetNumberField(TEXT("wheel_up"),C->WheelUp);
-        M->SetNumberField(TEXT("wheel_down"),C->WheelDown);
-        M->SetArrayField(TEXT("highlights"), C->Timeline);
         M->SetNumberField(TEXT("tail_requested"), C->Tail);
         M->SetNumberField(TEXT("tail_actual"), C->Tail ? FMath::Clamp(Ending-C->Press,0.,C->Tail) : 0.);
-        int64 LocalDrops = 0;
-        for (const auto& Gap : C->Gaps) LocalDrops += Gap.Value;
-        M->SetNumberField(TEXT("drops"), LocalDrops);
-        auto Loss = MakeShared<FJsonObject>();
-        for (const auto& Gap : C->Gaps) Loss->SetNumberField(Gap.Key.ToString().ToLower(), Gap.Value);
-        M->SetObjectField(TEXT("gaps"), Loss);
-        auto Windows = MakeShared<FJsonObject>();
-        for (const auto& Pair : C->LossWindows)
-        {
-            auto Window = MakeShared<FJsonObject>();
-            Window->SetStringField(TEXT("reason"), Pair.Value.Reason.ToString().ToLower());
-            SetTime(Window,TEXT("first"), FMath::Clamp(Pair.Value.First, C->Start, Ending)-C->Start);
-            SetTime(Window,TEXT("last"), FMath::Clamp(Pair.Value.Last, C->Start, Ending)-C->Start);
-            if (Pair.Value.Ranges.Num()>1)
-            {
-                FValues Ranges;
-                for (const auto& Span:Pair.Value.Ranges)
-                {
-                    FValues Bounds;
-                    Bounds.Add(ShortNumber(FMath::Clamp(Span.From,C->Start,Ending)-C->Start,6));
-                    Bounds.Add(ShortNumber(FMath::Clamp(Span.To,C->Start,Ending)-C->Start,6));
-                    Ranges.Add(MakeShared<FJsonValueArray>(MoveTemp(Bounds)));
-                }
-                Window->SetArrayField(TEXT("ranges"),Ranges);
-            }
-            if (C->Bounded.Contains(Pair.Key)) Window->SetBoolField(TEXT("at_most"),true);
-            Windows->SetObjectField(Pair.Key.ToString().ToLower(), Window);
-        }
         if (Stopped!=EClipStop::None)
         {
             M->SetStringField(TEXT("ended_early"), Stopped==EClipStop::Index ? TEXT("index_limit") :
@@ -927,7 +1069,7 @@ void FClipWriter::Finish(TSharedPtr<FClip> C, double End, int64 Lost, double P95
                 Windows->SetObjectField(TEXT("markers"),Window);
             }
         }
-        M->SetObjectField(TEXT("loss_windows"), Windows);
+
         M->SetStringField(TEXT("live_coding"), TEXT("unknown"));
         M->SetStringField(TEXT("source_dirty"), TEXT("unknown"));
         M->SetStringField(TEXT("presentation"),TEXT("nearby_world_and_tracked"));
@@ -935,53 +1077,263 @@ void FClipWriter::Finish(TSharedPtr<FClip> C, double End, int64 Lost, double P95
         M->SetNumberField(TEXT("sample_peak_us"), Peak);
         M->SetNumberField(TEXT("bytes"), C->Size);
         M->SetNumberField(TEXT("data_bytes"), C->DataBytes);
-        auto Totals = MakeShared<FJsonObject>();
-        for (const auto& It : C->Totals) Totals->SetNumberField(It.Key.ToString().ToLower(),It.Value);
-        M->SetObjectField(TEXT("counts"), Totals);
         if (C->Policy && KeysPresent)
-            C->Policy->SetStringField(TEXT("keys"),TEXT("on"));
-        auto Events = MakeShared<FJsonObject>();
-        for (const auto& It : C->Highlights) Events->SetNumberField(It.Key.ToString().ToLower(),It.Value);
-        M->SetObjectField(TEXT("events"), Events);
+            M->GetObjectField(TEXT("capture_policy"))->SetStringField(TEXT("keys"),TEXT("on"));
         if (C->Error.IsEmpty() && C->bDamaged) C->Error=TEXT("block_write_failed");
-        if (C->Data)
-        {
-            const bool Flushed=C->Data->Flush();
-            C->Data.Reset();
-            bool Named=true;
+        // A recording keeps what was checkpointed. A save is whole or nothing while it is written, so it keeps
+        // its files only once every block of it is written and checkpointed.
+        const auto& Lease=C->JournalLease;
+        const bool Keep=Lease && Lease->Committed>0 && (C->Mode==TEXT("Manual") ||
+            (C->Error.IsEmpty() && !Lease->Failed && Lease->Committed==C->DataBytes));
+        if (C->Data && !C->Data->Flush() && C->Error.IsEmpty()) C->Error=TEXT("block_write_failed");
+        auto Job=MakeShared<FPublication>();
+        Job->Keep=Keep;
+        Job->Clip=C;
+        Job->Manifest=M;
+        Job->Utc=SavedUtc;
 #if PW_TEST_HOST
-            if (Fault==3) { Fault=0; Named=false; }
+        Job->Fault=Fault;
+        Fault=0;
 #endif
-            if (C->Error.IsEmpty() && (!Flushed || !Named ||
-                !IFileManager::Get().Move(*(C->Root/TEXT("blocks.bin")),*(C->Root/TEXT("blocks.bin.part")),true,true,false,true)))
-                C->Error=TEXT("block_write_failed");
-        }
-        FString Crc;
-        int64 Size = 0;
-        Measure();    // A save which failed before this one leaves no count.
-        if (HeldFor==C.Get()) { ManifestHeld=0; HeldFor=nullptr; }
-        if (C->Error.IsEmpty() && ManifestHeld && FreeBytes(C->Root) < ManifestRoom(C->Index.Num())+ManifestHeld)
-            C->Error=TEXT("manifest_write_failed");
-        if (C->Error.IsEmpty() && !Store(C->Root / TEXT("manifest.json"), M, Size, Crc, Quota-Used-ManifestHeld,&C->Index))
-            C->Error = Size>Quota-Used-ManifestHeld ? TEXT("quota") : TEXT("manifest_write_failed");
-#if PW_TEST_HOST
-        if (C->Error.IsEmpty() && FParse::Param(FCommandLine::Get(),TEXT("PawnWirePauseAfterPublish")))
-            FPlatformProcess::Sleep(15.f);
-#endif
-        Used += Size;
-        if (!C->Error.IsEmpty() && C->bCreated)
-        {
-            // Only unlink names this writer produces.
-            auto& Files=IFileManager::Get();
-            for (const TCHAR* Name:{TEXT("blocks.bin.part"),TEXT("blocks.bin"),TEXT("manifest.json.part")})
-                Files.Delete(*(C->Root/Name),false);
-            if (!Files.DeleteDirectory(*C->Root,false,false)) C->Error+=TEXT(" Partial files remain in ")+C->Id;
-            Used=-1;
-        }
-        LastStorage=Used;
-        FReceipt Receipt{C->Id, C->Error, {}, SavedUtc, C->Network.IsValid()};
-        Receipt.Describe(M);
-        Finished.Enqueue(MoveTemp(Receipt));
+        Advance(Job,FPlatformTime::Seconds());
     });
+}
+
+void FClipWriter::Advance(TSharedPtr<FPublication> Job,double Now,bool Closing)
+{
+    auto& J=*Job;
+    auto& C=*J.Clip;
+    auto Lease=C.JournalLease;
+    const bool Preserve=J.Keep;
+    auto Report=[&]{
+        if (J.Reported) return;
+        J.Reported=true;
+        FReceipt Receipt{C.Id,C.Error,{},J.Utc,C.Network.IsValid()};
+        Receipt.bPrivatePrefix=!J.Published && Preserve;
+        Receipt.bProtectionFailed=Lease && Lease->Failed && !C.ProtectionReported;
+        Receipt.Describe(J.Manifest);
+#if PW_TEST_HOST
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireExitTrial")))
+            UE_LOG(LogTemp,Display,TEXT("PW_EXIT receipt %s published=%d error=%s private=%d"),
+                *C.Id,int32(J.Published),*C.Error,int32(Receipt.bPrivatePrefix));
+#endif
+        Finished.Enqueue(MoveTemp(Receipt));
+    };
+    using Storage::Result;
+    auto Defer=[&](Result Code){
+        if (Code==Result::Ok || Closing || (Code!=Result::Busy && !J.Published)) return false;
+        if (!J.Until) J.Until=Now+3.;
+        J.Next=Now+J.Delay;
+        J.Delay=FMath::Min(.4,J.Delay*2);
+        if (Now>=J.Until || Code!=Result::Busy)
+        {
+            if (!C.Error.IsEmpty()) return false;
+            J.Blocked=true;
+            Blocked=true;
+            if (J.Published)
+            {
+                Notices.Enqueue(C.Id+TEXT("  Saved privately. Retry cleanup before sharing."));
+                Report();
+                J.Manifest.Reset();
+                C.Index.Empty();
+                C.Credits.Empty();
+                C.Metadata.Shrink(0);
+            }
+            else Notices.Enqueue(C.Id+TEXT("  Publication blocked by another program. Close it and choose Retry."));
+        }
+        Waiting.Add(Job);
+        Scheduled=true;
+        if (!J.Blocked) Automatic=true;
+        return true;
+    };
+    auto Failure=[](Result Code,const TCHAR* Other)->FString{
+        switch (Code)
+        {
+        case Result::Permission: return TEXT("permission_denied");
+        case Result::Conflict: return TEXT("destination_conflict");
+        case Result::Identity: return TEXT("storage_identity_changed");
+        case Result::Busy: return TEXT("publication_blocked");
+        default: return Other;
+        }
+    };
+    // A late tick must never make an automatic attempt after the deadline.
+    const bool Expired=J.Until && Now>=J.Until;
+    if (Expired && Defer(Result::Busy)) return;
+    if (!J.Published && C.Error.IsEmpty() && C.Data)
+    {
+        Result Code=Result::Ok;
+#if PW_TEST_HOST
+        if (J.Fault==3) Code=Result::IO;
+        else if (J.Fault==6) { Code=Result::Busy; J.Fault=0; }
+        else if (J.Fault==7) Code=Result::Permission;
+        else
+#endif
+        Code=C.Data->Publish(C.DataBytes);
+        if (Defer(Code)) return;
+        if (Code!=Result::Ok) C.Error=Failure(Code,TEXT("block_write_failed"));
+    }
+    if (!J.Published && C.Error.IsEmpty() && !J.Stage)
+    {
+#if PW_TEST_HOST
+        if (J.Fault==8) C.Error=TEXT("manifest_write_failed");
+#endif
+        if (C.Error.IsEmpty() && !StageManifest(J) && C.Error.IsEmpty()) C.Error=TEXT("manifest_write_failed");
+        if (C.Error.IsEmpty())
+        {
+            Journal::Complete(C,J.Manifest,J.Size,J.Crc,C.DataBytes+J.Size);
+#if PW_TEST_HOST
+            if (!AllowPublish(C.Id)) C.Error=TEXT("manifest_write_failed");
+#endif
+        }
+    }
+    if (!J.Published && C.Error.IsEmpty())
+    {
+        Result Code=Result::Ok;
+#if PW_TEST_HOST
+        if (J.Fault==9 || J.Fault==16) { Code=Result::Busy; J.Fault=0; }
+        else if (J.Fault==20) Code=Result::Busy;     // Never released.
+        else if (J.Fault==18) { Code=Result::Busy; if (++J.Tries>=8) J.Fault=0; }   // About 2 s of attempts.
+        else if (J.Fault==19 && UObjectInitialized()) Code=Result::Busy;  // Until Unreal's objects are gone.
+        else if (J.Fault==10) Code=Result::IO;
+        else
+#endif
+        Code=J.Stage->Publish(J.Size);
+        if (Defer(Code)) return;
+        if (Code!=Result::Ok) C.Error=Failure(Code,TEXT("manifest_write_failed"));
+        else if (!J.Stage->Verify(J.Size,J.Crc)) C.Error=TEXT("publication_unverified");
+        else
+        {
+            J.Published=true;
+#if PW_TEST_HOST
+            if (KillTrial::At(TEXT("PauseAfterPublish"))) KillTrial::Hold(C.Id);
+            if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireJournalTrial")))
+            {
+                if (!Lease->Failed) Journal::Compare(C,J.Manifest);
+                else if (C.Stopped.load()==EClipStop::None && J.Fault!=15)
+                {
+                    UE_LOG(LogTemp,Error,TEXT("PW_JOURNAL missing %s"),*C.Id);
+                }
+            }
+#endif
+        }
+    }
+    // Keep the original handles pinned through retirement, including a deferred cleanup.
+    bool Clean=!J.Published || ((!C.Data || C.Data->Matches(C.DataBytes)) && J.Stage->Verify(J.Size,J.Crc));
+    if (!Clean && Defer(Result::Identity)) return;
+    if (!J.Published && !Preserve)
+    {
+        for (auto File:{J.Stage,C.Data})
+        {
+            if (!File) continue;
+            const Result Code=File->Discard();
+            if (Defer(Code)) return;
+            if (Code!=Result::Ok) Clean=false;
+        }
+    }
+    if (Clean && Lease && Lease->Space->Open() && (J.Published || !Preserve))
+    {
+#if PW_TEST_HOST
+        if (J.Fault==17 && Defer(Result::Permission)) return;
+        if (J.Fault==14)
+        {
+            J.Fault=0;
+            if (Defer(Result::Busy)) return;
+        }
+#endif
+        if (const Result Code=Lease->Retire(); Code!=Result::Ok)
+        {
+            if (Defer(Code)) return;
+            Clean=false;
+        }
+    }
+    if (C.Data) C.Data->Close();
+    if (J.Stage) J.Stage->Close();
+    if (Lease) Lease->Release();
+    if (!J.Published && !Preserve && C.bCreated)
+        Clean&=IFileManager::Get().DeleteDirectory(*C.Root,false,false);
+    if (!Clean) Notices.Enqueue(C.Id+TEXT("  Private files remain. Cleanup could not finish."));
+    // Refresh the UI count separately from admission. A cached count never authorizes a write.
+    LastStorage=-1;
+    if (Lease)
+    {
+        Storage::Guard Lock(Lease->Space->Root);
+        Storage::Totals Sum;
+        if (Lock.Locked && Storage::Scan(Lease->Space->Root,L"",Sum)==Storage::Result::Ok)
+            LastStorage=Sum.Actual;
+    }
+    Report();
+}
+
+void FClipWriter::TickJobs(double Now,bool Retry,bool Closing)
+{
+    auto Jobs=MoveTemp(Waiting);
+    Blocked=false;
+    for (auto& Job:Jobs)
+    {
+        if (Job->Blocked && Retry)
+        {
+            Job->Blocked=false;
+            Job->Until=Job->Next=0;
+            Job->Delay=.025;
+#if PW_TEST_HOST
+            if (Job->Fault==9 || Job->Fault==17) Job->Fault=0;
+#endif
+        }
+        if (Closing || (!Job->Blocked && Now>=Job->Next)) Advance(Job,Now,Closing);
+        else
+        {
+            Waiting.Add(Job);
+            if (Job->Blocked) Blocked=true;
+        }
+    }
+    Scheduled=!Waiting.IsEmpty();
+    Automatic=Waiting.ContainsByPredicate([](const auto& Job){return !Job->Blocked;});
+}
+
+void FClipWriter::Pump(bool Retry)
+{
+    if (!Scheduled || (!Retry && (!Automatic || Pumping.exchange(true)))) return;
+    Pipe.Launch(UE_SOURCE_LOCATION,[this,Retry]{
+        TickJobs(FPlatformTime::Seconds(),Retry,false);
+        if (!Retry) Pumping=false;
+    });
+}
+
+#if PW_TEST_HOST
+void FClipWriter::TrialTick(double Now,bool Retry)
+{
+    Pipe.Launch(UE_SOURCE_LOCATION,[this,Now,Retry]{ TickJobs(Now,Retry,false); });
+    TrialDrain();
+}
+#endif
+
+void FClipWriter::Shutdown()
+{
+    // One budget for the whole close, which every waiting clip shares. A clip's own earlier deadline stands.
+    const double End=FPlatformTime::Seconds()+3;
+    Pipe.WaitUntilEmpty();
+    MetadataPipe.WaitUntilEmpty();
+    if (!Scheduled) return;
+    // Nothing ticks after this. Waiting retries run until the budget is spent, and the caller does the sleeping
+    // so the pipe never does. Then every clip still waiting gets one last attempt.
+    while (Automatic && FPlatformTime::Seconds()<End)
+    {
+        FPlatformProcess::Sleep(.025f);
+        Pipe.Launch(UE_SOURCE_LOCATION,[this]{ TickJobs(FPlatformTime::Seconds(),false,false); });
+        Pipe.WaitUntilEmpty();
+    }
+    Pipe.Launch(UE_SOURCE_LOCATION,[this]{ TickJobs(FPlatformTime::Seconds(),false,true); });
+    Pipe.WaitUntilEmpty();
+}
+
+void FClipWriter::WarnUnfinished(const TArray<TSharedPtr<FClip>>& Unfinished)
+{
+    for (const auto& C:Unfinished)
+    {
+        const auto& Lease=C->JournalLease;
+        UE_LOG(LogTemp,Warning,TEXT("PawnWire: clip %s was still recording when the editor closed and was not published. %s"),
+            *C->Id,Lease && Lease->Committed>0 ? TEXT("Its private checkpoints were kept.")
+                : C->bCreated ? TEXT("It cannot be recovered and its partial files remain.") : TEXT("Nothing of it was written."));
+    }
 }
 }

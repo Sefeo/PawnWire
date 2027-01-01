@@ -24,7 +24,7 @@ public:
     ~FLabActor()
     {
         check(IsInGameThread());
-        if (UWorld* W=World.Get()) W->RemoveOnActorRemovedFromWorldHandler(Removal);
+        if (UObjectInitialized() && World.IsValid()) World->RemoveOnActorRemovedFromWorldHandler(Removal);
     }
 
     // Reserve the slot before spawning. A caller may lose its owner inside

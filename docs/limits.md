@@ -19,7 +19,7 @@ The [validation record](validation.md) lists what was tested for each version. M
 
 **Visible editor startup.** On the test machine, Unreal reported graphics device loss shortly after Play began in 3 of 11 visible automated starts. Ten later starts at the original timing completed without device loss. The cause is unknown. If the editor crashes, keep its log and check the game state before repeating an action. See [the startup checks](validation.md#pre-freeze-verification-on-27-december-2026).
 
-**1.5 RC1 targets** Win64 Unreal Editor 5.7, 5.8 and 5.9, Play in Editor, a possessed pawn and Enhanced Input. Walking checks need Character Movement. Gamepad tests used simulated input. Physical controllers and hot-plug behavior remain unverified.
+**1.6 RC1 targets** Win64 Unreal Editor 5.7, 5.8 and 5.9, Play in Editor, a possessed pawn and Enhanced Input. Walking checks need Character Movement. Gamepad tests used simulated input. Physical controllers and hot-plug behavior remain unverified.
 
 **Refused:** packaged games. PawnWire's modules are excluded from Shipping builds, and that exclusion was checked at startup and registration, not by playing a packaged game.
 
@@ -121,7 +121,7 @@ See [record a bug](recording.md).
 
 **Refused:** packaged games, and recording without Editor Play.
 
-Rolling history targets 1 to 600 seconds. The 64 MiB recorder budget includes reservations and shared work with pending saves. Total editor memory can be higher. Check the retained duration and track coverage separately. A grouped event crossing a window boundary can be omitted with a gap.
+Rolling history targets 1 to 600 seconds. The 64 MiB recorder budget includes reservations and shared work with pending saves. Total editor memory can be higher. Check the retained duration and track coverage separately. A grouped event crossing a window boundary can be omitted with a gap. The first seconds of a clip from history can lack state values, which are repeated about every 5 seconds.
 
 **Single-player pawn recordings** follow possession. A car or custom pawn can supply position, reported velocity, view and mapped action values. Ground state and Character-specific probes still require a walking Character. Missing velocity is unknown. On UE 5.7, a pawn without a standard velocity provider can use an active Mover component's native velocity. The Mover example does not establish navigation or prediction support. Game-specific [adapter reports](adapters.md#record-state-in-clips) depend on the chosen recording detail. In Custom, select project reports and include samples when needed.
 
@@ -136,10 +136,14 @@ The [simultaneous controls](cases.md#simultaneous-controls) command requires dri
 
 **Know this:**
 
-- A crash or forced exit can leave a recording incomplete, and the unsaved history is lost. Session files can remain after a crash. Clips never expire automatically. At the 2 GiB storage quota a manual recording stops and keeps what fit, and a rolling save is refused.
-- If Unreal exits while Play still runs (Ctrl+C, closing the log console, or code which forces the exit), PawnWire can touch a destroyed object while it shuts down. The editor may then crash on the way out, and a clip still being saved can be lost. End Play first.
+- A crash or forced exit cuts a recording off at its last checkpoint. You can [recover that part](recording.md#after-a-crash). Unsaved history is lost unless the disk copy was on. Session files can remain after a crash. Clips never expire automatically. At the 2 GiB storage quota a manual recording stops and keeps what fit, and a rolling save is refused.
+- If Unreal exits while Play still runs (Ctrl+C, closing the log console, or code which forces the exit), the editor may crash on the way out. Unreal 5.7 does this without PawnWire too. A clip still being saved may then need recovery. End Play first.
+- A recovered clip identifies its verified end. It cannot tell you exactly when or why Unreal stopped or how much was lost.
+- The disk copy of recent history holds at most the last 30 seconds. All projects and editors together get 32 MiB for it. It can fall behind on a slow disk, and the menu then says so.
+- After a crash more than about 30 seconds into a level load, the disk copy of the previous level is already gone.
+- If a part of an interrupted recording is damaged after you started to recover it, the menu can refuse to discard it. Close Unreal and delete its folder by hand.
 - If the writer falls behind for most of a minute during heavy play, for example on a stalled disk or with several ten-minute saves in a row on a slow PC, unsaved history can be lost.
-- Saving ten busy minutes took 4.3 s on the test PC. Play goes on meanwhile. Unreal waits for the save when you quit.
+- Two [ten-minute saves](../Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep) took 5.87 s and 6.57 s on the test PC. The second request overlapped the first. Play goes on meanwhile. Unreal waits for the save when you quit.
 - At the recorder's memory limit, which only very busy games reach, the seconds which pass while a save is written can be lost. Older history stays, later clips report the gap, and a tail ends early.
 - A manual recording which fails before its first block still shows REC until you press Stop.
 - At the recorder's memory limit, Save can be refused during a manual recording.

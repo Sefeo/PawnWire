@@ -83,10 +83,12 @@ void FActorHooks::Watch(FConsumer& C,AActor* A,bool Enable)
 
 void FActorHooks::Stop(FConsumer& C)
 {
-    for (auto A:C.Interests.Array()) if (A.IsValid()) Watch(C,A.Get(),false);
+    if (UObjectInitialized() && IsValid(Listener.Get()))
+        for (auto A:C.Interests.Array()) if (A.IsValid()) Watch(C,A.Get(),false);
     C={};
     if (History.Spawn || Motion.Spawn || Manual.Spawn) return;
-    if (World.IsValid())
+    if (UObjectInitialized() && IsValid(Listener.Get())) Listener->Forward=nullptr;
+    if (UObjectInitialized() && World.IsValid())
     {
         World->RemoveOnActorSpawnedHandler(Added);
         World->RemoveOnActorDestroyedHandler(Removed);

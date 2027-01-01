@@ -228,9 +228,27 @@ public:
             OpenAccess(FParse::Param(FCommandLine::Get(), TEXT("PawnWireDrive")) ? EAccess::Drive : EAccess::Read);
     }
 
-    virtual void ShutdownModule() override
+    bool Stopping=false;
+
+    void ShutdownModule() override
     {
-        if(!Consumer) return;
+#if PW_TEST_HOST
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireExitTrial")))
+            UE_LOG(LogTemp,Display,TEXT("PW_EXIT Bridge unload stopped=%d objects=%d"),int32(Stopping),int32(UObjectInitialized()));
+#endif
+        StopBeforeExit();
+    }
+
+    void StopBeforeExit() override
+    {
+        if (!Consumer || Stopping) return;
+#if PW_TEST_HOST
+        // The exit trial's late case. See ExitTrial.inl in the Recorder.
+        FString ExitCase;
+        if (UObjectInitialized() && FParse::Value(FCommandLine::Get(),TEXT("PawnWireExitCase="),ExitCase) &&
+            ExitCase==TEXT("late")) return;
+#endif
+        Stopping=true;
         FTSTicker::GetCoreTicker().RemoveTicker(Ticker);
         FWorldDelegates::OnWorldTickStart.RemoveAll(this);
         if (GIsEditor) FEditorDelegates::PrePIEEnded.RemoveAll(this);
@@ -242,6 +260,20 @@ public:
         FEditorDelegates::SingleStepPIE.RemoveAll(this);
         FBlueprintCoreDelegates::OnScriptException.RemoveAll(this);
         UnbindEditor();
+        if (!UObjectInitialized())
+        {
+            // Object purge already ran. Never synthesize input or call project code here.
+            Errors.Close();
+            Batch.Diagnostics.Reset();
+            if (CaptureJob.IsValid()) CaptureJob.Wait();
+            Pipe->Stop();
+            Disconnect();
+#if PW_TEST_HOST
+            if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireExitTrial")))
+                UE_LOG(LogTemp,Display,TEXT("PW_EXIT Bridge stopped objects=0"));
+#endif
+            return;
+        }
         CloseAccess(TEXT("shutdown"));
         // Access may already be off with an axis still awaiting player evaluation.
         // No further world tick can drain it or detach the possession listener.
@@ -257,7 +289,12 @@ public:
 #endif
         for(auto Id:TestHelpers)UnregisterFixture(Id);
         Peers.Stop(TEXT("shutdown"));
+        if (Motion.Active()) Motion.Stop();
         Disconnect();
+#if PW_TEST_HOST
+        if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireExitTrial")))
+            UE_LOG(LogTemp,Display,TEXT("PW_EXIT Bridge stopped objects=%d"),int32(UObjectInitialized()));
+#endif
     }
 
 private:

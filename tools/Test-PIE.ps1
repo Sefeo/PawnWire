@@ -23,6 +23,7 @@ param(
     [string]$PythonExe
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 # Isolated warm workers must use the caller's interpreter even with a different LOCALAPPDATA.
 $client = '.\pw.cmd'
 $clientArgs = @()
@@ -63,6 +64,7 @@ $arguments = @(
     if (!$Multiplayer) { '-ini:EditorPerProjectUserSettings:[/Script/UnrealEd.LevelEditorPlaySettings]:PlayNetMode=PIE_Standalone,PlayNumberOfClients=1,bLaunchSeparateServer=False' }
     '-unattended -nosound -nosplash -NoLiveCoding -NoSourceControl -NoP4'
     '-PawnWire -PawnWireTestHost'
+    $ReportBlock
     if ($Benchmark -or $RenderedUI) { '-PawnWireScreenshots' }
     if ($Faults -or $Scenario -eq 'Generic') { '-PawnWireFaultTests -NoCrashReports' }
     if ($Multiplayer) { '-PawnWireMultiplayer'; if (!$ReadOnly) { '-PawnWireSetup' } }
@@ -203,6 +205,7 @@ try {
                 $lastReason = $reason
                 continue
             }
+            Wait-ReportBlock $editor
             $lastReason = 'ready'
             $seenManifest = $seenPipe = $true
             $probe = Read-PawnWireHealth
@@ -217,6 +220,7 @@ try {
         $detail = if ($lastError) { " Last readiness error=$lastError." } else { '' }
         throw "PIE startup failed in PID $($editor.Id) ($outcome) elapsed_ms=$($timer.ElapsedMilliseconds). Last state=$lastReason.$detail Editor log (if created)=$launchLog"
     }
+    Wait-ReportBlock $editor
     $suite = if ($Multiplayer) { "tests.peers_live" } elseif ($Adapters) { "tests.adapters" } elseif ($Motion) { "tests.motion" } elseif ($FindSetup) { "tests.find_setup" } elseif ($RenderedUI) { "tests.rendered" } elseif ($Traversal) { "tests.traversal" } else { "tests.pie" }
     if ($Scenario) {
         $folder = "Saved/PawnWire/Cases/$Scenario-$($editor.Id)-$([guid]::NewGuid().ToString('N'))"

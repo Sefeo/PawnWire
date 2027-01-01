@@ -49,8 +49,12 @@ class Numbers(unittest.TestCase):
 
     def test_both_sides_agree(self):
         self.assertIn(f"constexpr int32 Protocol = {pw.PROTOCOL};", text("PawnWire/Public/WireVersions.h"))
-        self.assertIn(f'SetNumberField(TEXT("schema"), {clips.SCHEMA});', text("PawnWireRecorder/Private/WireClip.cpp"))
-        self.assertIn(f'GetNumberField(TEXT("schema"))<={clips.SCHEMA}', text("PawnWireRecorder/Private/WireRecorder.cpp"))
+        versions = text("PawnWire/Public/WireVersions.h")
+        self.assertEqual(clips.SUPPORTED_SCHEMAS, (1, 2, 3, 4, 5))
+        self.assertIn(f"constexpr int32 NormalClipSchema = {clips.NORMAL_SCHEMA};", versions)
+        self.assertIn(f"constexpr int32 RecoveredClipSchema = {clips.SCHEMA};", versions)
+        self.assertIn('SetNumberField(TEXT("schema"), NormalClipSchema);', text("PawnWireRecorder/Private/WireClip.cpp"))
+        self.assertIn("Schema!=RecoveredClipSchema", text("PawnWireRecorder/Private/WireRecorder.cpp"))
 
     def test_a_changed_adapter_header_needs_a_new_version(self):
         version = int(re.search(r"#define PAWNWIRE_ADAPTER_VERSION (\d+)", text("PawnWire/Public/PawnWireAdapter.h"))[1])
@@ -179,6 +183,28 @@ class Handshake(unittest.TestCase):
             (self.root / "Game/Source").rmdir()
             (self.root / "Game/Binaries/Win64/GameEditor.target").unlink()
             self.assertEqual(refused(), "")
+
+    def test_recovered_and_normal_readers(self):
+        from tests.test_clips import recovered
+        key = "c" * 16
+        folder = self.root / "PawnWire/Clips" / key
+        manifest = folder / "manifest.json"
+        staged = self.root / "standalone"
+        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                        str(ROOT / "install/Stage-Reader.ps1"), "-Destination", str(staged)],
+                       capture_output=True, check=True, timeout=30)
+        for path in (ROOT / "cli/pw.py", staged / "cli/pw.py"):
+            m = recovered(folder, origin=0, source="manual")
+            def show():
+                return self.cli("clip", "show", key, "--json", pw_path=path, code=0)
+            self.assertTrue(show()["recovery"]["missing_end"])
+            m.pop("recovery")
+            m.update(schema=4, save=m["duration"], ended_early="index_limit")
+            manifest.write_text(json.dumps(m))
+            self.assertEqual(show()["ended_early"], "index_limit")
+            del m["ended_early"]
+            manifest.write_text(json.dumps(m))
+            self.assertNotIn("ended_early", show())
 
     def test_the_readers_clip_command(self):
         def reader(folder):
@@ -408,7 +434,7 @@ class Messages(unittest.TestCase):
     def test_clip_format(self):
         good = self.clip("a" * 16, schema=2)
         self.assertEqual(clips.execute(good, self.root)["map"], "M")
-        for key, fields, said in (("b" * 16, dict(schema=5), "has format 5, but this CLI reads formats 1 to 4"),
+        for key, fields, said in (("b" * 16, dict(schema=6), "has format 6, but this CLI reads formats 1 to 5"),
                                   ("c" * 16, {}, "has format null"), ("d" * 16, dict(schema=True), "has format true")):
             with self.assertRaisesRegex(ValueError, "clip_format: this clip " + said):
                 clips.execute(self.clip(key, **fields), self.root)

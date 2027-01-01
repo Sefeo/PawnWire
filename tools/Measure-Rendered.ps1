@@ -8,6 +8,7 @@ param(
     [switch]$Reverse
 )
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 $project=(Resolve-Path "$HostRoot/WireTest.uproject").Path
 $profile=Get-Content -Raw "$HostRoot/Plugins/PawnWire/profile.json" | ConvertFrom-Json
 if(!$profile.testHost -or $profile.profile -notin 'Recorder','Both'){throw 'Requires a disposable Recorder or Both build'}
@@ -29,11 +30,13 @@ foreach($arm in $order){
         if($mode -like '*Dense'){'-PawnWireTickSmoke'}
         ('-ExecCmds="t.MaxFPS '+$Hz+'"')
         ('-abslog="'+$dir+'/run.log"')
+        $ReportBlock
     )
     # The child inherits this. Start-Process -Environment would need PowerShell 7.
     $oldStore=$env:LOCALAPPDATA
     $env:LOCALAPPDATA=$dir.FullName
     try { $process=Start-Process -WindowStyle Hidden -PassThru "$EngineRoot/Engine/Binaries/Win64/UnrealEditor.exe" -ArgumentList $argsList } finally { $env:LOCALAPPDATA=$oldStore }
+    Wait-ReportBlock $process
     if(!$process.WaitForExit(1000*(240+5*$seconds)) -or $process.ExitCode -or
        !(Select-String -LiteralPath "$dir/run.log" -SimpleMatch "PW_TRIAL frames=$($seconds*$Hz) queued=0" -Quiet)){
         throw "Invalid $mode run, inspect $dir"

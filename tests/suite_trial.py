@@ -7,6 +7,7 @@ import time
 import uuid
 
 from cli import owned, play, pw
+from tests import report_block
 
 
 def verify(engine, project):
@@ -28,12 +29,17 @@ def launch(engine, root):
     package = "/Game/ThirdPerson/Lvl_ThirdPerson"
     exe = engine / "Engine/Binaries/Win64/UnrealEditor.exe"
     argv = [exe, project, package, "-RenderOffscreen", "-unattended", "-NoLiveCoding", "-nosound",
-            "-NoP4", "-NoSplash", "-PawnWire", "-PawnWireDrive", "-PawnWireSuite"]
+            "-NoP4", "-NoSplash", "-PawnWire", "-PawnWireDrive", "-PawnWireSuite", *report_block.FLAGS]
     owner = uuid.uuid4().hex
     sessions = Path(os.environ["LOCALAPPDATA"]) / "PawnWire/Sessions"
     begin = time.monotonic()
     with owned.child(argv, dict(os.environ, PAWNWIRE_SUITE_OWNER=owner), root) as (pid, wait):
         print("PID", pid, flush=True)
+        try:
+            report_block.wait_blocked(pid)
+        except RuntimeError:
+            report_block.end_reporter(pid)      # The editor is killed on the way out.
+            raise
         while wait(.1) is None and time.monotonic() - begin < 150:
             try:
                 _, name, ticket = pw.select(sessions, pid)

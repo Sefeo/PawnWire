@@ -3,6 +3,7 @@
 #include "Misc/App.h"
 #include "WireRecorder.h"
 #include "PlayState.h"
+#include "StatePath.h"
 #include "GameFramework/PhysicsVolume.h"
 #include "GameFramework/PlayerState.h"
 #include "GameplayTagAssetInterface.h"
@@ -43,7 +44,7 @@ void FProbes::Discover(FRecorder& R,APlayerController* PC)
             if (Package.StartsWith(TEXT("/Engine/")) || Package==TEXT("/Script/Engine") ||
                 Package==TEXT("/Script/CoreUObject")) continue;
             const FString Field = P->GetName();
-            if (Field.Contains(TEXT("Password")) || Field.Contains(TEXT("Secret")) || Field.Contains(TEXT("Token"))) continue;
+            if (PrivateName(Field)) continue;
             const bool Preferred = Qualifies(Field);
             if (!Enum && !Preferred && (Field.Contains(TEXT("Elapsed")) || Field.Contains(TEXT("Timestamp")) || Field.Contains(TEXT("FrameCount")))) continue;
             if (!Enum && !Preferred && !P->HasAnyPropertyFlags(CPF_BlueprintVisible|CPF_Net)) continue;

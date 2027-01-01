@@ -437,7 +437,7 @@ struct FWireBatch
             if (Code==TEXT("completed")) Result->SetObjectField(TEXT("surface"),Surface->Finish());
             Surface.Reset();
         }
-        if (Art.IsValid())
+        if (UObjectInitialized() && IsValid(Art.Get()))
         {
             // A wait that timed out needs its timeline most.
             Art->Close(Code==TEXT("completed") || Code==TEXT("event_timeout") ? Result : FObject());

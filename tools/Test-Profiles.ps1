@@ -2,6 +2,7 @@
 param([Parameter(Mandatory)][string]$EngineRoot,[Parameter(Mandatory)][string]$HostRoot,[switch]$Permissions,
       [switch]$Probe,[string]$OnlyMode,[int]$OnlyFlags=-1)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 $project=(Resolve-Path "$HostRoot/WireTest.uproject").Path
 $plugin="$HostRoot/Plugins/PawnWire"
 $store=New-Item -ItemType Directory -Path "$HostRoot/Permissions-$([guid]::NewGuid())"
@@ -38,11 +39,13 @@ foreach($mode in 'Recorder','Bridge','Both') {
             "-PawnWireMode=$mode"
             if($live) {'-PawnWire'}
             ('-abslog="'+$log+'"')
+            $ReportBlock
         )
         # The child inherits this. Start-Process -Environment would need PowerShell 7.
         $oldStore=$env:LOCALAPPDATA
         $env:LOCALAPPDATA=$store.FullName
         try { $process=Start-Process -WindowStyle Hidden -PassThru "$EngineRoot/Engine/Binaries/Win64/UnrealEditor.exe" -ArgumentList $argsList } finally { $env:LOCALAPPDATA=$oldStore }
+        Wait-ReportBlock $process
         $ticket="$store/PawnWire/Sessions/$($process.Id).json"
         $seen=$false
         $checked=$false

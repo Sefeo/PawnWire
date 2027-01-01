@@ -13,6 +13,7 @@ param([Parameter(Mandatory)][string]$EngineRoot,[Parameter(Mandatory)][string]$P
       [ValidateSet('combat','car','strategy')][string]$Example='combat',
       [switch]$UnscopedControl)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 if(Test-Path $Destination){throw 'Choose a fresh cook directory'}
 $src=(Resolve-Path -LiteralPath $Project).Path
 $judge="$PSScriptRoot/rehearsal.py"
@@ -107,9 +108,21 @@ RehearsalLocal=(Type=FileSystem, Path=%GAMEDIR%RehearsalDDC)
 $batch="$EngineRoot/Engine/Build/BatchFiles"
 $compilerArgs = @()
 if ($CompilerVersion) { $compilerArgs = @("-ubtargs=-CompilerVersion=$CompilerVersion") }
+# The cook runs in an editor which UAT starts. Unreal takes the flags from this variable.
+$watch=Start-Job -ArgumentList "$PSScriptRoot/ReportBlock.ps1",$copy { param($block,$project) . $block; Watch-ReportBlock $project }
+$oldFlags=${env:UE-CmdLineArgs}
+${env:UE-CmdLineArgs}=$ReportBlock -join ' '
 # Windows PowerShell 5.1 would stop on the first redirected stderr line. The exit code still decides.
 $ErrorActionPreference='Continue'
-try { & "$batch/RunUAT.bat" BuildCookRun "-project=$copy" -nop4 -unattended -platform=Win64 -clientconfig=Shipping -build @editor @compilerArgs -cook -map=/Engine/Maps/Entry -stage -NoDebugInfo -utf8output -nocompileuat '-AdditionalCookerOptions=-nullrhi -NoP4 -ddc=Rehearsal' *> "$root/cook.log" } finally { $ErrorActionPreference='Stop' }
+try { & "$batch/RunUAT.bat" BuildCookRun "-project=$copy" -nop4 -unattended -platform=Win64 -clientconfig=Shipping -build @editor @compilerArgs -cook -map=/Engine/Maps/Entry -stage -NoDebugInfo -utf8output -nocompileuat '-AdditionalCookerOptions=-nullrhi -NoP4 -ddc=Rehearsal' *> "$root/cook.log" } finally {
+    $ErrorActionPreference='Stop'
+    ${env:UE-CmdLineArgs}=$oldFlags
+    $blocked=$watch.State -eq 'Completed'
+    $watch | Stop-Job -PassThru | Remove-Job -Force
+}
+if(!$blocked -and (Select-String -LiteralPath "$root/cook.log" -Pattern 'LogCook|UnrealEditor-Cmd' -Quiet)){
+    throw "Reports to Epic were not proven off during the cook, inspect $root/cook.log"
+}
 if($LASTEXITCODE){throw "Cook failed, inspect $root/cook.log"}
 $versions = @(Select-String -LiteralPath "$root/cook.log" -Pattern '\bUsing .+? (14\.\d+\.\d+)(?:\.\d+)? toolchain\b' |
     ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique)
@@ -171,7 +184,7 @@ try {
         if($child.Modules.ModuleName -match $pattern -or (Test-Path "$local/PawnWire")){throw 'Unexpected module or local state'}
     }
 } finally {
-    if(!$child.HasExited){$child.Kill();$child.WaitForExit()}
+    Stop-TestEditor $child
 }
 if ($UnscopedControl) { throw "Negative control reached the end without detecting a Shipping leak" }
 Write-Output "PASS Shipping cook, staged manifests, receipt and 20s launch $root"

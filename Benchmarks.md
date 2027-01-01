@@ -4,15 +4,15 @@ Each result comes from a run on one Windows 11 PC with Unreal Engine 5.9.0 and a
 
 ## Results at a glance
 
-**PawnWire 1.5 RC1, measured on 1 January 2027.** Scripted tests of PawnWire on its own. Stock MCP was not run.
+Scripted tests of PawnWire on its own on 1 and 2 January 2027. Stock MCP was not run.
 
 | Question | Result | Conditions and limits |
 |---|---|---|
-| [How much of a busy game can a recording keep?](#how-much-of-a-busy-game-can-a-recording-keep) | **The full 10 minutes, no row lost.** About 325 rows a second, 5 MB a clip | Two players, one planted load at about 25 ticks a second, two runs |
-| [Does a recorded bug become a reliable test?](#does-a-recorded-bug-become-a-reliable-test) | **30 of 30** runs failed on the broken game, **30 of 30** passed on the fixed one | One planted bug in one sample game. A script recorded and reviewed it |
-| [Does the same multiplayer test give the same answer?](#does-the-same-multiplayer-test-give-the-same-answer) | **840 of 840 checks passed** in 80 runs | One healthy case, two players, listen and dedicated servers, with and without lag |
-| [Does recording hold up in a long session?](#does-recording-hold-up-in-a-long-session) | **90 of 90 clips complete, no row lost** | 20 short sessions and one of 30 minutes, two players, light load |
-| [What does recording cost?](#what-does-recording-cost) | **About 0.1 ms** a frame with two players, **about 0.16 ms** for Full history with one | 30 fps cap. One of three two-player runs added 0.236 ms and missed its 0.2 ms limit while the PC was in use |
+| [How much of a busy game can a recording keep?](#how-much-of-a-busy-game-can-a-recording-keep) · 1.6 | **The full 10 minutes, no row lost.** About 390 rows a second, 5.9 MB a clip | Two players, one run with memory tracking off |
+| [What does the optional disk copy cost?](#what-does-the-optional-disk-copy-cost) · 1.6 | **0.0772 ms per frame** on average | Two players, Lite, one run at a 30 fps cap |
+| [Does a recorded bug become a reliable test?](#does-a-recorded-bug-become-a-reliable-test) · 1.5 RC1 | **30 of 30** runs failed on the broken game, **30 of 30** passed on the fixed one | One planted bug in one sample game. A script recorded and reviewed it |
+| [Does the same multiplayer test give the same answer?](#does-the-same-multiplayer-test-give-the-same-answer) · 1.5 RC1 | **840 of 840 checks passed** in 80 runs | One healthy case, two players, listen and dedicated servers, with and without lag |
+| [What does recording cost?](#what-does-recording-cost) · 1.5 RC1 | **About 0.1 ms** a frame with two players, **about 0.16 ms** for Full history with one | 30 fps cap. One of three two-player runs added 0.236 ms and missed its 0.2 ms limit while the PC was in use |
 
 **Earlier builds, not repeated on this version**
 
@@ -29,38 +29,41 @@ Stock MCP was not run for these tests. They measure PawnWire on its own. `HOST` 
 
 ### How much of a busy game can a recording keep?
 
-**All ten minutes that were asked for, with no row lost.** Two players on a dedicated server. For each player, four project reports with three fields changed on every tick, and one mapped button went down or up on every tick. That is about 325 rows a second. The busiest clip from real play we had seen held 293.
+**Both clips kept all 600 seconds, with no rows lost.** In one 1.6 test on 2 January 2027, two players on a dedicated server changed four three-field reports per player and pressed or released a mapped button every tick. Full history captured about 390 rows a second.
 
-| Measure | Memory tracking on | Memory tracking off |
+| Measure | First save | Second save |
 |---|---:|---:|
-| History kept in each of two clips | 600 s, 600 s | 600 s, 600 s |
-| Rows in each clip | 196,869 and 196,988 | 193,929 and 194,029 |
-| Rows lost | 0 | 0 |
-| Size of each clip | 5.1 MB | 5.0 MB |
-| Time to open a clip with `clip show` | 0.24 s | 0.23 s |
-| Time to write each clip | 18.6 s and 33.0 s | **4.3 s and 4.2 s** |
-| Peak of the 64 MiB recorder budget | 51.7 MiB | 28.3 MiB |
-| Peak memory the recorder held | 22.8 MiB | Not measured |
+| Rows | 233,903 | 234,012 |
+| Clip size | 5.88 MB | 5.89 MB |
+| Time from request to observed completion | 5.87 s | 6.57 s |
+| Time to open with `clip show` | 0.141 s | 0.097 s |
+| Expected bookmarks found | 3 of 3 | 4 of 4 |
 
-Unreal's memory tracking slows down every allocation. It is off in normal use, so expect the right-hand column. The second clip was asked for five seconds after the first, and with tracking on it had to wait for it.
+The game continued during both saves. The second request came five seconds after the first, with about 0.87 s still to wait for the first save. The writer handles these requests in order. No pass limit was set for save time.
 
-A clip is written in the background, while you play on. In the run without tracking, ticks stayed 39 ms apart on average and 47 ms at most while the first clip was written, against 40 and 64 ms before it.
+**Pass rule.** Both clips had to open, keep the requested 600 seconds without reported loss and include every expected bookmark. Peak reservations had to stay below 64 MiB. They reached 32.06 MiB.
 
-**Limits.** One planted load at about 25 ticks a second, one run each way. Reports have their own ceiling: about 250 changed rows a second of this kind, for all reports and players together. That is four reports which change every tick at 60 fps. In a pilot above it, with ten such reports, about 2% of their rows were lost and the clips gave the number. No limit was set for the writing time before the runs.
-
-<details>
-<summary>Pass rule and commands</summary>
-
-Fixed before the runs: both clips hold 600 s, no row is lost, each memory figure stays below 64 MiB, both clips open, and known bookmarks at the start, middle and end are found in each. Both runs passed. The load was fixed after four pilots of 20 seconds.
+**Limits.** One scripted load on one PC with memory tracking off. We did not remeasure memory held over ten minutes. Busier games can lose rows. Check the clip for gaps and drops.
 
 ```powershell
-py -3 -m tests.long_run --engine ENGINE --project HOST --evidence OUTPUT
-py -3 -m tests.long_run --engine ENGINE --project HOST --evidence OUTPUT2 --untracked
+py -3 -m tests.long_run --engine ENGINE --project HOST --evidence OUTPUT --untracked
 ```
 
-See the [saved results](docs/validation.md#ten-busy-minutes-on-1-january) for the pilots, build and hashes.
+See the [saved measurements](docs/validation.md#recovery-and-saving-in-16) for the build, hashes and timing evidence.
 
-</details>
+### What does the optional disk copy cost?
+
+**An estimated 0.0772 ms per frame** on the game thread in one 1.6 run on 2 January 2027. Two players recorded Lite history at a 30 fps cap with 600 older clips in the store. Only the disk copy switched on and off. This measures the additional work of that option.
+
+The 30 off/off pairs had to give a 95% interval containing zero. They gave −0.0306 to +0.1089 ms. Their spread selected 38 measured pairs. The 95% interval for on minus off was +0.0179 to +0.1365 ms, below the 0.2 ms upper limit. Each block lasted six seconds with the first two excluded. Enabled blocks had to commit new history and disabled blocks had to stay idle during measurement.
+
+Before the pairs, the copy ran continuously for 125 seconds through two saves. Its largest lag behind recording was 2.20 s. Six separate pairs of three queued saves each way gave a time ratio of 0.9895 with the copy on versus off. The upper end of the 95% interval was 1.0331, below the 1.10 limit. The [validation record](docs/validation.md#recovery-and-saving-in-16) gives the other limits and results. Neither test predicts how much history will survive a crash on another PC.
+
+```powershell
+py -3 -m tests.recorder_blocks --engine ENGINE --project HOST --evidence PILOT --safety --pilot
+py -3 -m tests.recorder_blocks --engine ENGINE --project HOST --evidence OUTPUT --safety
+./tools/Test-ClipPanel.ps1 -EngineRoot ENGINE -HostRoot HOST -Backlog -KeepLog -Nesting 128
+```
 
 ### Does a recorded bug become a reliable test?
 
@@ -114,34 +117,6 @@ py -3 -m tests.warm --open --engine ENGINE --project HOST --close repeat_live
 ```
 
 In separate single runs a one-player listen server passed 6 checks, one dedicated client passed 8 and four dedicated clients passed 11. A wait on the fourth client was already satisfied. The [saved results](docs/validation.md#repeatability-on-1-january) identify the build and hashes.
-
-</details>
-
-### Does recording hold up in a long session?
-
-**90 clips saved, all complete, with no row lost.** Two players on a dedicated server, with a report read on every tick while Full history or a recording ran.
-
-| Part | What it did | Result |
-|---|---|---|
-| 20 short sessions | Started and stopped Play 20 times in one editor and saved a clip in each | 20 of 20 clips complete |
-| One session of 30 minutes | Kept a 10-minute history, made an 11-minute recording beside it, then kept changing the recording mode | 70 of 70 clips complete |
-
-- The save at second 615 held the full 600 seconds while the long recording was still running.
-- The long recording held 658 seconds with 19,729 reports for each player and not one tick missing.
-- After the 30 minutes the recorder let go of its memory down to 0.07 MiB.
-
-**Limits.** UE 5.9 only, with a light load of about 30 ticks a second. It does not cover a crash, an exit during Play or single player.
-
-<details>
-<summary>Pass rule and command</summary>
-
-Fixed before the run: every clip passes its checksums and holds what it should, no row is lost, the save at second 615 holds at least 599 seconds, and the memory the recorder still holds after emptying has grown by at most 1 MiB over the 20 sessions and is at most 2 MiB after the long one. It grew by 0.02 MiB.
-
-```powershell
-./tools/Test-RecorderStress.ps1 -EngineRoot ENGINE -HostRoot HOST
-```
-
-See the [saved results](docs/validation.md#long-session-on-1-january).
 
 </details>
 

@@ -284,8 +284,13 @@ struct FClipLossWindow : FLossWindow
     }
 };
 
+namespace Journal { struct FLease; }
+struct FStage;
+struct FPublication;
 struct FClip
 {
+    TSharedPtr<Journal::FLease> JournalLease;
+    FString CapturedUtc;
     FCaptureCharge Metadata;
     TArray<TSharedPtr<FCaptureCharge>> Credits;
     int64 Prepaid=0;
@@ -299,9 +304,11 @@ struct FClip
     double Start = 0, Mark = 0, Tail = 0;
     int64 InitialLoss = 0, MarkerSeq = 0;
     bool bKeys = false;
+    bool FixedKeys=false; // Replay of a single immutable history generation.
     bool bEveryTickRequested = false, bDenseSamples = false;
     bool bQueueFailed = false; // Producer only. Enqueue one failure per clip.
-    double Press = 0;
+    double Press = 0;       // Set for an explicit save.
+    bool bAfterPlay = false;
     double TailEnd = DBL_MAX;    // Game thread. A tail ends early here when the block after it gives way.
     TArray<TSharedPtr<FJsonValue>> Timeline;
     // Worker-owned after submission
@@ -318,7 +325,14 @@ struct FClip
     int64 Size = 0;
     FString Error;
     // blocks.bin.part while the clip is written, and the length of its complete records.
-    TUniquePtr<IFileHandle> Data;
+#if PW_TEST_HOST
+    bool ProbeSeals=false, ProbeStall=false;
+    int32 ProbeOrdinal=0;
+    TUniquePtr<IFileHandle> ProbeJournal;
+#endif
+    TSharedPtr<FStage> Data;
+    bool ProtectionReported=false;
+    int64 SegmentFrom=0;
     int64 DataBytes=0;
     bool bDamaged=false;    // A record which failed could not be cut off, so the save fails.
     double CutAt=0;         // The end of the last block which reached the clip.
@@ -336,6 +350,9 @@ struct FReceipt
     EClipAccess Access = EClipAccess::Private;
     FString Details, Note, Exclusions = TEXT("diagnostics");
     bool bPolicyReadable = true;
+    bool bRecovered = false;
+    bool bProtectionFailed = false;
+    bool bPrivatePrefix = false;
     FString EndedEarly;    // Why the recording stopped by itself, as a phrase. Empty when it did not.
     void Describe(const FData& Manifest);
 
@@ -354,21 +371,22 @@ bool Finite(const FJsonObject& Object);
 inline constexpr const TCHAR* LostKey=TEXT("\x01invalid");
 FData Cleaned(const FData& Detail);
 
+namespace Recent { struct FRing; }
 class FClipWriter
 {
+    UE::Tasks::FPipe MetadataPipe{TEXT("PawnWire history cutoffs")};
+    std::atomic<bool> Encoding{false};
     UE::Tasks::FPipe Pipe{TEXT("PawnWire clips")};
     TQueue<FReceipt> Finished;
     TQueue<TArray<FString>> Removed;
     std::atomic<int64> Pending{0};
-    int64 Used = -1;
     std::atomic<int64> LastStorage{-1};
     int64 Quota = 2ll*1024*1024*1024;
-    // Room which the open manual recording's manifest needs. Other saves leave it free.
-    int64 ManifestHeld = 0;
-    const FClip* HeldFor = nullptr;
     FString Revision;
-    void Measure();
-    int64 FreeBytes(const FString& Folder) const;
+    TArray<TSharedPtr<FPublication>> Waiting;
+    TQueue<FString> Notices;
+    std::atomic<bool> Scheduled{false}, Automatic{false}, Pumping{false}, Blocked{false};
+    void Advance(TSharedPtr<FPublication> Job,double Now,bool Closing=false);
     void Encode(FClip& Clip, const FChunk& Chunk, double Through);
     bool Append(FClip& Clip, const TArray<uint8>& Record);
     int32 IndexLimit=12000;    // Records in one clip.
@@ -379,11 +397,20 @@ class FClipWriter
 #endif
 public:
     // A pipe must be empty when it goes. Every seal queues a packing job, so wait for them here.
-    ~FClipWriter() { Pipe.WaitUntilEmpty(); }
+    ~FClipWriter() { Shutdown(); }
     static FString Directory();
+    void Protect(TSharedPtr<Recent::FRing> Ring,TSharedPtr<const FChunk> Chunk,double Now,int32 Seconds,bool Skip);
+    void Expire(TSharedPtr<Recent::FRing> Ring);
+    void Settle(TSharedPtr<Recent::FRing> Ring);
+    void Flush() { Pipe.WaitUntilEmpty(); MetadataPipe.WaitUntilEmpty(); }
+#if PW_TEST_HOST
+    void TrialFloor() { MetadataPipe.WaitUntilEmpty(); }
+    bool TrialEncoding() const { return Encoding.load(); }
+    int32 HistoryJobs=0;
+#endif
 #if PW_TEST_HOST
     void TrialStall() { Pipe.Launch(UE_SOURCE_LOCATION,[]{ FPlatformProcess::Sleep(2.f); }); }
-    void TrialQuota(int64 Bytes) { Pipe.Launch(UE_SOURCE_LOCATION,[this,Bytes]{Quota=Bytes; Used=-1;}); }
+    void TrialQuota(int64 Bytes) { Pipe.Launch(UE_SOURCE_LOCATION,[this,Bytes]{Quota=Bytes;}); }
     // Stops the pipe until TrialRelease, for at most 30 s.
     void TrialHold()
     {
@@ -414,6 +441,17 @@ public:
     bool Receive(FReceipt& Out) { return Finished.Dequeue(Out); }
     int64 StorageBytes() const { return LastStorage.load(); }
     int64 Queued() const { return Pending.load(); }
-    void Shutdown() { Pipe.WaitUntilEmpty(); }
+    bool Notice(FString& Text) { return Notices.Dequeue(Text); }
+    bool CanRetry() const { return Blocked.load(); }
+    void Pump(bool Retry=false);
+    void Shutdown();
+    // Names each clip which a late stop leaves unfinished: no receipt will.
+    static void WarnUnfinished(const TArray<TSharedPtr<FClip>>& Unfinished);
+#if PW_TEST_HOST
+    void TrialTick(double Now,bool Retry=false);
+    void TrialDrain() { Pipe.WaitUntilEmpty(); MetadataPipe.WaitUntilEmpty(); }
+#endif
+private:
+    void TickJobs(double Now,bool Retry,bool Closing);
 };
 }

@@ -510,3 +510,19 @@ class Drafts(unittest.TestCase):
                                 timeout=10, capture_output=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn(b"requires the full PawnWire CLI", result.stderr)
+
+    def test_recovery_blocks_promotion_even_for_a_clean_window(self):
+        from cli import guarded
+        for custom in (False, True):
+            for origin in (571.61, 0):
+                test_clips.recovered(self.folder, custom=custom, origin=origin)
+                for args in ((), ("--from", "0.05", "--to", "0.25")):
+                    with self.subTest(origin=origin, custom=custom, args=args):
+                        self.output = self.base / f"{custom}-{origin}-{len(args)}.pwdraft.json"
+                        self.assertIn("interrupted_recording", self.draft(*args)["issues"])
+                        draft = json.loads(self.output.read_bytes())
+                        self.assertEqual(draft["window"], [.05, .25] if args else [0, 28.39])
+                        self.assertEqual(draft["presses"][0]["down"]["seconds"], .1)
+                        draft.update(review=[], issues=["interrupted_recording"])
+                        with self.assertRaisesRegex(ValueError, "resolve every issue"):
+                            guarded.promote(draft)

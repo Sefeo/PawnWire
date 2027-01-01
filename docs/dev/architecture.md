@@ -58,7 +58,18 @@ The command line compiles; the engine decides what happens in the game. [WireNee
 
 ## The recorder
 
-It keeps the last 30 seconds in memory blocks and drops the oldest. A save or a manual recording hands blocks to a writer off the game thread. A clip is readable by the command line only after the user shares it, and the exclusions apply to what it reads. Samplers are in `WireRecorder.cpp`, `WireProbes.cpp` and `WireState.cpp`; storage and limits are in [WireClip.h](../../PawnWire/Source/PawnWireRecorder/Private/WireClip.h).
+It keeps the chosen window in memory blocks and drops the oldest. A save or a manual recording hands blocks to a writer off the game thread. A clip is readable by the command line only after the user shares it, and the exclusions apply to what it reads. Samplers are in `WireRecorder.cpp`, `WireProbes.cpp` and `WireState.cpp`; storage and limits are in [WireClip.h](../../PawnWire/Source/PawnWireRecorder/Private/WireClip.h).
+
+**After a crash.** The writer appends checksummed blocks and, after them, a record in `journal.bin` that covers them. Only what such a record covers counts as verified. An open handle on the journal marks its owner, so another editor leaves it alone. The files are:
+
+| File | Job |
+|---|---|
+| [WireJournal.h](../../PawnWire/Source/PawnWireRecorder/Private/WireJournal.h) | The checkpoint format and its replay |
+| [WireReservation.h](../../PawnWire/Source/PawnWireRecorder/Private/WireReservation.h) | File access and the 2 GiB and 32 MiB limits, shared by every editor |
+| [WireRecovery.h](../../PawnWire/Source/PawnWireRecorder/Private/WireRecovery.h) | Find, check, recover and discard. Publishing happens once, under the normal clip name |
+| [WireHistory.h](../../PawnWire/Source/PawnWireRecorder/Private/WireHistory.h) | The optional disk copy of recent history |
+
+The recorder decides about consent and deletion, and the toolbar only reports clicks and Play events. The disk copy is deleted after both `EndPIE` and `ShutdownPIE` of the Play it was made in. A missing error flag is not proof of a normal end.
 
 ## Extension points
 

@@ -17,6 +17,13 @@ from cli import pw
 
 
 class RecorderTrial(unittest.TestCase):
+    def setUp(self):
+        from tests import report_block
+        for name in ("wait_blocked", "end_reporter"):
+            started = patch.object(report_block, name)
+            setattr(self, name, started.start())
+            self.addCleanup(started.stop)
+
     def test_isolated_store_preserves_engine_caches_and_custom_paths(self):
         from tests import recorder_pawns
         with tempfile.TemporaryDirectory() as tmp, patch.object(recorder_pawns.subprocess, "Popen") as popen:
@@ -45,6 +52,8 @@ class RecorderTrial(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "150 s"):
                 recorder_pawns.run(tmp, Path(tmp, "second/Game.uproject"), "Level")
             self.assertFalse(any(a.startswith("-DisablePlugins") for a in popen.call_args.args[0]))
+            self.assertEqual(self.wait_blocked.call_count, 2)
+            self.end_reporter.assert_called_once_with(game.pid)
             game.kill.assert_called_once()
             game.wait.assert_called_with(timeout=30)
 
@@ -240,7 +249,7 @@ runpy.run_path('cli/pw.py', run_name='__main__')
         self.assertNotIn("Traceback", done.stderr)
         self.assertTrue(json.loads(done.stderr.splitlines()[0])["error"].startswith("json_too_deep:"), done.stderr)
 
-    @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh"), "PowerShell launcher")
+    @unittest.skipUnless(os.name == "nt", "PowerShell launcher")
     def test_launcher_reports_early_editor_exit(self):
         self.check_editor_exit(False)
         self.check_editor_exit(True)
@@ -263,8 +272,8 @@ try {
     exit 0
 }
 """
-        proc = subprocess.run(["pwsh", "-NoProfile", "-Command", script], capture_output=True, text=True,
-                              cwd=Path(__file__).resolve().parents[1], timeout=30,
+        proc = subprocess.run([shutil.which("pwsh") or "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                              capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1], timeout=30,
                               env=self.launcher_env | {"PAWNWIRE_OUTPUT_DIR": str(root), "TEST_DIAG": str(int(diagnostics))})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         rows = [json.loads(line.split(" ", 1)[1]) for line in proc.stdout.splitlines()

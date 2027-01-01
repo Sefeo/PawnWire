@@ -77,7 +77,7 @@ Each row covers all methods in the indicated module. The last column identifies 
 | test_live_polish | Failure and parser hints, Slate coverage, framing without movement | rendered |
 | test_examples | Each example has its adapter and one case, the case reads only declared fields, the core's limits on meaning and fields | `examples/New-Example.ps1` and the case itself |
 | test_scenarios | Case consent, clean pass, diagnostics, interrupted traces, measurements and plots | scenario_live |
-| test_long_run | Pass rules of the long run, and which history the frame cost trial recorded | long_run, recorder_blocks (their own editor, on a Recorder Only host) |
+| test_long_run | Pass rules of the long run, which history the frame cost trial recorded, and the limits for the disk copy | long_run, recorder_blocks (their own editor, on a Recorder Only host) |
 | test_peers | Lanes, fixture authorization, replication coverage, reconciliation and negative events | peers_live |
 | test_benchmark_workflow | Session pinning, phase costs, weighted objectives and fallback captures | benchmark_live |
 | test_budget_and_measures | Budget reset, endpoint constraints and replay | Offline accounting |

@@ -21,6 +21,8 @@
 namespace PawnWire
 {
 constexpr int32 Protocol = 1;
+constexpr int32 NormalClipSchema = 4;
+constexpr int32 RecoveredClipSchema = 5; // Only explicitly recovered incomplete recordings.
 
 PAWNWIRE_API FString PluginVersion();
 // How to call the CLI that was installed with this plugin, from the project's folder. Empty in a checkout.

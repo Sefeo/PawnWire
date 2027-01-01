@@ -27,6 +27,7 @@ import traceback
 from pathlib import Path
 
 from cli import peers, pw
+from . import report_block
 from .live import session, check
 from .match_live import command, finish, hooked, lanes, seats, submit
 from .warm import detached, editors
@@ -743,7 +744,7 @@ def launch(engine, project, iris):
         "-ini:EditorPerProjectUserSettings:[/Script/UnrealEd.LevelEditorMiscSettings]:bAllowBackgroundAudio=False",
         # Lyra has its Iris settings but leaves the plugin off, and the switch alone falls back in silence.
         *(["-EnablePlugins=Iris", "-UseIrisReplication=1"] if iris else []),
-        "-ExecCmds=t.MaxFPS 60,py " + (folder / "start.py").as_posix(), "-abslog=" + str(folder / "editor.log")],
+        "-ExecCmds=t.MaxFPS 60,py " + (folder / "start.py").as_posix(), "-abslog=" + str(folder / "editor.log"), *report_block.FLAGS],
         env=dict(os.environ, UE_SKIP_UBT_SDK_SETUP="1"),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     OPEN.write_text(json.dumps(dict(pid=editor.pid, folder=str(folder), iris=iris)), encoding="utf8")
@@ -753,6 +754,11 @@ def launch(engine, project, iris):
         assert editor.poll() is None, f"the editor ended, see {folder / 'editor.log'}"
         return (folder / "loaded").exists()
     waited_for("level", loaded, 600)
+    try:
+        report_block.wait_blocked(editor.pid)
+    except RuntimeError:
+        tell(folder, "unreal.SystemLibrary.quit_editor()")
+        raise
     return editor.pid, folder, iris
 
 

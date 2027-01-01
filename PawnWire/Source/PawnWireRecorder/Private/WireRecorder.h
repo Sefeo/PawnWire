@@ -9,8 +9,10 @@
 
 namespace PawnWire
 {
+namespace Recovery { class FReview; }
 struct FCatalog;
 enum class EHistory : uint8 { Off, Lite, Full, Custom };
+enum class EPlayEvent : uint8 { Starting, Ending, Ended };
 
 // Track details are stable file values. UI labels are independent of persistence.
 struct FHistoryOption
@@ -134,6 +136,19 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     TSharedPtr<FClip> Manual;
     TArray<TSharedPtr<FClip>> Saving;
     FClipWriter Writer;
+    bool ProtectHistory=false;      // The user's choice, kept while history is Off. Never stored, so every editor starts without it.
+    TSharedPtr<Recent::FRing> Ring;
+    TArray<TSharedPtr<Recent::FRing>> Retiring;      // No longer written. Each is deleted, or left to the user.
+    uint32 Play=0;
+    bool PlayEnding=false,PlayOver=false;
+    void CloseRing();
+    void Abandon(TSharedPtr<Recent::FRing> Old);
+    void TickClosing(double Now);
+    void FinishClosing();
+    bool Critical() const;
+    void ResetProtection();
+    void ProtectSeal(double Now,bool Skip);
+    TSharedPtr<Recovery::FReview> Reopening;   // Interrupted recordings. Unset where no panel can show them.
     TMap<FName,FVector> Held;
     FString Generation, Map;
     void Drop(FName Track, int32 Count = 1) override { Drop(Track, Count, TEXT("track_limit")); }
@@ -182,6 +197,10 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     void Bind(ACharacter* Pawn);
     void Unbind();
     void Hooks(bool Enable);
+    void DetachDiagnostics();
+    void StopCapture(bool Objects);
+    void TakeNotices(bool Closing);
+    void TakeReceipts(bool Closing);
     void Snapshot(UObject* Object, FName Reason, int64 Related = 0);
     void Effect(UActorComponent* Component, FName Kind, ECaptureView View=ECaptureView::Both);
     void Montage(UAnimMontage* Asset, FName Kind);
@@ -204,6 +223,7 @@ class FRecorder final : public FOutputDevice, public FObservationSink
     void Close(double Now);
     void EndManual();
     void Clear();
+    TSharedPtr<FClip> SnapshotClip(double Start);
     TSharedPtr<FClip> NewClip(double Start);
     void Complete(TSharedPtr<FClip> C, double End);
     FObservation Make(FName Track, FName Kind, FName Source) const;
@@ -214,6 +234,15 @@ public:
     bool HasStoredProfile=false;
     void LoadPreferences();
     int32 Seconds() const {return HistorySeconds;}
+    // A copy of recent history on disk, for an editor which does not reach the end of Play.
+    bool Protecting() const { return ProtectHistory; }
+    bool CanProtect() const;
+    bool Copies() const { return ProtectHistory && Mode!=EHistory::Off; }   // Off writes nothing.
+    bool SetProtection(bool Enable);
+    FString ProtectionNote() const;
+    FString ProtectionStatus() const;
+    double DiskAge() const;         // Only with a Ring.
+    void ReportPlay(EPlayEvent Event);
     void SetSeconds(int32 Value);
     double Kept() const;
     FString Reason() const;
@@ -286,13 +315,27 @@ public:
     static TArray<FReceipt> ReadLibrary();
     void LoadLibrary() { Library=ReadLibrary(); }
     bool Share(const FString& Id, bool Grant, const FString& Note, const FString& Exclude);
+    void FindInterrupted();     // Starts looking for interrupted recordings, on another thread.
+    Recovery::FReview* Interrupted() const { return Reopening.Get(); }
 #if WITH_DEV_AUTOMATION_TESTS && PW_TEST_HOST
     int64 TrialUsed() const { return Writer.Budget->Used.load(); }
     bool TrialClean() const { return Held.IsEmpty() && ReportSeats.IsEmpty() && !EveryTick() && !Recording() && !InPlay(); }
     int64 TrialPeak() const { return Writer.Budget->Peak.load(); }
     int64 TrialQueue() const { return Writer.Queued(); }
+    void TrialWriteFault(int32 Kind) { Writer.TrialWriteFault(Kind); }
     bool TrialPacking() const { return !Packing.IsEmpty(); }    // Until then a cleared block still holds credit.
     static bool FirstInputFX(ACharacter* Pawn,bool Capture);
+    void RecoveryTrial();
+    void KillRecord();
+    bool ProbeCritical=false;
+    FString TrialCopy() const;      // The folder of the copy on disk, once it holds a block.
+    FString TrialSafety() const;
+    bool TrialHistoryPending() const { return Writer.TrialEncoding(); }
+    bool ProbeHold=false;           // The cost trial's off side: no block goes to the copy on disk.
+    bool ProbeErrors=false, ProbeUrgent=false, ProbeHeld=false;
+    double ProbeInterval=2;
+    TArray<double> ProbeExtras;
+    int32 ProbeSeal=0;
     void Smoke();
     void PawnTrial();
     FData Test(const FString& Command);

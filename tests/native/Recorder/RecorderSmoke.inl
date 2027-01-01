@@ -262,18 +262,27 @@ void FRecorder::Smoke()
         }
         return;
     }
-    if (FParse::Param(FCommandLine::Get(),TEXT("PawnWireInterruption")))
+    if (KillTrial::On())
     {
+        KillTrial::Beat();
         if (!Stage) { Start=Clock(); ++Stage; }
         if (Stage==1 && Clock()-Start>3.)
         {
-            UE_LOG(LogTemp,Display,TEXT("PW_ROLLING_READY"));
-            if (!FParse::Param(FCommandLine::Get(),TEXT("PawnWireUnsaved")))
+            if (!KillTrial::At(TEXT("Unsaved")))
             {
-                bTail=FParse::Param(FCommandLine::Get(),TEXT("PawnWireDuringTail"));
+                bTail=KillTrial::At(TEXT("DuringTail"));
                 Save();
             }
+            KillTrial::Note(TEXT("ready"));
             ++Stage;
+        }
+        // The press is on the disk and the tail is still being recorded. Stops the game thread, not the writer.
+        if (Stage==2 && bTail && Saving.Num()==1 && !Writer.Queued() && Clock()>Saving[0]->Mark+.5)
+        {
+            const auto& C=*Saving[0];
+            KillTrial::Note(FString::Printf(TEXT("expect f9 %s %lld %.6f %.6f"),*C.Id,Journal::Micros(C.CutAt-C.Start),C.CutAt,C.Start));
+            ++Stage;
+            KillTrial::Hold(C.Id);
         }
         if(Clock()-Start>30.) FPlatformMisc::RequestExit(false);
         return;

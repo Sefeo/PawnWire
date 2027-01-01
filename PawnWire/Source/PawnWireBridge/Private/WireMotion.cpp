@@ -349,7 +349,7 @@ void FWireMotion::Release()
 
 void FWireMotion::Unbind(FTrack& T)
 {
-    if (!T.Listener.IsValid()) return;
+    if (!UObjectInitialized() || !IsValid(T.Listener.Get())) { T.Listener.Reset(); return; }
     if (T.Actor.IsValid()) T.Actor->OnActorBeginOverlap.RemoveAll(T.Listener.Get());
     if (T.Projectile.IsValid())
     {

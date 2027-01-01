@@ -150,8 +150,9 @@ def read_options(read, motion=False):
     read.add_argument("--after", type=seconds, default=.55)
 
 
-SCHEMA = 4
-SUPPORTED_SCHEMAS = (1, 2, 3, SCHEMA)
+NORMAL_SCHEMA = 4
+SCHEMA = 5
+SUPPORTED_SCHEMAS = (1, 2, 3, NORMAL_SCHEMA, SCHEMA)
 TRACKS = set("diagnostics objects anim fx markers contacts input actions motion keys state actors "
              "aim environment gas visuals adapters peers peer_input".split())
 
@@ -194,7 +195,7 @@ def parse(raw):
     return data
 
 
-def read_block(folder, block):
+def read_block(folder, block, origin_us=0):
     """The JSON of one block, in either layout. An index entry which names a file is a file of its own.
     Only the bytes of this block are read, so a block which the grant excludes is never loaded."""
     if "file" in block:
@@ -208,7 +209,7 @@ def read_block(folder, block):
         stored = stream.read(block["stored"])
     expected = (MARKER, block["stored"], block["size"], int(block["crc"], 16),
                 block["track"].encode("utf-8").ljust(16, b"\0"),
-                round(block["from"] * 1e6), round(block["to"] * 1e6), block["n"])
+                origin_us + round(block["from"] * 1e6), origin_us + round(block["to"] * 1e6), block["n"])
     if (len(head) != RECORD.size or len(stored) != block["stored"] or RECORD.unpack(head) != expected
             or zlib.crc32(stored) != expected[3]):
         raise ValueError("damaged clip block")
@@ -237,9 +238,9 @@ DETAILS = {
 
 def capture_policy(meta):
     custom = meta.get("capture_detail") == "Custom" or meta.get("mode") == "Custom"
-    if meta["schema"] < 3 or (meta["schema"] == 4 and not custom):
+    if meta["schema"] < 3 or (meta["schema"] >= 4 and not custom):
         if custom or "capture_policy" in meta:
-            raise ValueError("Custom capture requires clip format 3 or 4")
+            raise ValueError("Custom capture requires clip format 3, 4 or 5")
         return {}
     policy = meta.get("capture_policy")
     if (meta.get("mode") not in ("Custom", "Manual") or meta.get("capture_detail") != "Custom"
@@ -250,8 +251,8 @@ def capture_policy(meta):
     def valid_time(t):
         return type(t) in (float, int) and math.isfinite(t) and t >= 0
     duration = meta["duration"]
-    if (not all(valid_time(meta.get(k)) for k in ("save", "duration"))
-            or meta["save"] > duration or type(meta.get("viewport_keys")) is not bool
+    if (not valid_time(duration) or (not (meta["schema"] == SCHEMA and meta.get("save") is None)
+            and (not valid_time(meta.get("save")) or meta["save"] > duration)) or type(meta.get("viewport_keys")) is not bool
             or any(type(n) is not int or n < 0 for n in meta["counts"].values())
             or any(not valid_time(b["from"]) or not valid_time(b["to"]) or b["to"] > duration
                    for b in meta["blocks"])):
@@ -277,6 +278,200 @@ def capture_policy(meta):
             (policy["adapters"] != "samples" and meta.get("every_tick_samples"))):
         raise ValueError("evidence contradicts capture policy")
     return policy
+
+
+# Schema 5 times on disk are generation-relative in PWB1 only. All other
+# times, including the manifest index and checkpoint ends, are clip-relative.
+MAX_US = (1 << 52) - 1
+REJECTED = {"damaged": {"checksum", "length", "compression", "schema", "semantic", "header"},
+            "uncommitted": {"no_checkpoint", "torn_checkpoint", "after_damage"}}
+
+
+def micros(seconds):
+    if type(seconds) not in (float, int) or not 0 <= seconds <= MAX_US / 1e6:
+        raise ValueError("invalid recovery time")
+    value = round(seconds * 1_000_000)
+    if value > MAX_US or seconds != value / 1_000_000:
+        raise ValueError("invalid recovery precision")
+    return value
+
+
+# Kinds which repeat by themselves. The writer leaves them out of the recent examples, not out of the changes.
+ROUTINE = {"sample", "snapshot", "travel", "axis", "value", "probe", "state"}
+STATEFUL = {"objects", "adapters", "state", "gas", "environment", "actions"}
+
+
+def cause(ref):
+    """The other track without which a cited row may not be used. A contact or a marker causes object snapshots."""
+    if ref["track"] != "objects":
+        return None
+    return {"save": "markers", "stop": "markers", "bookmark": "markers", "incident": "contacts"}.get(ref["event"])
+
+
+def evidence_contract(evidence, blocks, duration):
+    """References to verified rows near the end. Everything they claim is checked again on the row itself."""
+    def check(ref):
+        if (ref.keys() != {"seq", "s", "track", "event", "block"} or type(ref["seq"]) is not int
+                or type(ref["block"]) is not int or not 0 <= ref["block"] < len(blocks)
+                or not isinstance(ref["event"], str) or not 0 < len(ref["event"]) <= 64
+                or not ref["event"].isascii() or ref["event"] != ref["event"].lower()
+                or micros(ref["s"]) > duration):
+            raise ValueError("invalid recovered evidence")
+        block = blocks[ref["block"]]
+        if block["track"] != ref["track"] or not block["n"] or not block["first"] <= ref["seq"] <= block["last"]:
+            raise ValueError("invalid recovered evidence")
+        return ref["track"], cause(ref)
+    if evidence.keys() != {"recent", "changes"} or not all(isinstance(v, list) for v in evidence.values()):
+        raise ValueError("invalid recovered evidence")
+    recent, changes = evidence["recent"], evidence["changes"]
+    kinds, groups = set(), {}
+    for ref in recent:
+        group = check(ref)
+        groups[group] = groups.get(group, 0) + 1
+        kinds.add((group, ref["event"]))
+        if ref["event"] in ROUTINE or groups[group] > 2:
+            raise ValueError("invalid recovered evidence")
+    pairs = []
+    for before, after in changes:
+        pairs.append(check(before))
+        if pairs[-1] != check(after) or before["track"] not in STATEFUL or before["seq"] >= after["seq"]:
+            raise ValueError("invalid recovered evidence")
+    for order in ([r["seq"] for r in recent], [after["seq"] for _, after in changes]):
+        if order != sorted(set(order)):
+            raise ValueError("invalid recovered evidence")
+    if len(kinds) != len(recent) or len(set(pairs)) != len(pairs):
+        raise ValueError("invalid recovered evidence")
+
+
+def observed_state(track, row, payload):
+    """What a row says of one subject, as (subject, state, ticks), or nothing when it cannot be compared.
+    WireJournal.cpp Observe chooses the rows by the same rules."""
+    event, data, ticks = row["event"].lower(), row.get("data", {}), None
+    if "invalid" in row:
+        return None
+    if track == "actions":
+        if event != "value" or "value" not in row:
+            return None
+        return (row.get("action"), payload.get("possession")), {"value": row["value"]}, ticks
+    if track == "objects":
+        keys = ("object", "class", "uid", "lifetime")
+        ignored = {*keys, "asset", "owner", "related", "package_dirty", "class_dirty", "pos"}
+        state = {k: v for k, v in data.items() if k not in ignored}
+    elif track == "adapters" and event == "snapshot":
+        keys = ("name", "peer", "world", "generation")
+        state = data.get("fields")
+        if data.get("status") != "ok" or data.get("truncated") or data.get("clipped"):
+            return None
+        if "through_tick" in data:
+            ticks = row["tick"], data["through_tick"]
+    elif track == "adapters" and event == "fact":
+        keys, state = ("name", "peer", "world", "pawn", "schema", "version"), data.get("fields")
+    elif track in ("state", "gas", "environment") and event in ("state", "change"):
+        keys, state = ("object", "field"), {str(data.get("field")): data.get("value")}
+    else:
+        return None
+    return (tuple(compact(data.get(k)) for k in keys), state, ticks) if isinstance(state, dict) else None
+
+
+def recovery_contract(m):
+    r = m["recovery"]
+    required = {"source", "retained_from_s", "verified_through_s", "missing_end",
+                "missing_duration_s", "termination", "rejected", "evidence"}
+    source = r["source"]
+    if source not in ("manual", "history", "f9"):
+        raise ValueError("invalid recovery source")
+    required.add("press" if source == "f9" else "checkpoint_ends_us")
+    optional = {"rejected_truncated"}
+    if source == "history":
+        optional.add("missing_start")
+    duration, origin = micros(m["duration"]), micros(r["retained_from_s"])
+    if (not required <= r.keys() <= required | optional
+            or any(type(r[k]) is not bool for k in optional & r.keys())
+            or m.get("ended_early") != "interrupted" or r["missing_end"] is not True
+            or r["missing_duration_s"] is not None or r["termination"] != "unknown"
+            or micros(r["verified_through_s"]) != duration or origin + duration > MAX_US
+            or (origin and source != "history") or (source == "manual") != (m["mode"] == "Manual")
+            or m["mode"] not in ("Manual", "Lite", "Full", "Custom")
+            or not any(b["n"] for b in m["blocks"]) or "saved_utc" in m):
+        raise ValueError("inconsistent recovery")
+    for field in ("recovered_utc", "captured_utc"):
+        if field == "captured_utc" and field not in m:
+            continue
+        stamp = m[field]
+        if not isinstance(stamp, str) or "T" not in stamp or not stamp.endswith("Z"):
+            raise ValueError("invalid recovery timestamp")
+        datetime.fromisoformat(stamp[:-1] + "+00:00")
+    for key in ("sample_p95_us", "sample_peak_us"):
+        value = m[key]
+        if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
+            raise ValueError("invalid sample timing")
+    rejected = r["rejected"]
+    if not isinstance(rejected, list) or len(rejected) > 4 or (r.get("rejected_truncated") and len(rejected) != 4):
+        raise ValueError("invalid rejection list")
+    for item in rejected:
+        if (not isinstance(item, dict) or item.keys() != {"state", "reason"}
+                or item["reason"] not in REJECTED[item["state"]]):
+            raise ValueError("invalid rejected region")
+    if source != "f9":
+        ends = r["checkpoint_ends_us"]
+        if (not isinstance(ends, list) or not 1 <= len(ends) <= 5
+                or any(type(e) is not int or not 0 <= e <= duration for e in ends)
+                or ends != sorted(ends) or ends[-1] != duration):
+            raise ValueError("invalid checkpoint ends")
+    elif r["press"] not in ("verified", "before_press", "unverified", "post_play"):
+        raise ValueError("invalid press state")
+    if r.get("press") == "verified":
+        if (type(m["marker_seq"]) is not int or m["marker_seq"] <= 0
+                or micros(m["save"]) > duration
+                or micros(m["tail_actual"]) != duration - micros(m["save"])
+                or micros(m["tail_requested"]) < micros(m["tail_actual"])):
+            raise ValueError("invalid save anchor")
+    elif m["save"] is not None or "marker_seq" in m or m.get("tail_actual") is not None or m.get("tail_requested") is not None:
+        raise ValueError("unverified save anchor")
+    previous = 0
+    for b in m["blocks"]:
+        start, end = micros(b["from"]), micros(b["to"])
+        if (b["track"] not in TRACKS or not previous <= end <= duration or start > end
+                or ("travel_from" in b and (b["track"] != "actors" or micros(b["travel_from"]) > end))
+                or (b["n"] and (type(b["first"]) is not int or type(b["last"]) is not int
+                                or not 0 < b["first"] <= b["last"] < 2**53))):
+            raise ValueError("invalid recovered index")
+        previous = end
+    evidence_contract(r["evidence"], m["blocks"], duration)
+    gaps = m.get("gaps", {})
+    if (not gaps.keys() <= TRACKS or sum(gaps.values()) != m["drops"]
+            or any(n <= 0 for n in gaps.values()) or m.get("loss_windows", {}).keys() != gaps.keys()
+            or not m["counts"].keys() <= TRACKS or any(type(n) is not int or n < 0 for n in m["counts"].values())):
+        raise ValueError("invalid recovered counts")
+    for hint in m.get("highlights", []):
+        if hint["track"] not in TRACKS or micros(hint["s"]) > duration:
+            raise ValueError("invalid recovered highlight")
+    return origin
+
+
+def project_rows(block, rows, origin, duration):
+    track = block["track"]
+    prior = 0
+    for row in rows:
+        for k in ("t", "from", "last"):
+            if k in row:
+                row[k] = (micros(row[k]) - origin) / 1_000_000
+        t = row["t"]
+        # Delayed diagnostics and travel can originate before the seal starts.
+        if (not 0 <= row.get("from", t) <= t <= row.get("last", t) <= block["to"] <= duration
+                or (t < block["from"] and track != "diagnostics")
+                or ("from" in row and (track != "actors" or row["event"] != "travel"))
+                or type(row["seq"]) is not int or not prior < row["seq"] < 2**53
+                or not isinstance(row["event"], str) or row.get("track", track) != track
+                or type(row.get("count", 1)) is not int or row.get("count", 1) <= 0
+                or ("key" in row and track != "keys")):
+            raise ValueError("invalid recovered row")
+        prior = row["seq"]
+    if rows and (rows[0]["seq"] != block["first"] or prior != block["last"]):
+        raise ValueError("invalid recovered sequence range")
+    travel = [r["from"] for r in rows if "from" in r]
+    if block.get("travel_from") != min(travel, default=None):
+        raise ValueError("invalid travel bounds")
 
 
 class UnknownFormat(ValueError):
@@ -308,6 +503,11 @@ class Clip:
                                 "Use the CLI of the PawnWire version that saved the clip, or a newer one.")
         if self.info.get("id") != key:
             raise ValueError("clip ID mismatch: the clip's folder and its manifest.json name different clips")
+        if (found == SCHEMA) != ("recovery" in self.info):
+            raise ValueError("recovery requires clip format 5")
+        self.recovery = self.info.get("recovery")
+        if found == SCHEMA and not self.recovery:
+            raise ValueError("invalid recovery")
         blocks = self.info["blocks"]
         if not isinstance(blocks, list) or len(blocks) > 12000:
             raise ValueError("invalid clip index")
@@ -345,7 +545,11 @@ class Clip:
                 any(type(n) is not int or n < 0 for n in
                     [self.info.get("drops"), *self.info.get("gaps", {}).values()])):
             raise ValueError("invalid clip counts")
+        self.blocks = [b for b in blocks if b["track"].lower() not in self.excluded]
+        self.decoded = self.origin = 0
         self.policy = capture_policy(self.info)
+        if self.recovery:
+            self.validate_recovery()
         if self.excluded:
             # A total over the original clip can disclose losses on private tracks.
             # Legacy clips without attribution cannot prove zero visible losses.
@@ -353,14 +557,243 @@ class Clip:
             self.info["drops"] = (sum(v for k, v in gaps.items() if k.lower() not in self.excluded)
                                   if isinstance(gaps, dict) and sum(gaps.values()) == self.info["drops"]
                                   else None)
-        stamp = self.info.get("saved_utc")
+        stamp = self.info.get("recovered_utc" if self.recovery else "saved_utc")
         if stamp:
             self.saved = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
         else:
             self.saved = datetime.fromtimestamp((self.base / "manifest.json").stat().st_mtime, timezone.utc)
         self.saved_local = self.saved.astimezone().isoformat(timespec="seconds")
-        self.blocks = [b for b in self.info["blocks"] if b["track"].lower() not in self.excluded]
-        self.decoded = 0
+
+    def warning(self, detail=False):
+        if not self.recovery:
+            return {}
+        r = self.recovery
+        result = dict(ended_early="interrupted", missing_end=True)
+        if detail:
+            public = {k: r[k] for k in ("source", "verified_through_s", "missing_end",
+                                         "missing_duration_s", "termination")}
+            public.update(integrity="verified", scope="at_recovery", read_checks="consumed_blocks")
+            if r.get("missing_start"):
+                public["missing_start"] = True
+            if not self.excluded:
+                public.update(retained_from_s=r["retained_from_s"], rejected=r["rejected"])
+                if r.get("rejected_truncated"):
+                    public["rejected_truncated"] = True
+                if "checkpoint_ends_us" in r:
+                    ends = sorted(set(r["checkpoint_ends_us"]))
+                    public["checkpoint_intervals"] = len(ends)-1
+                    public["recent_max_checkpoint_span_s"] = (max(b-a for a,b in zip(ends, ends[1:])) / 1e6
+                                                               if len(ends) > 1 else None)
+            else:
+                public["restricted"] = True
+            if "markers" not in self.excluded and "press" in r:
+                public["press"] = r["press"]
+            result.update(schema=SCHEMA, recovery=public, recovered_utc=self.info["recovered_utc"])
+            if "captured_utc" in self.info:
+                result["captured_utc"] = self.info["captured_utc"]
+        return result
+
+    def validate_recovery(self):
+        try:
+            self.origin = recovery_contract(self.info)
+            for track in self.info.get("gaps", {}):
+                window = self.loss_window(track)
+                if not window or type(window.get("at_most", False)) is not bool:
+                    raise ValueError
+                for start, end in window.get("ranges", [[window["first"], window["last"]]]):
+                    micros(start)
+                    micros(end)
+            if self.recovery.get("press") == "verified":
+                marker = self.info["marker_seq"]
+                if "markers" not in self.excluded:
+                    match = self.event(f"e{marker}")
+                    if (match["track"] != "markers" or match["event"] != "save"
+                            or match["t"] != self.info["save"]):
+                        raise ValueError
+                else:
+                    self.info["save"] = None
+                    for key in ("marker_seq", "tail_requested", "tail_actual"):
+                        self.info.pop(key, None)
+        except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+            raise ValueError("invalid recovered clip or save anchor") from None
+
+    def observations(self, track_filter=None):
+        """Recheck visible blocks for aggregate replies. Never trust cached highlights."""
+        latest, counts = {}, {}
+        # Sequence ranges can overlap between tracks. Once all remaining
+        # blocks start later, an earlier ID cannot recur in a valid payload.
+        seen = set()
+        selected = (b for b in self.blocks if not track_filter or b["track"] == track_filter)
+        for block in sorted(selected, key=lambda b: b.get("first", 0) if b["n"] else 0):
+            track = block["track"]
+            if block["n"]:
+                seen = {seq for seq in seen if seq >= block["first"]}
+            for row in self.payload(block)["rows"]:
+                if row["seq"] in seen:
+                    raise ValueError("ambiguous recovered event")
+                seen.add(row["seq"])
+                counts[track] = counts.get(track, 0) + row.get("count", 1)
+                point = (row.get("last", row["t"]), row["seq"])
+                if point > latest.get(track, (-1, 0)):
+                    latest[track] = point
+        expected = {k:v for k,v in self.info["counts"].items()
+                    if v and k not in self.excluded and (not track_filter or k == track_filter)}
+        if "markers" in self.excluded:
+            # Object totals may include snapshots derived from private markers.
+            expected.pop("objects", None)
+            if "objects" in counts:
+                expected["objects"] = counts["objects"]
+        if expected != counts:
+            raise ValueError("invalid recovered observation counts")
+        return latest, counts
+
+    def cited(self, ref, cache):
+        """The row behind a reference and its block's payload. Call it for visible references only."""
+        number = ref["block"]
+        if number not in cache:
+            cache[number] = self.payload(self.info["blocks"][number])
+        for row in cache[number]["rows"]:
+            if row["seq"] == ref["seq"]:
+                if row["t"] != ref["s"] or row["event"].lower() != ref["event"]:
+                    break
+                return row, cache[number]
+        raise ValueError("invalid recovered evidence")
+
+    def last_evidence(self):
+        """At most five verified rows before the verified end, most useful first. They are chosen examples, not the last
+        events, and nothing here says why the recording stopped."""
+        evidence, cache = self.recovery["evidence"], {}
+
+        def spelled(value):
+            return json.dumps(value, sort_keys=True)
+
+        def visible(ref):
+            return not {ref["track"], cause(ref)} & self.excluded
+
+        def point(ref, row):
+            # Of a grouped row the age is that of its last occurrence.
+            return dict(id=f"e{ref['seq']}", track=ref["track"],
+                        s=round(ref["s"], 3), age_s=round(self.info["duration"] - row.get("last", row["t"]), 3))
+
+        def change(before, after):
+            (old, old_payload), (new, new_payload) = self.cited(before, cache), self.cited(after, cache)
+            track = after["track"]
+            a, b = observed_state(track, old, old_payload), observed_state(track, new, new_payload)
+            if not a or not b or a[0] != b[0] or spelled(a[1]) == spelled(b[1]) or old["t"] > new["t"]:
+                return None
+            if (a[2] is None) != (b[2] is None) or (a[2] and a[2][1] + 1 != b[2][0]):
+                return None
+            window = self.loss_window(track)
+            if window and any(old["t"] <= end and new["t"] >= start
+                              for start, end in window.get("ranges", [[window["first"], window["last"]]])):
+                return None
+            data = new.get("data", {})
+            item = dict(point(after, new), since=f"e{before['seq']}", since_s=round(before["s"], 3))
+            name = new.get("action") or data.get("object") or data.get("name")
+            if name:
+                item["of"] = str(name)[:48]
+            if data.get("peer") not in (None, "standalone"):
+                item.update(peer=data["peer"], world=data.get("world"))
+            fields = sorted(k for k in a[1].keys() | b[1].keys()
+                            if (k in a[1], spelled(a[1].get(k))) != (k in b[1], spelled(b[1].get(k))))
+            shown = {k: [a[1].get(k), b[1].get(k)] for k in fields[:2]}
+            shown = {k: v for k, v in shown.items() if len(k) <= 48 and len(compact(v)) <= 96}
+            if shown:
+                item["changed"] = shown
+            if len(shown) < len(fields):
+                item["not_shown"] = len(fields) - len(shown)    # Inspect both IDs for the rest.
+            return item
+
+        # Look only at the newest of each sort: what changed in the game, and the player's own action.
+        changes = {}
+        for before, after in evidence["changes"]:
+            if visible(before) and visible(after):
+                changes[after["track"] == "actions"] = before, after
+        checked = {own: change(*pair) for own, pair in changes.items()}
+        changes = {own: item for own, item in checked.items() if item}
+        unconfirmed = len(checked) - len(changes)
+        recent = [ref for ref in evidence["recent"] if visible(ref)]
+        fault = next((ref for ref in reversed(recent)
+                      if ref["track"] == "diagnostics" and ref["event"] in ("error", "blueprint")), None)
+        taken = {item["id"] for item in changes.values()}
+        chosen = [ref for ref in reversed(recent) if ref is not fault and f"e{ref['seq']}" not in taken]
+        examples = []
+        for ref in ([fault] if fault else []) + chosen[:5 - len(changes) - bool(fault)]:
+            row, _ = self.cited(ref, cache)
+            data = row.get("data", {})
+            item = dict(point(ref, row), event=ref["event"])
+            for key in ("key", "action"):
+                if key in row:
+                    item[key] = str(row[key])[:48]
+            name = data.get("object") or data.get("name")
+            if name:
+                item["of"] = str(name)[:48]
+            if row.get("count", 1) > 1:
+                item.update(count=row["count"], last_s=round(row.get("last", row["t"]), 3))
+            if ref["track"] == "diagnostics":
+                item["scope"] = row.get("scope") or data.get("scope") or "unknown"
+            world = row.get("WorldId") or data.get("WorldId")
+            if world:
+                item.update(peer=row["source"], world=world) if "WorldId" in row else item.update(world=world)
+            elif data.get("peer") not in (None, "standalone"):
+                item.update(peer=data["peer"], world=data.get("world"))
+            examples.append(item)
+        # The reply drops rows from the end when it has to be shortened.
+        head = examples[:1] if fault else []
+        rows = [*head, *([changes[False]] if False in changes else []), *examples[len(head):],
+                *([changes[True]] if True in changes else [])]
+        result = dict(rows=rows, evidence="selected, age_s is before the verified end" if rows else "none visible")
+        if unconfirmed:
+            # Two cited rows which cannot be compared, for example across a loss.
+            result["unconfirmed_changes"] = unconfirmed
+        return result
+
+    def shorten(self, result, build, multiplayer):
+        """Take one thing out of a recovered overview: first what another command also tells, then the least useful
+        rows. The warning and the verified end never go, and the first row, an error if there is one, goes last."""
+        rows = result.get("rows", [])
+        if not build and "follow_up" not in result:
+            # Before the first row goes, so that the command still reaches all of them.
+            first = min((row.get("since_s", row["s"]) for row in rows), default=None)
+            result["follow_up"] = (f"{own_command()} clip coverage {result['id']}" if first is None else
+                                   f"{own_command()} clip read {result['id']} --from {max(0, round(first - .001, 3))}")
+            return
+        if self.trim_conflict(result):
+            return
+        if "disabled" in result:
+            del result["disabled"]
+            result["coverage"] = "see clip coverage"
+            return
+        optional = ["tracks", "peer_fields", "gaps", "requested_history_s", "history_reason", "capture_detail",
+                    "captured_utc", "presentation", "source_dirty"]
+        if "network" in result and not multiplayer:
+            optional.insert(0, "network")
+        text = max(("map", "note", "project", "world", "engine", "build", "revision", "plugin"),
+                   key=lambda k: len(compact(result.get(k))))
+        size = len(compact(result.get(text)))
+        for part in (*optional, text if size > 120 else None, rows[1:], "network", "next_command",
+                     text if size > 16 else None, rows):
+            if part and isinstance(part, list):
+                rows.pop()
+                if not rows:
+                    result["evidence"] = "see follow_up"
+                return
+            if isinstance(part, str) and part == text and part in result:
+                # A few escaped characters can still exceed the byte limit. Halve
+                # the content, excluding any ellipsis from a previous pass.
+                value = str(result[part]).removesuffix("...")
+                shorter = value[:len(value) // 2] + "..."
+                result[part] = shorter if len(compact(shorter)) < size else "..."
+                return
+            if isinstance(part, str) and part in result:
+                del result[part]
+                if part == "network":
+                    result["network_omitted"] = True
+                return
+        if "rejected" not in result["recovery"]:
+            raise ValueError("oversize recovered overview")
+        del result["recovery"]["rejected"]
+        result["recovery"]["details"] = "coverage"
 
     def at_most(self, track=None):
         """Whether a visible loss count is an upper bound. Many losses are added up in 100 ms steps,
@@ -373,6 +806,8 @@ class Clip:
 
     def ended_early(self):
         """Why a manual recording stopped by itself, or nothing."""
+        if self.recovery:
+            return "interrupted"
         why = self.info.get("ended_early")
         return why if why in ("index_limit", "store_full", "memory", "write_failed") else None
 
@@ -448,7 +883,15 @@ class Clip:
     def show(self, build=False, multiplayer=False):
         m = self.info
         result = dict(id=m["id"], saved=self.saved_local, map=m["map"], duration=round(m["duration"], 3),
-                      save=round(m["save"], 3), drops=m["drops"], mode=m["mode"])
+                      save=round(m["save"], 3) if m["save"] is not None else None, drops=m["drops"], mode=m["mode"])
+        if self.recovery:
+            result.pop("saved")
+            result.update(self.warning(True), duration=m["duration"], save=m["save"])
+            latest, observed = self.observations("markers" if build else None)
+            if self.recovery["source"] == "manual" and "markers" in latest:
+                marker = self.event("e" + str(latest["markers"][1]))
+                if marker["event"] == "stop":
+                    result["finalization"] = "interrupted"
         self.add_action_conflicts(result)
         if self.at_most():
             result["drops_at_most"] = True
@@ -462,9 +905,9 @@ class Clip:
         if "requested_history_s" in m:
             result["requested_history_s"] = m["requested_history_s"]
             result["history_reason"] = m.get("history_reason", "unknown")
-        if "tail_actual" in m:
+        if m.get("tail_actual") is not None:
             result.update(tail_requested=m["tail_requested"], tail_actual=m["tail_actual"])
-        if "network" in m:
+        if "network" in m and not (self.recovery and "peers" in self.excluded):
             result["multiplayer"] = True
         elif multiplayer:
             raise ValueError("clip has no multiplayer metadata")
@@ -480,17 +923,22 @@ class Clip:
             result.update({k: m[k] for k in ("presentation","live_coding","source_dirty") if k in m})
         else:
             result["tracks"] = {k: v for k, v in m["counts"].items() if k.lower() not in self.excluded}
-            if not self.excluded:
+            if self.recovery:
+                result["tracks"] = observed
+                result.update(self.last_evidence())
+            elif not self.excluded:
                 result["events"] = m["events"]
             else:
                 result["filtered"] = True
             if m.get("gaps"):
-                result["gaps"] = {k:v for k,v in m["gaps"].items() if k.lower() not in self.excluded}
+                gaps = {k:v for k,v in m["gaps"].items() if k.lower() not in self.excluded}
+                if gaps or not self.recovery:
+                    result["gaps"] = gaps
             if self.share["note"]:
                 result["note"] = self.share["note"]
-            if "mouse_axes" in m and "keys" not in self.excluded and not self.omissions({"keys"}):
+            if not self.recovery and "mouse_axes" in m and "keys" not in self.excluded and not self.omissions({"keys"}):
                 result["mouse"] = dict(axes=m["mouse_axes"], up=m["wheel_up"], down=m["wheel_down"])
-            if "highlights" in m:
+            if not self.recovery and "highlights" in m:
                 visible = [r for r in m["highlights"] if r["track"].lower() not in self.excluded]
                 milestones = [r for r in visible if r["event"].lower() not in ("axis","value","sample","state","up")]
                 # Preserve diagnostic evidence and varied controls before repeated presses.
@@ -527,11 +975,14 @@ class Clip:
                 result["next_command"] = f"{own_command()} clip coverage {m['id']}"
             if "peers" in tracks:
                 result["peer_fields"] = "source=view action=pawn_owner"
-        while not fits(result, 2048 if "network" in result or multiplayer else 1024):
+        # A recovered overview also carries its warning and the last evidence.
+        while not fits(result, 2048 if "network" in result or multiplayer or (self.recovery and not build) else 1024):
             result["shortened"] = True
-            if self.trim_conflict(result):
+            if self.recovery:
+                self.shorten(result, build, multiplayer)
+            elif self.trim_conflict(result):
                 continue
-            if result.get("rows"):
+            elif result.get("rows"):
                 result["rows"].pop()
             elif "disabled" in result:
                 del result["disabled"]
@@ -547,16 +998,31 @@ class Clip:
                     raise ValueError("oversize overview")
                 result[key] = result[key][:len(result[key])//2] + "..."
         if "rows" in result:
-            result["rows"].sort(key=lambda row:row["s"])
+            # Recovered rows of one moment keep the recorder's order.
+            result["rows"].sort(key=lambda row: (row["s"], int(row["id"][1:]) if self.recovery else 0))
         return result
 
     def payload(self, block):
         self.decoded += 1
-        payload = read_block(self.base, block)
+        if block["track"].lower() in self.excluded:
+            raise ValueError("track unavailable")
+        payload = read_block(self.base, block, self.origin) if self.recovery else read_block(self.base, block)
         rows = payload.get("rows")
         if (not isinstance(rows, list) or len(rows) != block["n"]
                 or any(not isinstance(row, dict) for row in rows)):
             raise ValueError("invalid clip rows")
+        if self.recovery:
+            project_rows(block, rows, self.origin, self.info["duration"])
+            if ("held" in payload and block["track"] not in ("actions", "keys")
+                    or "axes" in payload and block["track"] != "keys"):
+                raise ValueError("invalid recovered baseline")
+            if "markers" in self.excluded and block["track"] == "objects":
+                rows[:] = [r for r in rows if r["event"].lower() not in ("save", "stop", "bookmark")]
+            if "markers" in self.excluded and block["track"] == "actors":
+                for row in rows:
+                    data = row.get("data", {})
+                    if row["event"] == "travel" and data.get("end") in ("save", "record_stop", "boundary"):
+                        data.pop("end")
         if self.policy:
             track = block["track"].lower()
             if (("axes" in payload and track != "keys") or
@@ -584,15 +1050,24 @@ class Clip:
         if not re.fullmatch(r"e\d+", anchor):
             raise ValueError("expected save or e<sequence>")
         seq = int(anchor[1:])
+        match = None
         for block in self.blocks:
             if block["n"] and block["first"] <= seq <= block["last"]:
                 for row in self.payload(block)["rows"]:
                     if row["seq"] == seq:
-                        return dict(row, track=block["track"].lower())
+                        if match is not None:
+                            raise ValueError("ambiguous recovered event")
+                        match = dict(row, track=block["track"].lower())
+                        if not self.recovery:
+                            return match
+        if match is not None:
+            return match
         raise ValueError("event unavailable")
 
     def anchor(self, anchor):
         if anchor == "save":
+            if self.info["save"] is None:
+                raise ValueError("save anchor unavailable")
             return self.info["save"], None
         row = self.event(anchor)
         return row["t"], row["seq"]
@@ -602,7 +1077,7 @@ class Clip:
         if self.policy and required & self.excluded:
             raise ValueError("track unavailable")
         if self.omissions(required):
-            return dict(id=args.id, status="unavailable", unavailable=self.omissions(required))
+            return dict(id=args.id, status="unavailable", unavailable=self.omissions(required), **self.warning())
         if not 0 <= args.max_ms <= 30000:
             raise ValueError("invalid timing limit")
         events = [self.event(key) for key in (args.input, args.montage, args.contact, args.activation)]
@@ -620,7 +1095,7 @@ class Clip:
         ordered = all(a["seq"] < b["seq"] and a["sim"] <= b["sim"] for a, b in zip(events, events[1:]))
         ms = (fx["sim"] - hit["sim"]) * 1000
         result = dict(id=args.id, ordered=ordered, elapsed_ms=round(ms, 4), max_ms=args.max_ms,
-                      timing="unknown", same_attack="unverified", drops=self.info.get("drops"), rows=[])
+                      timing="unknown", same_attack="unverified", drops=self.info.get("drops"), rows=[], **self.warning())
         if self.at_most():
             result["drops_at_most"] = True
         if self.excluded:
@@ -668,6 +1143,8 @@ class Clip:
             for block in blocks:
                 track = block["track"].lower()
                 first = block.get("travel_from", block["from"]) if travel else block["from"]
+                if self.recovery and track == "diagnostics":
+                    first = 0  # Drained later than the originating event.
                 if (tracks and track not in tracks) or first > end or block["to"] < start:
                     continue
                 if a.object and "objects" in block and a.object not in block["objects"]:
@@ -732,7 +1209,13 @@ class Clip:
                                    start=None, to=None, at=None, around=None)
         sources = {}
         previous = {}
+        gap = self.loss_window("adapters") if self.recovery else None
+        spans = gap.get("ranges", [[gap["first"], gap["last"]]]) if gap else []
+        prior_time = None
         for _, row in self.rows(query):
+            if prior_time is not None and any(prior_time <= end and row["t"] >= start for start,end in spans):
+                previous.clear()
+            prior_time = row["t"]
             if row["event"].lower() != "snapshot":
                 continue
             data = row["data"]
@@ -765,7 +1248,7 @@ class Clip:
             if data.get("clipped"):
                 item["clipped"] = True
                 previous.pop(key, None)
-        result = dict(id=args.id, rows=[], adapter_drops=self.info.get("gaps", {}).get("adapters", 0))
+        result = dict(id=args.id, rows=[], adapter_drops=self.info.get("gaps", {}).get("adapters", 0), **self.warning())
         if self.at_most("adapters"):
             result["adapter_drops_at_most"] = True
         tag = hashlib.sha256(compact([args.id, self.share["revision"], sorted(self.excluded), "sources"]).encode()).hexdigest()[:12]
@@ -814,7 +1297,7 @@ class Clip:
                 return window
         return None
 
-    def coverage(self):
+    def coverage(self, cursor=None):
         m = self.info
         current = "viewport_keys" in m
         descriptions = {
@@ -836,7 +1319,12 @@ class Clip:
         if self.policy:
             descriptions.update(adapters="project_capabilities", visuals="component_hints",
                                 peers="replicated_pawn_roots", peer_input="local_action_changes")
-        result = dict(id=m["id"], mode=m["mode"], drops=m["drops"], rows=[])
+        result = dict(id=m["id"], mode=m["mode"], drops=m["drops"], rows=[], **self.warning(True))
+        if self.recovery:
+            for track in sorted(m["counts"].keys() | m.get("gaps", {}).keys() | {b["track"] for b in self.blocks}):
+                descriptions.setdefault(track, "recorded")
+        elif cursor:
+            raise ValueError("coverage cursor requires --sources")
         self.add_action_conflicts(result)
         if self.at_most():
             result["drops_at_most"] = True
@@ -847,6 +1335,8 @@ class Clip:
         full = m.get("capture_detail", m["mode"]) == "Full"
         for track, scope in descriptions.items():
             row = {"track": track}
+            if self.recovery and track in self.excluded:
+                continue
             if track in result.get("action_name_conflicts", {}):
                 row["action_name_conflicts"] = result["action_name_conflicts"][track]
             if track == "adapters":
@@ -878,7 +1368,7 @@ class Clip:
                 row.update(status="loss" if lost else "observed" if count else "unobserved",
                            scope=scope, count=count)
                 multiplayer = "network" in m or m["counts"].get("peers")
-                if track == "motion" and current and not (count or lost or multiplayer):
+                if not self.recovery and track == "motion" and current and not (count or lost or multiplayer):
                     row["reason"] = self.no_motion()
                 if lost:
                     row["lost"] = lost
@@ -887,10 +1377,49 @@ class Clip:
                     if window := self.loss_window(track):
                         row.update(loss_reason=window["reason"], first_loss_s=round(window["first"], 4),
                                    last_loss_s=round(window["last"], 4))
+            if self.recovery:
+                if window := self.loss_window(track):
+                    row["gap_intervals_s"] = window.get("ranges", [[window["first"], window["last"]]])
             result["rows"].append(row)
+        if self.recovery:
+            items, result["rows"] = result["rows"], []
+            tag = hashlib.sha256(compact([m["id"], self.share["revision"], sorted(self.excluded), "coverage"]).encode()).hexdigest()[:12]
+            if cursor and not re.fullmatch(tag + r"-[0-9]{1,2}", cursor):
+                raise ValueError("expired or mismatched cursor")
+            start = int(cursor.split("-")[1]) if cursor else 0
+            if cursor and start >= len(items):
+                raise ValueError("invalid coverage cursor")
+            for i in range(start, len(items)):
+                result["next"] = f"{tag}-{i}"
+                page = [*result["rows"], items[i]]
+                # Reserve the two observation fields (time and event ID) before
+                # accessing payloads. Earlier pages require no re-decode.
+                while not fits(dict(result, rows=page), 2048 - 80 * len(page)):
+                    if result["rows"]:
+                        return self.coverage_observations(result, True)
+                    if not self.trim_conflict(result):
+                        raise ValueError("oversize coverage row")
+                result["rows"] = page
+            return self.coverage_observations(result, False)
         # The track row shares its notice with the header. Shorten both together.
         while "action_name_conflicts" in result and not fits(result) and self.trim_conflict(result):
             pass
+        return result
+
+    def coverage_observations(self, result, more):
+        if not more:
+            result.pop("next", None)
+        for row in result["rows"]:
+            track = row["track"]
+            latest, counts = self.observations(track)
+            row["last_observed_s"] = None
+            if track in latest:
+                row["last_observed_s"] = latest[track][0]
+                row["last_event"] = "e" + str(latest[track][1])
+            if track == "objects" and "markers" in self.excluded and "count" in row:
+                row["count"] = counts.get(track, 0)
+                if not row["count"] and row["status"] == "observed":
+                    row["status"] = "unobserved"
         return result
 
     def summary(self, args):
@@ -920,7 +1449,12 @@ class Clip:
         previous=None
         last_display=-1
         motion_loss = []
-        if "motion" in allowed and self.info.get("gaps", {}).get("motion"):
+        if self.recovery:
+            # Without uninterrupted evidence do not carry state into a later inference.
+            for name in allowed & self.info.get("gaps", {}).keys():
+                gap = self.loss_window(name)
+                motion_loss.extend(gap.get("ranges", [[gap["first"], gap["last"]]]))
+        elif "motion" in allowed and self.info.get("gaps", {}).get("motion"):
             # Legacy clips may have a count but no reliable time bounds.
             window = self.loss_window("motion") or {"first":0, "last":self.info["duration"]}
             motion_loss = window.get("ranges", [(window["first"], window["last"])])
@@ -929,9 +1463,22 @@ class Clip:
         animations = []
         wheel = None
         possession = None
+        prior_time = None
         for _, row in self.rows(query):
             t, event = row["t"], row["event"].lower()
             track, data = row["track"], row.get("data", {})
+            if self.recovery and prior_time is not None and any(
+                    prior_time <= end and t >= start for start, end in motion_loss):
+                if wheel:
+                    yield 0, wheel
+                if columns:
+                    yield 0, dict(t=round(origin,3), views=columns)
+                snapshots.clear()
+                animations.clear()
+                columns = {}
+                last = stall = wheel = previous = None
+                moving = flagged = False
+            prior_time = t
             if "possession" in row and row["possession"] != possession:
                 possession = row["possession"]
                 last = stall = None
@@ -1080,7 +1627,9 @@ class Clip:
             if not match:
                 raise ValueError("expired or mismatched cursor")
             resume, offset = int(match[1]), int(match[2])
-        result = dict(id=args.id, drops=self.info["drops"], rows=[])
+        result = dict(id=args.id, drops=self.info["drops"], rows=[], **self.warning())
+        if self.recovery and "save" in (args.at, args.around):
+            self.anchor("save")
         if self.at_most():
             result["drops_at_most"] = True
         if self.excluded:
@@ -1123,9 +1672,9 @@ class Clip:
                     yield group, row
                 else:
                     raw = compact(row)
-                    width = 160 if result.get("unavailable") or result.get("action_name_conflicts") else 520
+                    width = 160 if self.recovery or result.get("unavailable") or result.get("action_name_conflicts") else 520
                     for i in range(0, len(raw), width):
-                        yield group, dict(seq=row["seq"], offset=i, fragment=raw[i:i+width], more=i+width < len(raw))
+                        yield group, dict(seq=row.get("seq"), offset=i, fragment=raw[i:i+width], more=i+width < len(raw))
         rows = result["rows"]
         for group, items in itertools.groupby(pieces(), key=lambda item: item[0]):
             for i, (_, row) in enumerate(items):
@@ -1133,6 +1682,8 @@ class Clip:
                     continue
                 result["next"] = f"{tag}-{group}-{i}"
                 if len(rows) == args.limit or not fits(dict(result, rows=[*rows, row])):
+                    if not rows:
+                        raise ValueError("oversize clip response")
                     return result
                 rows.append(row)
         result.pop("next", None)
@@ -1151,7 +1702,7 @@ def execute(args, root=None):
             key = path.parent.name
             try:
                 clip = Clip(root, key)
-                entries.append((-clip.saved.timestamp(), key, clip.saved_local))
+                entries.append((-clip.saved.timestamp(), key, clip.saved_local, bool(clip.recovery)))
             except UnknownFormat:
                 result.setdefault("unknown_format", []).append(key)    # clip show says which format.
             except (OSError, KeyError, ValueError, TypeError, AttributeError, OverflowError):
@@ -1162,8 +1713,12 @@ def execute(args, root=None):
             if args.cursor not in keys:
                 raise ValueError("expired or mismatched cursor")
             entries = entries[keys.index(args.cursor)+1:]
-        result["rows"] = [dict(id=key, saved=stamp) for _, key, stamp in entries[:15]]
-        if len(entries) > 15:
+        for _, key, stamp, recovered in entries[:15]:
+            item = dict(id=key, recovered=stamp, ended_early="interrupted") if recovered else dict(id=key, saved=stamp)
+            if result["rows"] and not fits(dict(result, rows=[*result["rows"], item], next=key)):
+                break
+            result["rows"].append(item)
+        if len(entries) > len(result["rows"]):
             result["next"] = result["rows"][-1]["id"]
         return result
     clip = Clip(root, args.id)
@@ -1174,7 +1729,7 @@ def execute(args, root=None):
             import drafts
         return drafts.write(clip, args)
     if args.operation == "show":
-        if not args.build:
+        if not args.build and not clip.recovery:
             clip.legacy_input()
         return clip.show(args.build, args.multiplayer)
     if args.operation == "impact":
@@ -1182,9 +1737,7 @@ def execute(args, root=None):
     if args.operation == "coverage":
         if args.sources:
             return clip.source_coverage(args)
-        if args.cursor:
-            raise ValueError("coverage cursor requires --sources")
-        return clip.coverage()
+        return clip.coverage(args.cursor)
     if args.operation == "motion":
         if not math.isfinite(args.min_speed) or args.min_speed < 0:
             raise ValueError("clip motion requires a nonnegative minimum speed")

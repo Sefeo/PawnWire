@@ -136,9 +136,11 @@ struct FObservationSink
 struct IRecorderModule : IModuleInterface
 {
     virtual FObservationSink& Initialize(bool WithBridge) = 0;
+    virtual void StopBeforeExit() = 0;
 };
 struct IBridgeModule : IModuleInterface
 {
     virtual void Initialize(FObservationSink* Sink) = 0;
+    virtual void StopBeforeExit() = 0;
 };
 }

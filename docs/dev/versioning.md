@@ -44,7 +44,7 @@ Product versions identify releases. Each interface has its own compatibility rul
 | Interface | Decision |
 |---|---|
 | Live protocol | Raise the C++ and Python constants together if either older side could misread a message. An optional field or new operation alone needs no bump. |
-| Clip schema | Change it when the stored format requires different interpretation. Update the writer and both readers. Every clip is written in schema 4. Schemas 1 to 3 stay readable. Test old clips and explicit refusal of unknown formats. |
+| Clip schema | Change it when the stored format requires different interpretation. Update the writer and both readers. Every clip is written in schema 4, and a recovered one in schema 5. Schemas 1 to 3 stay readable. Test old clips and explicit refusal of unknown formats. |
 | Case format | Version 1 selects single-player cases and version 2 selects multiplayer. Preserve both. Introduce another format only with a defined reader and compatibility plan. |
 | Compiled adapter | When the checked declarations change, increment `PAWNWIRE_ADAPTER_VERSION`, add the new declaration fingerprint to [the version tests](../../tests/test_versions.py) and verify stale adapters require a rebuild. Never overwrite the old fingerprint to make a test pass. |
 | JSON adapter | Version the file format independently of the compiled header. Preserve existing declarations or provide a tested migration. |
@@ -62,8 +62,28 @@ py -3 -m tests.offline test_versions test_install_wheel
 py -3 tools/check_docs.py
 ```
 
-4. Run the full offline suite and [rehearse the release](../../CONTRIBUTING.md#rehearse-a-release). Record the commit, tested engine builds, wheel filename and SHA-256. Verify a fresh install, an update preserving a saved clip, the version reported by `doctor`, and removal.
-5. For stable, remove the RC suffix, advance the integer revision and build again. Compare the source and wheel with the accepted RC. Account for version metadata and download links. Investigate any other difference and repeat affected checks before release.
-6. Wait for publication approval. After publication, verify CI, the downloaded wheel hash and the tagged install command on a clean account before announcing.
+4. [Compile without test code](../../CONTRIBUTING.md#compile-without-test-code) on every supported engine minor. Test hosts define `PW_TEST_HOST`, so their builds never show what users compile.
+5. Run the full offline suite and [rehearse the release](../../CONTRIBUTING.md#rehearse-a-release). Record the commit, tested engine builds, wheel filename and SHA-256. Verify a fresh install, an update preserving a saved clip, the version reported by `doctor`, and removal. One full rehearsal on the newest engine is enough. Repeat an older minor, or a test that already passed, only if something it covers changed since, and say what was not repeated.
+6. Go through [Before anything leaves the PC](#before-anything-leaves-the-pc).
+7. For stable, remove the RC suffix, advance the integer revision and build again. Compare the source and wheel with the accepted RC. Account for version metadata and download links. Investigate any other difference and repeat affected checks before release.
+8. Wait for publication approval. After publication, verify CI, the downloaded wheel hash and the tagged install command on a clean account before announcing.
+
+### Before anything leaves the PC
+
+Check each point before a push, tag or upload. Report an open one to the owner as open, never as passed.
+
+- **Identity.** The descriptor, changelog heading, README, agent setup, installation guide and roadmap name the same version. To push unfinished work under the old number, ask the owner first: its builds report the same version as the last release.
+- **Private names.** Run `tools/Export-Public.ps1 -Scan .` with the owner's list in `tools/export-private.local.txt`. Exit 2 means that private names were **not** checked. CI accepts exit 2 and cannot find them. If the list is missing, ask the owner for it.
+- **Public numbers.** Compare each entry in [Benchmarks.md](../../Benchmarks.md) with the whole diff since the version it names. Rerun or remove what changed.
+- **New controls.** A person has used each new button, checkbox or dialog in a visible editor. Automated panel tests do not replace this.
+- **Evidence.** The validation record separates what ran on the exact release files, what relies on earlier code, and what was never tested.
+
+### After a milestone lands on main
+
+A squash gives `main` a commit which the milestone branch does not have. A branch that still starts from the old one then conflicts in every file both contain.
+
+- Compare the trees: `git diff MILESTONE main` shows only intended differences.
+- Start the next milestone from `main`. For a branch that already exists, `git merge-base --is-ancestor main BRANCH` must succeed. If it fails, tell the owner and the chat that works there. Move the branch before its first own commit, and never while it holds uncommitted work or a build runs from it.
+- Say which milestone folders and branches are finished. The owner decides when they go.
 
 **Never reuse a published tag or replace its wheel.** Withdraw a faulty candidate and issue the next RC for that target, such as `1.1.0-rc.2`. For an already stable release, apply the table above to choose the next version.

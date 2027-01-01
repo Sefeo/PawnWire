@@ -8,7 +8,7 @@ public class PawnWireRecorder : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         bUseUnity = false;
         PrivateDependencyModuleNames.AddRange(new[] {
-            "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "Json", "Slate", "SlateCore", "PawnWire", "GameplayTags", "PhysicsCore", "UnrealEd", "LevelEditor", "ToolMenus", "EditorFramework", "ApplicationCore", "Projects"
+            "Core", "CoreUObject", "Engine", "InputCore", "EnhancedInput", "Json", "zlib", "Slate", "SlateCore", "PawnWire", "GameplayTags", "PhysicsCore", "UnrealEd", "LevelEditor", "ToolMenus", "EditorFramework", "ApplicationCore", "Projects"
         });
         bool testHost = System.IO.File.Exists(System.IO.Path.Combine(ModuleDirectory, "Private", "TestHost.marker"));
         PrivateDefinitions.Add("PW_TEST_HOST=" + (testHost ? "1" : "0"));

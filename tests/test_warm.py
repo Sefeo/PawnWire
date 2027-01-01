@@ -52,6 +52,87 @@ class ManagedCloseTest(unittest.TestCase):
                     mock.call("finish_benchmark", expected_world="old"), mock.call("collect", id="id", block=True)])
 
 
+class PrivateFolderTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.real = self.root / "real"
+        for place in ("DerivedDataCache", "Zen/Data"):
+            (self.real / "UnrealEngine/Common" / place).mkdir(parents=True)
+        for patch in (mock.patch.object(warm, "FOLDER", self.root),
+                      mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.real)})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        for key in (warm.PRIVATE, "UE-LocalDataCachePath", "UE-ZenDataPath"):
+            os.environ.pop(key, None)
+        self.note = self.root / "private.json"
+
+    def args(self, **changes):
+        return mock.Mock(**dict(dict(open=False, private=False, take=False, project=str(self.root)), **changes))
+
+    def write(self, pid=7):
+        self.note.write_text(json.dumps(dict(pid=pid, local=str(self.root / "own"))), encoding="utf8")
+
+    def test_open_gives_the_launcher_a_folder_of_its_own(self):
+        words = ["--open", "--private", "--project", str(self.root)]
+        with mock.patch.object(warm, "editors", return_value=[]), \
+                mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=3)) as run:
+            self.assertEqual(warm.elsewhere(self.args(open=True, private=True), words), 3)
+        run.assert_called_once()
+        command, env = run.call_args.args[0], run.call_args.kwargs["env"]
+        self.assertEqual(command, [sys.executable, "-B", "-m", "tests.warm", *words])
+        local = Path(env["LOCALAPPDATA"])
+        self.assertEqual(local.parent, self.root / "Saved/PawnWire/Warm")
+        self.assertTrue((local / "PawnWire/Clips").is_dir())
+        self.assertEqual(env[warm.PRIVATE], str(local))
+        self.assertEqual(Path(env["UE-LocalDataCachePath"]), self.real / "UnrealEngine/Common/DerivedDataCache")
+        self.assertEqual(Path(env["UE-ZenDataPath"]), self.real / "UnrealEngine/Common/Zen/Data")
+        # The new process works there and starts no other.
+        with mock.patch.dict(os.environ, env), mock.patch.object(warm, "again") as again:
+            self.assertIsNone(warm.elsewhere(self.args(open=True, private=True), words))
+            again.assert_not_called()
+
+    def test_a_later_command_finds_the_folder(self):
+        self.write()
+        with mock.patch.object(warm, "editors", return_value=[7]), mock.patch.object(warm, "again", return_value=0) as again:
+            self.assertEqual(warm.elsewhere(self.args(), ["surface_live"]), 0)
+            again.assert_called_once_with(["surface_live"], self.root / "own")
+            again.reset_mock()
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "own")}):
+                self.assertIsNone(warm.elsewhere(self.args(), ["surface_live"]))
+            again.assert_not_called()
+
+    def test_a_closed_editor_leaves_no_stale_note(self):
+        self.write()
+        with mock.patch.object(warm, "editors", return_value=[8]), mock.patch.object(warm, "again") as again:
+            self.assertIsNone(warm.elsewhere(self.args(), ["surface_live"]))
+            again.assert_not_called()
+        self.assertFalse(self.note.exists())
+
+    def test_an_open_editor_is_closed_through_its_own_folder(self):
+        for private in (False, True):
+            self.write()
+            with self.subTest(private=private), mock.patch.object(warm, "editors", return_value=[7]), \
+                    mock.patch.object(warm, "again", return_value=0) as again:
+                warm.elsewhere(self.args(open=True, private=private, take=True), ["--open"])
+                self.assertEqual(again.call_args_list[0], mock.call(["--close", "--take"], self.root / "own"))
+                self.assertEqual(again.call_count, 1 + private)
+                self.assertFalse(self.note.exists())
+            self.write()
+            with self.subTest("failed close", private=private), mock.patch.object(warm, "editors", return_value=[7]), \
+                    mock.patch.object(warm, "again", return_value=1) as again:
+                self.assertEqual(warm.elsewhere(self.args(open=True, private=private), ["--open"]), 1)
+                again.assert_called_once()
+                self.assertTrue(self.note.exists())
+
+    def test_private_needs_open(self):
+        with mock.patch.object(sys, "argv", ["warm", "--private"]), mock.patch.object(sys, "stderr"), \
+                self.assertRaises(SystemExit) as stopped:
+            warm.main()
+        self.assertEqual(stopped.exception.code, 2)
+
+
 class MapChangeTest(unittest.TestCase):
     def test_mover_requires_the_selected_map(self):
         level = "/MoverExamples/Maps/L_CharacterMovementBasics"
@@ -238,6 +319,7 @@ class EditorOwnerTest(unittest.TestCase):
                 (root / folder).mkdir()
             shutil.copy(warm.ROOT / "tools/Test-PIE.ps1", root / "tools")
             shutil.copy(warm.ROOT / "tools/Get-EngineAssociation.ps1", root / "tools")
+            (root / "tools/ReportBlock.ps1").write_text("function Wait-ReportBlock { 'asked about the reports' }")
             (root / "Engine/Build").mkdir(parents=True)
             (root / "Engine/Build/Build.version").write_text('{"MajorVersion":5,"MinorVersion":8,"PatchVersion":4}')
             (root / "WireTest.uproject").write_text('{"EngineAssociation":"5.8"}')
@@ -255,6 +337,7 @@ function Start-Process { [pscustomobject]@{ Id=123; HasExited=$false } }
             run = subprocess.run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
                                  cwd=root, env=env, capture_output=True, timeout=30)
             self.assertIn(b"Ready PID=123", run.stdout, run.stderr)
+            self.assertIn(b"asked about the reports", run.stdout.split(b"Ready PID")[0])
             self.assertFalse((root / "launcher-called.txt").exists())
             calls = [json.loads(line) for line in (root / "calls.txt").read_text().splitlines()]
             self.assertEqual({c[2] for c in calls}, {"describe", "doctor"})

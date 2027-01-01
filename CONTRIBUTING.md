@@ -62,6 +62,19 @@ Run more checks in the same editor with `py -3 -m tests.warm surface_live`. Clos
 
 The test project gets the test fixtures from `tests/native/`. A plugin built this way is for testing only. Never share it.
 
+## Compile without test code
+
+A test host compiles extra code. Before a release, also compile what users get, on every supported engine minor. This opens no editor. `$look` is a new folder outside the repository.
+
+```powershell
+New-Item -ItemType Directory "$look\Plugins" | Out-Null
+[IO.File]::WriteAllText("$look\Look.uproject", '{"FileVersion":3,"EngineAssociation":"5.9","Plugins":[{"Name":"PawnWire","Enabled":true}]}')
+./install/Stage-Profile.ps1 -Destination "$look\Plugins\PawnWire" -Profile Both
+& "$engine\Engine\Build\BatchFiles\Build.bat" UnrealEditor Win64 Development "-Project=$look\Look.uproject" "-Log=$look\ubt.txt" -WaitMutex -NoHotReloadFromIDE
+```
+
+Change `5.9` with `$engine`. Leave out `-TestHost`, and check that no `TestHost.marker` was copied. First make sure that no other build or editor is running on the PC, also from another chat. On the test PC one version took 2 to 5 minutes and about 3 GB.
+
 ## Rehearse a release
 
 Start with [Versioning PawnWire](docs/dev/versioning.md) to choose the release number, check compatibility and match the tag to the wheel. Follow the same guide when proposing a change to a supported interface.

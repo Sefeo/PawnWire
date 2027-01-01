@@ -1,12 +1,12 @@
 Setting up PawnWire in a game? Start with [agent setup](docs/agent-setup.md).
 
-# PawnWire case authoring
+# Working on PawnWire
 
 To work on PawnWire itself, start with [CONTRIBUTING.md](CONTRIBUTING.md). It says which folders are the product and which are development tools. See [the roadmap](docs/roadmap.md) for planned features.
 
 For multi-step work, follow the checkout's planning instructions when present. Keep internal plans, independent reviews and release records out of public exports.
 
-Read [Versioning PawnWire](docs/dev/versioning.md) before changing a release number, supported engine versions, CLI compatibility, the live protocol, saved formats or adapter interfaces. Keep milestone targets separate from release metadata.
+Read [Versioning PawnWire](docs/dev/versioning.md) before changing a release number, supported engine versions, CLI compatibility, the live protocol, saved formats or adapter interfaces. Keep milestone targets separate from release metadata. Before a push, tag or upload, go through [Before anything leaves the PC](docs/dev/versioning.md#before-anything-leaves-the-pc). After a milestone lands on main, follow [the steps for its branches](docs/dev/versioning.md#after-a-milestone-lands-on-main).
 
 For multiplayer PIE or `"version": 2` cases, read [the JSON syntax](skills/pawnwire/references/multiplayer-cases.md) before drafting. Start from [replicated motion](docs/examples/replica-motion.pw.json) or [correlated events](docs/examples/pvp.pw.json). Use the installed peer roster and action names.
 
@@ -62,7 +62,7 @@ For anything else, use the server's `search` action.
 
 ## Running playtests
 
-Read [Running playtests](docs/dev/playtests.md) before opening Unreal to test PawnWire. Open one editor in the background, keep it open, and run every single-player check in it with `py -3 -m tests.warm`. Put many checks in one Play session. Never start an editor for a single check.
+Read [Running playtests](docs/dev/playtests.md) before opening Unreal to test PawnWire. Open one editor in the background, keep it open, and run every compatible check in it with `py -3 -m tests.warm`. Put many checks in one Play session. Never start an editor for a single check.
 
 ## Choosing Python tests
 
@@ -75,5 +75,10 @@ Before running tests, identify which behaviors and callers the change could affe
 Track temporary paths created for tests and benchmarks, including those outside the repository. Before cleanup, save a detailed summary outside the temporary directories. Update the relevant validation document for project milestones. Include the date, revision or build, environment, commands and settings, outcomes, key measurements and units, failures, limitations and reproduction steps. Include failed, interrupted and inconclusive runs.
 
 Once the results are recorded and no running test needs the files, remove disposable test projects, build and packaging outputs, benchmark traces, logs, screenshots and test recordings created for the task. Verify each resolved path belongs to the run before deleting it. Protect active projects, source files, shared caches, backups, user recordings and requested deliverables.
+
+- **Save evidence first.** Copy logs, results and the only copies of test recordings out of the folder, then compare hashes. Delete only after the copies match.
+- **Keep what the next release needs:** the wheel of the last release with its SHA-256, for the update rehearsal, and one test host if the next milestone uses it.
+- **Other chats share this PC.** Stop only processes you started. Leave a folder alone if another chat, build or editor may be using it.
+- **Folders, branches and worktrees you did not create** need the owner's decision. List each with its size and what would be lost.
 
 Verify cleanup before finishing. If raw evidence must be kept for an unresolved issue or cleanup is blocked, report the remaining paths, sizes, reasons and when they can be removed.

@@ -31,6 +31,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from cli import installer                       # noqa: E402
+from tests import report_block                  # noqa: E402
 from tools import rehearsal_checks as checks    # noqa: E402
 
 PASSED, FAILED, OPEN = 0, 1, 3
@@ -166,7 +167,7 @@ class Rehearsal:
     def free_gb(self, path):
         return shutil.disk_usage(path).free / 2**30
 
-    def run(self, argv, cwd, env, limit, label):
+    def run(self, argv, cwd, env, limit, label, editor=False):
         """One program with a time limit. Its whole output is kept in logs/."""
         self.commands += 1
         log = self.root / "logs" / f"{self.log_prefix or self.step}-{self.commands:02}-{label}.log"
@@ -176,9 +177,13 @@ class Rehearsal:
         started = time.monotonic()
         with open(log, "xb") as out, open(errors, "xb") as err, \
                 subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err) as child:
+            if editor:
+                report_block.wait_blocked(child.pid)
             try:
                 child.wait(limit)
             except BaseException as stopped:
+                if editor:
+                    report_block.end_reporter(child.pid)
                 subprocess.run([installer.system("taskkill.exe"), "/PID", str(child.pid), "/T", "/F"], capture_output=True)
                 child.wait()
                 if isinstance(stopped, subprocess.TimeoutExpired):
@@ -202,8 +207,8 @@ class Rehearsal:
 
     def start_headless(self, project, flags, log):
         argv = [self.editor_path(), str(next(project.glob("*.uproject"))), "-game", "-nullrhi", "-nosound", "-unattended",
-                "-nosplash", "-NoLiveCoding", "-NoP4", "-seconds=6", f"-abslog={log}", *flags]
-        return self.run(argv, project, self.store_env(), 120, "launch")[0]
+                "-nosplash", "-NoLiveCoding", "-NoP4", "-seconds=6", f"-abslog={log}", *flags, *report_block.FLAGS]
+        return self.run(argv, project, self.store_env(), 120, "launch", editor=True)[0]
 
     # Environments
 
@@ -1015,8 +1020,10 @@ def main(argv=None, make=Rehearsal):
         words = args.words[1:] if args.words[:1] == ["--"] else args.words
         folder = rehearsal.project(args.project)
         if args.command == "editor":
-            child = subprocess.Popen([rehearsal.editor_path(), str(next(folder.glob("*.uproject"))), *words],
+            child = subprocess.Popen([rehearsal.editor_path(), str(next(folder.glob("*.uproject"))), *words, *report_block.FLAGS,
+                                      "-ini:Engine:[ConsoleVariables]:WindowsPlatformCrashContext.ForceCrashReportDialogOff=1"],
                                      env=rehearsal.store_env())
+            report_block.wait_blocked(child.pid)
             print(f"UnrealEditor process {child.pid}, clip store {rehearsal.store()}. Close it before the next step.")
             return PASSED
         script = folder / installer.CLI / "cli/pw.py"

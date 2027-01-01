@@ -33,6 +33,12 @@ class FToolbar final : public IInputProcessor
     TFuture<TArray<FReceipt>> Scan;
     void RequestClips();
     void FinishScan();
+    // The interrupted recordings. What may be done with each is decided by the recorder's review state.
+    TWeakPtr<SBox> InterruptedBody;
+    uint32 SeenChanges=0,SeenActions=0;
+    bool bInterruptedExpanded=false;
+    FString Interrupted() const;    // The badge. Empty while there is none.
+    void ShowInterrupted();
     TSharedRef<SWidget> ClipControls();
     FString StatsLine;
     TSharedRef<SWidget> CustomSettings();
@@ -40,7 +46,7 @@ class FToolbar final : public IInputProcessor
 
     bool bClipsExpanded = false;
     double Next = 0;
-    FDelegateHandle Registration, EndPlayHandle;
+    FDelegateHandle Registration, StartPlayHandle, EndPlayHandle, EndedPlayHandle;
     void Register();
     void AddBookmark();
     TSharedRef<SWidget> Menu();

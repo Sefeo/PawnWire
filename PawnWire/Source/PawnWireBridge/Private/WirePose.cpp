@@ -10,7 +10,7 @@ namespace PawnWire
 {
 FWirePose::~FWirePose()
 {
-    if (Hook.IsValid() && Mesh.IsValid()) Mesh->UnregisterOnBoneTransformsFinalizedDelegate(Hook);
+    if (UObjectInitialized() && Hook.IsValid() && Mesh.IsValid()) Mesh->UnregisterOnBoneTransformsFinalizedDelegate(Hook);
 }
 
 FString FWirePose::Arm(ACharacter* Pawn,AActor* Owner,const FObject& Q)

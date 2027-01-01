@@ -1,10 +1,40 @@
 # What was tested
 
-Use this page to decide how far to trust PawnWire. The sections for each version come first, newest on top, and [1.5 RC1](#longer-recordings-in-15-rc1) holds the current measurements. The development summary covers tests through 25 December 2026. Later sections record the [frozen-code rematch](#scripted-rematch-on-27-december-2026), [recording cost](#recording-cost-on-27-december), [repeatability](#repeatability-on-27-december) and [release verification](#pre-freeze-verification-on-27-december-2026) of 1.0. Results PawnWire can be quoted on are in [Benchmarks.md](../Benchmarks.md).
+Use this page to decide how far to trust PawnWire. The sections for each version come first, newest on top, with [recovery and saving](#recovery-and-saving-in-16) measured most recently. The development summary covers tests through 25 December 2026. Later sections record the [frozen-code rematch](#scripted-rematch-on-27-december-2026), [recording cost](#recording-cost-on-27-december), [repeatability](#repeatability-on-27-december) and [release verification](#pre-freeze-verification-on-27-december-2026) of 1.0. Results PawnWire can be quoted on are in [Benchmarks.md](../Benchmarks.md).
 
 Each section names its source records under its heading; a point which comes from a different record names it. Most records stay in the private development archive, so they are named and not linked. Commit IDs such as `ae25375` belong to that private history and cannot be checked out from the public repository. What you can compare are the [file hashes](#builds-file-hashes-and-reproduction).
 
 **Words used here:** an *adapter* is a project's own add-on which reports facts from its game, a *clip* is a saved recording, a *case* is a repeatable check, and *stock MCP* is Unreal's own MCP server without PawnWire. `Recorder`, `Bridge` and `Both` name [what is installed](install.md#choices). A *test host* is a throwaway project with test fixtures.
+
+## Recovery and saving in 1.6
+
+On 1 and 2 January 2027 we tested the 1.6 development code on Windows 11 with MSVC 14.50.35732. Recorder and Both compiled on UE 5.7.4, 5.8.4 and 5.9.0. The final tests used **Recorder on 5.9.0 only**. An incremental 5.9 Both build reached its 90 s limit after the build accelerator stopped two compiler processes under memory pressure. Resuming the remaining five actions succeeded within the same limit. Commit `1ed17e0` also compiled without test code, as users get it, with Both on the same three patches. Those builds were not run in Unreal.
+
+**After interruption.** Five disposable editor processes were stopped with unsaved history, during an F9 tail, before and after publication, and during recording with disk history enabled. One restart checked the results against independent observations. Unsaved RAM history produced no clip. The two Readers agreed with the witnesses for F9, both saves, the manual recording and disk history. A copy with a torn final journal frame also passed. Normal exit and a map change passed separately. Crash reporting and usage reporting were disabled and checked on all 12 starts. No upload markers appeared in these runs. We did not trigger a fatal error or test power loss. A recovered clip shows verified evidence and cannot identify a crash time or cause.
+
+**Optional disk history.** The [workload and commands](../Benchmarks.md#what-does-the-optional-disk-copy-cost) used a 30 s window after a 49.99 s pilot showed rotation with a 6 s window. The main run used seed `-1129950393`. The 30 control pairs included zero in their 95% interval. Across 38 measured pairs the mean increase was 0.0772 ms per frame, with a 95% interval of 0.0179 to 0.1365 ms. This passed the 0.2 ms upper limit.
+
+| Continuous recording for 125 s with two saves | Observed | Limit |
+|---|---:|---:|
+| Time from seal to commit, 95th percentile | 0.167 s | Below 2 s |
+| Maximum lag | 2.198 s | At most 4 s |
+| Increase in median lag from first to last third | 0.033 s | At most 0.25 s |
+| Peak disk history including the spare file | 0.0964 MiB | At most 32 MiB |
+| Peak tagged memory and peak reservations | 0.92 and 20.252 MiB | Each below 64 MiB |
+| Drops, skipped blocks and failures | 0 | 0 |
+
+A separate run alternated the order of six pairs with and without the disk copy. All 12 observations completed three saves of 301 blocks without drops. The mean time ratio was 0.9895, with a 95% interval of 0.9478 to 1.0331. The upper limit was 1.10.
+
+**Ten busy minutes.** In [one run without memory tracking](../Benchmarks.md#how-much-of-a-busy-game-can-a-recording-keep) both clips kept 600 s with all expected bookmarks and no reported loss. The second request came 5 s after the first. The first completed after 5.8695 s. The second data file appeared about 1 ms after that completion was observed, consistent with the two saves sharing one writer queue. This overlap explains why the second request took 6.5678 s, just above the 6.5 s investigation threshold. No pass limit applied to save time. We did not measure isolated encoding time, repeat the earlier 90-clip run or remeasure longer-term memory use.
+
+**Reproduction.** See [the test guide](../tests/README.md) and the commands in the benchmark entries. The private records are crash-recovery-validation.md and the step 6 evidence manifests. The build used `c137e59` with the reviewed test instrumentation. SHA-256 values for that run follow.
+
+| File | SHA-256 |
+|---|---|
+| UE 5.9 Recorder test module | `89c1d046432c4c5e2e1d4329829a14229606e3b4fb1d349d14191e8455c5baeb` |
+| Ten-minute report | `7c2dc7f2e2f46255be2f85b22af8653461037aba143a2dbde377024806a27060` |
+| Frame-cost report | `1acc9a506f1b529a5bf407c2006a60d8a29fc0e3315481f6c114b35df7a91c0d` |
+| Backlog log | `1f0965dc5139e4e2b25a526ace2ae329611ebcb18162910f6b2a74ca515efcd8` |
 
 ## Longer recordings in 1.5 RC1
 

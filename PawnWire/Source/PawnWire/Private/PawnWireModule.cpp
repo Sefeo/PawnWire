@@ -1,5 +1,6 @@
 // Copyright 2026 Sefeo. SPDX-License-Identifier: Apache-2.0
 #include "WireObservation.h"
+#include "Misc/CoreDelegates.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/ConfigCacheIni.h"
 #include "HAL/FileManager.h"
@@ -41,6 +42,21 @@ FString PawnWire::CliCommand(FString Cli,const FString& Project)
 
 class FPawnWireModule final : public IModuleInterface
 {
+    FDelegateHandle ExitHandle;
+
+    // Both uses the recorder's observation sink. Stop its producer first,
+    // independently of multicast order and without loading a feature at exit.
+    void StopFeatures()
+    {
+        if (auto* B=FModuleManager::GetModulePtr<IBridgeModule>(TEXT("PawnWireBridge"))) B->StopBeforeExit();
+        if (auto* R=FModuleManager::GetModulePtr<IRecorderModule>(TEXT("PawnWireRecorder"))) R->StopBeforeExit();
+    }
+
+    void ShutdownModule() override
+    {
+        FCoreDelegates::OnEnginePreExit.Remove(ExitHandle);
+    }
+
     void StartupModule() override
     {
         if(IsRunningCommandlet()) return;
@@ -68,6 +84,7 @@ class FPawnWireModule final : public IModuleInterface
             UE_LOG(LogTemp,Error,TEXT("PawnWire: missing feature module, features disabled"));
             return;
         }
+        ExitHandle=FCoreDelegates::OnEnginePreExit.AddRaw(this,&FPawnWireModule::StopFeatures);
         auto* Sink=R ? &R->Initialize(Bridge) : nullptr;
         if(B) B->Initialize(Sink);
         UE_LOG(LogTemp,Display,TEXT("PawnWire: installed=%s mode=%s recorder=%d bridge=%d history=%d keys=%d"),

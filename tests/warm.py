@@ -9,6 +9,8 @@ py -3 -m tests.warm --open --build --engine E:/UE_5.9 --project PATH [modules...
                                              (--visible shows the editor window, for a check which needs one)
                                              close the old editor, build, open a new one and return when it is
                                              ready, then run the modules
+py -3 -m tests.warm --open --private ...     clips and sessions go to a new folder in the test project instead of the
+                                             user's. Later commands find that folder by themselves until --close
 
 An editor belongs to the checkout that opened it, because it runs that checkout's plugin. Another checkout is refused.
 Add --take to --open or --close to replace or close an editor whose chat has stopped.
@@ -17,6 +19,7 @@ import argparse
 import ctypes
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import importlib
+import json
 import os
 from pathlib import Path
 import re
@@ -24,6 +27,7 @@ import subprocess
 import sys
 import time
 import traceback
+import uuid
 
 from cli import pw
 from tests import live
@@ -36,6 +40,56 @@ LOCAL_LEVELS = {None: "start", "/Game/ThirdPerson/Lvl_ThirdPerson": "third",
                 "/MoverExamples/Maps/L_CharacterMovementBasics": "mover",
                 "/Game/VehicleTemplate/Maps/Lvl_VehicleBasic": "vehicle", "/Game/Variant_Combat/Lvl_Combat": "combat"}
 local_pid = None
+PRIVATE = "PAWNWIRE_WARM_PRIVATE"    # Set for the process which opens an editor with a folder of its own.
+
+
+def noted():
+    """The data folder of the open editor if it has one of its own, or None. A note of a closed editor is removed."""
+    note = FOLDER / "private.json"
+    try:
+        saved = json.loads(note.read_text(encoding="utf8"))
+    except FileNotFoundError:
+        return None
+    if saved["pid"] in editors("-PawnWireBenchmark"):
+        return Path(saved["local"])
+    note.unlink()
+    return None
+
+
+def again(words, local):
+    """This command in a process with another data folder. Modules read that folder while they are imported."""
+    env = dict(os.environ, LOCALAPPDATA=str(local))
+    # An empty folder must not cost the editor its caches. Python is named by its path, because the launcher would
+    # install another one into the new folder.
+    for key, sub in (("UE-LocalDataCachePath", "DerivedDataCache"), ("UE-ZenDataPath", "Zen/Data")):
+        cache = Path(os.environ["LOCALAPPDATA"]) / "UnrealEngine/Common" / sub
+        if cache.is_dir():
+            env.setdefault(key, str(cache))
+    if "--private" in words:
+        env[PRIVATE] = str(local)
+    return subprocess.run([sys.executable, "-B", "-m", "tests.warm", *words], env=env, cwd=ROOT).returncode
+
+
+def elsewhere(args, words):
+    """The exit code when this command had to run with another data folder, or None to go on here."""
+    if os.environ.get(PRIVATE) == os.environ["LOCALAPPDATA"]:
+        return None
+    local = noted()
+    if local and os.path.normcase(local) == os.path.normcase(os.environ["LOCALAPPDATA"]):
+        return None
+    if not args.open:
+        return again(words, local) if local else None
+    # Only its own data folder leads to the open editor, so that one is closed first.
+    if local or args.private and editors("-PawnWireBenchmark"):
+        code = again(["--close"] + (["--take"] if args.take else []), local or os.environ["LOCALAPPDATA"])
+        if code:
+            return code
+        (FOLDER / "private.json").unlink(missing_ok=True)
+    if not args.private:
+        return None
+    local = Path(args.project).resolve() / "Saved/PawnWire/Warm" / uuid.uuid4().hex
+    (local / "PawnWire/Clips").mkdir(parents=True)
+    return again(words, local)
 
 
 def editors(marker):
@@ -299,6 +353,8 @@ def main():
     parser.add_argument("--no-setup", action="store_true", help="with --open, omit -PawnWireSetup")
     parser.add_argument("--visible", action="store_true",
                         help="with --open, show the editor window, for a check which needs one")
+    parser.add_argument("--private", action="store_true",
+                        help="with --open, keep clips and sessions in a new folder of the test project")
     parser.add_argument("--engine", help="with --open, the engine root")
     parser.add_argument("--project", help="with --open, the test project's folder")
     parser.add_argument("--take", action="store_true",
@@ -314,6 +370,8 @@ def main():
         parser.error("--lab-close requires --close on this checkout's editor")
     if args.no_setup and not args.open:
         parser.error("--no-setup needs --open")
+    if args.private and not args.open:
+        parser.error("--private needs --open")
     if args.take and (not (args.open or args.close) or args.modules and not args.open or args.map and not args.open):
         parser.error("--take only closes or replaces an editor. Its plugin is not this checkout's, so test nothing in it")
     live.session = session    # Before anything imports a test module.
@@ -324,10 +382,16 @@ def main():
                 match_live.selected(module.partition(":")[2].split(","))
             except ValueError as error:
                 parser.error(str(error))
+    if args.open and (not args.engine or not args.project):
+        parser.error("--open needs --engine and --project")
+    code = elsewhere(args, sys.argv[1:])
+    if code is not None:
+        sys.exit(code)
+    print("clips and sessions:", Path(os.environ["LOCALAPPDATA"]) / "PawnWire", flush=True)
     if args.open:
-        if not args.engine or not args.project:
-            parser.error("--open needs --engine and --project")
         pid = launch(args.engine, args.project, args.build, args.take, args.visible, args.no_setup)
+        if args.private:
+            (FOLDER / "private.json").write_text(json.dumps(dict(pid=pid, local=os.environ["LOCALAPPDATA"])), encoding="utf8")
     else:
         if args.pid and not args.take:
             check_owner([args.pid])
@@ -364,6 +428,7 @@ def main():
         failed += [name] if error else []
     if args.close:
         close(pid, lab=args.lab_close)
+        (FOLDER / "private.json").unlink(missing_ok=True)
     sys.exit(bool(failed))
 
 

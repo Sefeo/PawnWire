@@ -21,6 +21,9 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))    # suite_night runs this file with -I.
+from tests import report_block    # noqa: E402
+
 
 def digest(path):
     with path.open("rb") as stream:
@@ -171,13 +174,19 @@ def run(engine, root, cases, out, fault, total=""):
     watched = Processes()
     other = second_user(engine) if kind == "four" else None
     begin = time.monotonic()
-    with (out/"worker.log").open("xb") as stream:
+    with report_block.watched(project), (out/"worker.log").open("xb") as stream:
+        env["UE-CmdLineArgs"] = os.environ["UE-CmdLineArgs"]
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                    cwd=out, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
         watched.watch(process.pid)
         try:
             code = process.wait(360)
         except subprocess.TimeoutExpired:
+            # The editor goes with the worker.
+            running = Processes.now()
+            for pid, name in list(watched.seen.items()):
+                if name.lower().startswith("unrealeditor") and running.get(pid, (0, ""))[1] == name:
+                    report_block.end_reporter(pid)
             process.kill()
             process.wait(15)
             raise

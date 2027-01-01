@@ -5,6 +5,7 @@ param([Parameter(Mandatory)][string]$EngineRoot,[Parameter(Mandatory)][string]$H
       [switch]$Balanced,[ValidateRange(0,100)][int]$Cycles=0,[ValidateRange(0,3600)][int]$ChurnSeconds=0,
       [switch]$Replicated)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/ReportBlock.ps1"
 $project=(Resolve-Path "$HostRoot/WireTest.uproject").Path
 $profile=Get-Content -Raw "$HostRoot/Plugins/PawnWire/profile.json" | ConvertFrom-Json
 if(!$profile.testHost -or $profile.profile -ne 'Recorder'){throw 'Use a Recorder test host'}
@@ -50,17 +51,19 @@ foreach($mode in $Modes){
         ('-ExecCmds="t.MaxFPS '+$Hz+',r.VSync 0,r.ScreenPercentage 40,sg.ShadowQuality 0,sg.GlobalIlluminationQuality 0,sg.ReflectionQuality 0,Automation RunTests PawnWire.TestHost.RecorderPeers"')
         '-TestExit="Automation Test Queue Empty"'
         ('-abslog="'+$dir+'/run.log"')
+        $ReportBlock
     )
     Write-Output "Starting $dir"
     # The child inherits this. Start-Process -Environment would need PowerShell 7.
     $oldStore=$env:LOCALAPPDATA
     $env:LOCALAPPDATA=$dir.FullName
     try { $process=Start-Process -WindowStyle Hidden -PassThru "$EngineRoot/Engine/Binaries/Win64/UnrealEditor.exe" -ArgumentList $argsList } finally { $env:LOCALAPPDATA=$oldStore }
+    Wait-ReportBlock $process
     $timeout=240+3*$seconds
     if($Balanced){$timeout=240+12*($seconds+30)}
     if($Cycles){$timeout=240+60*$Cycles+3*$ChurnSeconds}
     if(!$process.WaitForExit(1000*$timeout)){
-        if(!$process.HasExited){$process.Kill(); $process.WaitForExit()}
+        Stop-TestEditor $process
         throw "Timeout, inspect $dir"
     }
     if($process.ExitCode -or

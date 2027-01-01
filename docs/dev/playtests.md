@@ -41,6 +41,8 @@ py -3 -m tests.warm surface_live pose_live pie
 py -3 -m tests.warm --open --build --engine 'E:\Unreal Engine\UE_5.9' --project "$HOME\Documents\PWTest" surface_live
 ```
 
+Add `--private` to keep clips and sessions out of your own PawnWire folder. They then go to a new folder in the test project, and later commands find it by themselves. Without it, each command names the folder it writes to.
+
 `py -3 -m tests.warm --close` only closes it. Both work in any state: one player, a multiplayer match or between Play sessions. The editor opened this way stays until you close it, 12 hours at most, and its launcher writes to `Saved/PawnWire/Warm/launcher.log`.
 
 **One checkout holds the editor.** It runs the plugin of the checkout (main folder or worktree) that opened it, so `tests.warm` refuses to use, replace or close it from another one. A second `Start-WarmHost.ps1` waits 60 seconds and then stops, also while the first is still building. Nothing has to be unlocked after a crash. If a chat stopped and left its editor open, close it with `py -3 -m tests.warm --close --take`, but first make sure that chat is not working. `Build-TestHost.ps1` and `Test-PIE.ps1` do not check this when you run them directly, so run them only from the chat that holds the machine.
@@ -90,6 +92,23 @@ After closing the editor, verify staged hashes before removing your copies. Rest
 Run `adapters` in the shared editor. For `click_live`, keep another window in front of Unreal throughout the check, even on an unattended machine.
 
 `Test-Recorder.ps1` also works on a `Both` host. Add `-Ticks` to check that only approved reports enter every-tick recordings. `Test-ClipPanel.ps1` checks the text of **Copy command**. Pressing the button still needs a manual check.
+
+### Interrupted recordings
+
+`Test-Interruption.ps1` needs a `Recorder` host and an idle PC. It starts a test editor, holds it at a chosen point and kills it. `-Phase` picks from `Unsaved`, `DuringTail`, `PauseBeforePublish`, `PauseAfterPublish` and `Record`, which kills real Editor Play with a recording and the disk copy running. All phases share the store named in its first line.
+
+`-ExitTrial` checks normal exits instead, and one map change with the disk copy on.
+
+Pass that store to `Test-ClipPanel.ps1 -KilledStore`. A new editor recovers every recording in it. The script then compares them with the rows which the killed editors had written down separately, and reads them with both Readers.
+
+```powershell
+./tools/Test-Interruption.ps1 -EngineRoot $engine -HostRoot $project
+./tools/Test-ClipPanel.ps1 -EngineRoot $engine -HostRoot $project -JournalTrial -KilledStore "$project/Interrupt-<id>"
+```
+
+Two measurements run only when asked for. `Test-ClipPanel.ps1 -Backlog` compares a busy writer without and with the disk copy. `py -3 -m tests.recorder_blocks --safety` measures what the disk copy costs per frame; try it with `--pilot` first.
+
+**Every script here that starts an editor turns off Unreal's crash and usage reports for it,** and stops if it cannot prove that. By default Unreal sends a report to Epic when an unattended editor is killed. A new script needs the same block from `tools/ReportBlock.ps1` or `tests/report_block.py`. A test fails without it.
 
 ### Managed Lab actor checks
 
